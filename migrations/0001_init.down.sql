@@ -1,0 +1,13 @@
+drop table if exists audit_logs;
+drop table if exists payment_events;
+drop table if exists usage_events_default;
+drop table if exists usage_events;
+drop sequence if exists usage_events_id_seq;
+drop table if exists quota_windows;
+drop table if exists api_tokens;
+drop table if exists credentials;
+drop table if exists models;
+drop table if exists providers;
+drop table if exists user_deks;
+drop table if exists sessions;
+drop table if exists users;

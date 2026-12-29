@@ -1,0 +1,12 @@
+# Normalize all text files to LF in the repository and working tree so shell
+# scripts, Makefile and Dockerfile behave the same on Windows and Linux.
+* text=auto eol=lf
+*.sh text eol=lf
+Makefile text eol=lf
+Dockerfile text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary

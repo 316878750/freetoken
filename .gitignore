@@ -1,0 +1,32 @@
+# binaries / build output
+/freetoken
+/freetoken.exe
+/bin/
+/dist/
+
+# local env & secrets
+.env
+.env.*
+!.env.example
+
+# runtime data
+/data/
+*.db
+*.sqlite
+
+# audit clones (not part of the product)
+/audit/
+
+# assistant workspace data
+.workbuddy-ai/
+
+# editor / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# frontend: keep the embedded fallback console, ignore built assets and deps
+web/node_modules/
+web/dist/*
+!web/dist/index.html

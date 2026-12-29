@@ -1,0 +1,185 @@
+# freetoken
+
+BYOK（Bring Your Own Key）免费模型聚合网关：用户带上自己在 Groq、Cerebras、OpenRouter 等厂商的免费额度 Key，通过一个 OpenAI 兼容端点（`/v1/chat/completions`）统一调用；平台负责凭据加密托管、模型目录、自动降级、配额与用量记账。
+
+- **数据面**：`:8080`，公开，`/v1/*`，用平台 token（`ft_...`）鉴权
+- **控制面**：`127.0.0.1:8081`，注册/登录、密钥库、token、用量 + 内嵌 Web 控制台
+- **首发区域**：海外（`FREETOKEN_REGION=global`）
+
+> 当前版本 `0.1.0` 是可运行的最小闭环：配置强校验、迁移、注册登录、信封加密密钥库、Top 10 厂商目录种子、`/v1/chat/completions` 流式/非流式、失败冷却与跨厂商降级、用量账本、本地 docker-compose、真实上游冒烟脚本。
+
+## 架构
+
+```
+ 开发者 ── Bearer ft_... ──▶ :8080  /v1/models  /v1/chat/completions
+                                      │
+                                      ├─ 鉴权（token hash）→ 配额预占（RPM/RPD/TPM）
+                                      ├─ 路由：auto / provider/model / model_key
+                                      ├─ 解密凭据（KEK → 用户 DEK → AES-256-GCM）
+                                      ├─ 出站防护（域名 allowlist、DNS 校验、禁重定向）
+                                      └─ 适配器（openai / gemini）→ 首字节前 429/5xx 冷却换候选
+                                      
+ 浏览器 ── cookie ──▶ 127.0.0.1:8081  /api/* + 内嵌控制台
+                         注册登录 · 凭据 CRUD/探活 · 平台 token · 用量
+                                      
+                     PostgreSQL 17：users / sessions / user_deks / providers /
+                     models / credentials / api_tokens / quota_windows /
+                     usage_events（按月分区）/ payment_events / audit_logs
+```
+
+## 快速开始
+
+### 方式一：Docker Compose（推荐）
+
+```bash
+cp .env.example .env
+# 生成主密钥并填入 .env 的 FREETOKEN_MASTER_KEY
+go run ./cmd/freetoken genkey
+
+docker compose up --build
+```
+
+启动后：
+
+- 控制台：<http://127.0.0.1:8081>（仅监听本机回环）
+- 数据面：`http://localhost:8080/v1`
+
+### 方式二：本地 Go 进程
+
+需要 Go 1.27+ 与一个 PostgreSQL 17 实例。
+
+```bash
+export FREETOKEN_ENV=development
+export FREETOKEN_DATABASE_URL='postgres://freetoken:freetoken_local_dev@127.0.0.1:5432/freetoken?sslmode=disable'
+export FREETOKEN_MASTER_KEY="$(go run ./cmd/freetoken genkey)"
+export FREETOKEN_COOKIE_SECURE=false
+
+go run ./cmd/freetoken serve     # 启动时自动迁移、建分区、写入目录种子
+```
+
+常用子命令：
+
+```bash
+freetoken serve                          # 启动服务
+freetoken migrate                        # 只执行迁移与分区维护
+freetoken seed                           # 只 upsert 内置厂商/模型目录
+freetoken admin create -email a@b.com -password '...'   # 创建/提升管理员
+freetoken genkey                         # 生成 base64 32 字节主密钥
+freetoken version
+```
+
+## 使用流程
+
+1. 打开控制台 <http://127.0.0.1:8081>，注册账号（免费版 `free`：3 个凭据、1 个 token；更高档位见 `internal/plans`）。
+2. **Provider keys** → 添加你在 Groq / Cerebras / OpenRouter 等的 API Key。密钥入库前用 AES-256-GCM 加密，界面只显示末 4 位；可随时点 **Test** 探活。
+3. **API tokens** → 创建平台 token（`ft_` 开头，明文只显示一次，库里只存 SHA-256）。
+4. 用该 token 调用 `/v1`：
+
+```bash
+# 流式，auto 自动选路 + 失败降级
+curl -N http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer ft_..." \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
+
+# 指定厂商/模型（provider/model_key）
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer ft_..." \
+  -H "Content-Type: application/json" \
+  -d '{"model":"groq/llama-3.3-70b-versatile","messages":[{"role":"user","content":"Hello"}]}'
+
+# 查看当前账号可用模型
+curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
+```
+
+响应头会带上 `X-Request-Id`、`X-Provider`、`X-Model`、`X-Fallback-Count`，便于排查实际命中的厂商与降级次数。
+
+## 真实上游冒烟（Groq / Cerebras / OpenRouter）
+
+`cmd/smoke` 会对运行中的实例完成一遍真实链路：注册账号 → 存入环境变量里的厂商 Key → 创建平台 token → 对每家厂商各发一次流式请求 → 再发一次 `auto` 验证选路与降级，并打印首 token 延迟、总耗时、命中厂商与回复内容。
+
+```bash
+# 先启动服务（docker compose up -d 或 go run ./cmd/freetoken serve）
+GROQ_API_KEY=gsk_... \
+CEREBRAS_API_KEY=csk-... \
+OPENROUTER_API_KEY=sk-or-... \
+./scripts/smoke.sh
+```
+
+- 三个变量可以只设置其中一部分，未设置的厂商会被跳过。
+- 可用参数：`-console`、`-api`、`-email`、`-password`（默认每次注册一个 `smoke<时间戳>@example.com` 的一次性账号）。
+
+## 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `FREETOKEN_ENV` | `production` | `development` / `production` |
+| `FREETOKEN_ADDR` | `:8080` | 数据面监听地址 |
+| `FREETOKEN_CONSOLE_ADDR` | `127.0.0.1:8081` | 控制面监听地址；生产环境非回环必须显式 `FREETOKEN_CONSOLE_EXPOSE=true` |
+| `FREETOKEN_CONSOLE_EXPOSE` | `false` | 确认控制面由内网/反向代理保护 |
+| `FREETOKEN_DATABASE_URL` | 必填 | 仅支持 `postgres://` / `postgresql://` |
+| `FREETOKEN_MASTER_KEY` | 必填 | base64 32 字节，`freetoken genkey` 生成；全零会被拒绝 |
+| `FREETOKEN_COOKIE_SECURE` | 生产 `true` | 生产环境为 `false` 会启动失败 |
+| `FREETOKEN_ALLOWED_ORIGINS` | 空 | 控制面额外允许的 Origin（逗号分隔） |
+| `FREETOKEN_REGION` | `global` | `global` / `cn`；首发仅 `global` |
+| `FREETOKEN_SESSION_TTL` | `168h` | 会话有效期，范围 1h–2160h |
+| `FREETOKEN_UPSTREAM_TIMEOUT` | `90s` | 上游请求超时，范围 5s–10m |
+| `FREETOKEN_MAX_BODY_BYTES` | `1048576` | `/v1` 请求体上限 |
+| `FREETOKEN_SEED_CATALOG` | `true` | 启动时 upsert 内置目录 |
+| `FREETOKEN_ALLOW_PRIVATE_EGRESS` | `false` | 仅开发环境可开启，生产环境开启会启动失败 |
+| `FREETOKEN_TRUST_PROXY` | `false` | 是否信任 `X-Forwarded-For` |
+| `FREETOKEN_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
+
+## 目录结构
+
+```
+cmd/freetoken/          单二进制入口：serve / migrate / seed / admin / genkey
+cmd/smoke/              真实上游冒烟工具（Groq / Cerebras / OpenRouter）
+internal/config/        环境变量加载与强校验
+internal/db/            pgx 连接、内嵌 SQL 迁移、用量分区维护
+internal/store/         所有 SQL 访问（用户/会话/凭据/token/配额/用量/审计）
+internal/vault/         KEK → 用户 DEK → 凭据 AES-256-GCM 信封加密
+internal/auth/          argon2id 口令、邮箱与密码校验、token 生成与哈希
+internal/catalog/       厂商/模型类型 + Top 10 种子（37 个模型）
+internal/upstream/      openai / gemini 协议适配器（SSE 归一化）
+internal/gateway/       候选路由、配额预占、冷却、失败分类与降级、探活
+internal/egress/        出站防护：域名 allowlist、DNS→IP 校验、禁重定向
+internal/httpapi/       数据面 /v1（Bearer ft_ 鉴权、SSE 透传、记账）
+internal/console/       控制面 /api + 内嵌控制台静态资源
+internal/plans/         套餐限额（free / plus / pro / team）
+internal/ratelimit/     固定窗口限流（登录、注册）
+migrations/             内嵌 SQL 迁移（embed.FS）
+web/                    内嵌控制台（web/dist/index.html）
+scripts/smoke.sh        冒烟脚本入口
+docs/                   选型安全审计报告、技术方案 v1
+```
+
+## 安全设计要点
+
+- **凭据加密**：`FREETOKEN_MASTER_KEY`（KEK）只存在环境变量；每个用户独立 DEK，由 KEK 包装后入库；凭据密钥从 DEK 域分离派生，AAD 绑定 `userID|credentialID|providerID`，密文搬移到其他用户/厂商无法解密。
+- **口令与会话**：argon2id（m=65536, t=1, p=4）+ 弱口令黑名单；未知账号登录也执行一次哈希以均衡耗时；会话 token 只存 SHA-256，Cookie 为 `HttpOnly + Secure + SameSite=Lax`。
+- **CSRF**：控制面所有写操作要求 `X-Requested-With: freetoken`，并校验 `Origin` 与 Host/允许列表一致。
+- **SSRF 防护**：出站仅允许目录中厂商域名；自定义 `DialContext` 在 DNS 解析后校验 IP，拒绝回环、私网、链路本地、云元数据、CGNAT、NAT64/6to4 映射地址；禁止跟随重定向。
+- **降级边界**：仅在首字节返回前对 429/5xx/超时重试下一个候选；401/403 标记凭据 `invalid`；流式响应一旦开始输出不再重试。
+- **多租户隔离**：所有凭据/令牌/用量查询都带 `user_id` 条件；跨用户访问返回 404。
+- **配置强校验**：生产环境禁止非回环控制面、禁止 `FREETOKEN_COOKIE_SECURE=false`、禁止私网出站、拒绝非 Postgres 连接串与弱/全零主密钥。
+
+## 测试
+
+```bash
+go test ./... -timeout 8m
+```
+
+- 纯单元测试：`config`、`vault`、`auth`、`upstream`、`egress`
+- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟三家上游，覆盖注册/登录/CSRF、凭据加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、凭据标 invalid、token 吊销、用量账本。
+- 首次运行 e2e 需要下载嵌入式 PostgreSQL 二进制，耗时约 1 分钟。
+
+## 已知限制与路线图
+
+- 目录里的免费额度（RPM/RPD/TPM/TPD）是快照数据，需要定期复核；目前无后台自动刷新。
+- 目前仅实现 `openai` 与 `gemini` 协议适配器；`anthropic` 协议、`/v1/embeddings`、`/v1/models` 的完整 OpenAI 兼容字段尚未实现。
+- 支付/套餐升级（`payment_events` 表已建）尚未接入。
+- 管理后台（管理员角色已可创建）尚未提供界面。
+- 中国区（`cn`）未开放，按计划首发只做海外区。
+
+更多背景见 [docs/开源Token聚合平台选型与安全审计.md](docs/开源Token聚合平台选型与安全审计.md) 与 [docs/BYOK聚合平台-技术方案-v1.md](docs/BYOK聚合平台-技术方案-v1.md)。

@@ -1,0 +1,14 @@
+# Keep the build context small and free of secrets / audit clones.
+.git
+.github
+audit
+.workbuddy-ai
+docs
+bin
+dist
+.env
+.env.*
+!.env.example
+web/node_modules
+*.md
+!README.md

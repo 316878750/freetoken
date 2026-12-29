@@ -1,0 +1,579 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>freetoken console</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #121821;
+    --panel-2: #0f141c;
+    --border: #1f2a37;
+    --text: #e6edf3;
+    --muted: #8b98a9;
+    --accent: #2dd4a7;
+    --accent-ink: #052e23;
+    --danger: #f87171;
+    --warn: #fbbf24;
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  a { color: var(--accent); }
+  button, input, select { font: inherit; color: inherit; }
+  .hidden { display: none !important; }
+
+  /* auth */
+  .auth-wrap { min-height: 100%; display: grid; place-items: center; padding: 24px; }
+  .auth-card { width: 100%; max-width: 400px; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 28px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: .2px; }
+  .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px rgba(45, 212, 167, .15); }
+  .auth-card p.sub { color: var(--muted); margin: 8px 0 20px; }
+  .tabs { display: flex; gap: 4px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 4px; margin-bottom: 18px; }
+  .tabs button { flex: 1; border: 0; background: transparent; padding: 8px; border-radius: 6px; cursor: pointer; color: var(--muted); }
+  .tabs button.active { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.3); }
+
+  label { display: block; color: var(--muted); font-size: 12px; margin: 12px 0 6px; }
+  input, select {
+    width: 100%; padding: 9px 11px; background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 8px; outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(45, 212, 167, .12); }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 9px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2);
+    cursor: pointer; white-space: nowrap;
+  }
+  .btn:hover { border-color: #2c3b4d; }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .btn.danger { color: var(--danger); }
+  .btn.small { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn.block { width: 100%; margin-top: 18px; padding: 10px; }
+
+  .alert { border-radius: 8px; padding: 9px 12px; font-size: 13px; margin-top: 14px; border: 1px solid; }
+  .alert.error { color: #fecaca; border-color: rgba(248, 113, 113, .4); background: rgba(248, 113, 113, .08); }
+  .alert.ok { color: #bbf7d0; border-color: rgba(45, 212, 167, .4); background: rgba(45, 212, 167, .08); }
+
+  /* app shell */
+  .shell { display: grid; grid-template-columns: 220px 1fr; min-height: 100vh; }
+  .side { background: var(--panel-2); border-right: 1px solid var(--border); padding: 20px 14px; display: flex; flex-direction: column; gap: 6px; }
+  .side .brand { padding: 0 8px 16px; }
+  .nav-item {
+    display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 9px 10px;
+    border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer;
+  }
+  .nav-item:hover { color: var(--text); background: var(--panel); }
+  .nav-item.active { color: var(--text); background: var(--panel); box-shadow: inset 2px 0 0 var(--accent); }
+  .side .spacer { flex: 1; }
+  .side .who { padding: 10px 8px 4px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); word-break: break-all; }
+  .side .who strong { display: block; color: var(--text); font-weight: 600; font-size: 13px; margin-bottom: 2px; }
+  .badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
+  .badge.plan { color: var(--accent); border-color: rgba(45, 212, 167, .35); }
+  .badge.ok { color: #6ee7b7; border-color: rgba(45, 212, 167, .35); }
+  .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, .35); }
+  .badge.bad { color: var(--danger); border-color: rgba(248, 113, 113, .35); }
+
+  .main { padding: 26px 32px 48px; max-width: 1120px; }
+  .page-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+  .page-head h1 { margin: 0; font-size: 20px; }
+  .page-head .hint { color: var(--muted); font-size: 13px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; margin-bottom: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
+  .grid { display: grid; gap: 12px; }
+  .grid.stats { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .stat { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
+  .stat .k { color: var(--muted); font-size: 12px; }
+  .stat .v { font-size: 22px; font-weight: 650; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .stat .s { color: var(--muted); font-size: 12px; margin-top: 2px; }
+
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+  .row .field { flex: 1 1 160px; min-width: 140px; }
+  .row .field label { margin-top: 0; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  td { padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  tr:last-child td { border-bottom: 0; }
+  td.mono, .mono { font-family: var(--mono); font-size: 12px; }
+  .muted { color: var(--muted); }
+  .empty { color: var(--muted); padding: 14px 2px; font-size: 13px; }
+  .table-wrap { overflow-x: auto; }
+
+  pre.code {
+    margin: 0; padding: 12px 14px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+    font-family: var(--mono); font-size: 12px; overflow-x: auto; color: #cbd5e1; white-space: pre;
+  }
+  .secret-box { display: flex; gap: 8px; align-items: center; background: var(--panel-2); border: 1px solid rgba(45, 212, 167, .4); border-radius: 8px; padding: 10px 12px; }
+  .secret-box code { flex: 1; font-family: var(--mono); font-size: 12px; word-break: break-all; color: var(--accent); }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; background: #0f1b17; color: var(--text);
+    border: 1px solid rgba(45, 212, 167, .4); border-radius: 8px; padding: 10px 14px; font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.4); max-width: 360px; z-index: 10;
+  }
+  .toast.err { border-color: rgba(248, 113, 113, .45); }
+  @media (max-width: 760px) {
+    .shell { grid-template-columns: 1fr; }
+    .side { flex-direction: row; flex-wrap: wrap; align-items: center; border-right: 0; border-bottom: 1px solid var(--border); }
+    .side .brand { padding: 0 8px 0 0; }
+    .side .spacer { display: none; }
+    .side .who { border: 0; }
+    .main { padding: 18px; }
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+(function () {
+  "use strict";
+
+  var state = { user: null, summary: null, catalog: null, creds: [], tokens: [], usage: null, section: "overview", newToken: null };
+
+  // ------------------------------------------------------------ helpers
+  function el(tag, attrs) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        var v = attrs[k];
+        if (v === null || v === undefined || v === false) return;
+        if (k === "class") node.className = v;
+        else if (k === "text") node.textContent = v;
+        else if (k.slice(0, 2) === "on" && typeof v === "function") node.addEventListener(k.slice(2), v);
+        else if (k === "disabled" || k === "checked") node[k] = !!v;
+        else node.setAttribute(k, v);
+      });
+    }
+    for (var i = 2; i < arguments.length; i++) {
+      var c = arguments[i];
+      if (c === null || c === undefined || c === false) continue;
+      if (Array.isArray(c)) c.forEach(function (x) { if (x) node.appendChild(typeof x === "string" ? document.createTextNode(x) : x); });
+      else node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+    }
+    return node;
+  }
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); return node; }
+  function fmtTime(iso) {
+    if (!iso) return "—";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return "—";
+    return d.toLocaleString();
+  }
+  function toast(msg, isErr) {
+    var old = document.querySelector(".toast");
+    if (old) old.remove();
+    var t = el("div", { class: "toast" + (isErr ? " err" : ""), text: msg });
+    document.body.appendChild(t);
+    setTimeout(function () { t.remove(); }, 3800);
+  }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    var headers = { "X-Requested-With": "freetoken" };
+    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { ctrl.abort(); }, 15000);
+    var res;
+    try {
+      res = await fetch(path, {
+        method: opts.method || "GET",
+        headers: headers,
+        credentials: "same-origin",
+        signal: ctrl.signal,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined
+      });
+    } catch (e) {
+      var netErr = new Error(e && e.name === "AbortError" ? "Request timed out" : "Cannot reach the console API");
+      netErr.status = 0;
+      throw netErr;
+    } finally {
+      clearTimeout(timer);
+    }
+    var data = null;
+    try { data = await res.json(); } catch (e) { /* empty body */ }
+    if (!res.ok) {
+      var info = data && data.error ? data.error : {};
+      var err = new Error(info.message || ("Request failed (" + res.status + ")"));
+      err.status = res.status;
+      err.code = info.code || "";
+      throw err;
+    }
+    return data;
+  }
+
+  function badge(text, kind) { return el("span", { class: "badge " + (kind || ""), text: text }); }
+  function statusBadge(status) {
+    var kind = status === "active" ? "ok" : (status === "invalid" ? "bad" : (status === "revoked" ? "bad" : "warn"));
+    return badge(status, kind);
+  }
+
+  // ------------------------------------------------------------ auth view
+  function renderAuth(mode) {
+    var app = clear(document.getElementById("app"));
+    var errBox = el("div", { class: "alert error hidden" });
+    var email = el("input", { type: "email", autocomplete: "email", placeholder: "you@example.com", required: "required" });
+    var password = el("input", { type: "password", autocomplete: mode === "register" ? "new-password" : "current-password", placeholder: "At least 10 characters", required: "required" });
+    var name = el("input", { type: "text", autocomplete: "nickname", placeholder: "Optional display name", maxlength: "60" });
+    var nameField = el("div", { class: mode === "register" ? "" : "hidden" }, el("label", { text: "Display name" }), name);
+    var submit = el("button", { class: "btn primary block", type: "submit", text: mode === "register" ? "Create account" : "Sign in" });
+
+    var form = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        errBox.classList.add("hidden");
+        submit.disabled = true;
+        try {
+          var body = { email: email.value.trim(), password: password.value };
+          if (mode === "register" && name.value.trim()) body.display_name = name.value.trim();
+          await api("/api/auth/" + (mode === "register" ? "register" : "login"), { method: "POST", body: body });
+          await boot();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove("hidden");
+        } finally {
+          submit.disabled = false;
+        }
+      }
+    },
+      el("label", { text: "Email" }), email,
+      el("label", { text: "Password" }), password,
+      nameField,
+      errBox,
+      submit
+    );
+
+    var tabs = el("div", { class: "tabs" },
+      el("button", { type: "button", class: mode === "login" ? "active" : "", text: "Sign in", onclick: function () { renderAuth("login"); } }),
+      el("button", { type: "button", class: mode === "register" ? "active" : "", text: "Create account", onclick: function () { renderAuth("register"); } })
+    );
+
+    app.appendChild(el("div", { class: "auth-wrap" },
+      el("div", { class: "auth-card" },
+        el("div", { class: "brand" }, el("span", { class: "dot" }), "freetoken"),
+        el("p", { class: "sub", text: "Bring your own provider keys. One OpenAI-compatible endpoint, automatic fallback across free-tier models." }),
+        tabs, form
+      )
+    ));
+    email.focus();
+  }
+
+  // ------------------------------------------------------------ shell
+  function navButton(id, label) {
+    return el("button", {
+      class: "nav-item" + (state.section === id ? " active" : ""),
+      text: label,
+      onclick: function () { state.section = id; state.newToken = null; renderShell(); }
+    });
+  }
+
+  function renderShell() {
+    var app = clear(document.getElementById("app"));
+    var main = el("main", { class: "main" });
+    var side = el("aside", { class: "side" },
+      el("div", { class: "brand" }, el("span", { class: "dot" }), "freetoken"),
+      navButton("overview", "Overview"),
+      navButton("credentials", "Provider keys"),
+      navButton("tokens", "API tokens"),
+      navButton("usage", "Usage"),
+      el("div", { class: "spacer" }),
+      el("div", { class: "who" },
+        el("strong", { text: state.user.display_name || state.user.email }),
+        el("div", { text: state.user.email }),
+        el("div", { style: "margin-top:6px" }, badge(state.user.plan, "plan")),
+        el("button", {
+          class: "btn small", style: "margin-top:10px;width:100%", text: "Sign out",
+          onclick: async function () {
+            try { await api("/api/auth/logout", { method: "POST" }); } catch (e) {}
+            state.user = null;
+            renderAuth("login");
+          }
+        })
+      )
+    );
+    app.appendChild(el("div", { class: "shell" }, side, main));
+    if (state.section === "overview") renderOverview(main);
+    else if (state.section === "credentials") renderCredentials(main);
+    else if (state.section === "tokens") renderTokens(main);
+    else renderUsage(main);
+  }
+
+  async function refresh() {
+    var results = await Promise.all([
+      api("/api/summary"),
+      api("/api/catalog"),
+      api("/api/credentials"),
+      api("/api/tokens"),
+      api("/api/usage?days=7")
+    ]);
+    state.summary = results[0];
+    state.catalog = results[1];
+    state.creds = results[2].credentials || [];
+    state.tokens = results[3].tokens || [];
+    state.usage = results[4];
+  }
+
+  // ------------------------------------------------------------ overview
+  function stat(k, v, s) {
+    return el("div", { class: "stat" }, el("div", { class: "k", text: k }), el("div", { class: "v", text: String(v) }), s ? el("div", { class: "s", text: s }) : null);
+  }
+
+  function renderOverview(main) {
+    var sm = state.summary;
+    var usage = sm.usage_last_7d || { requests: 0, input_tokens: 0, output_tokens: 0, errors: 0 };
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Overview" }), el("span", { class: "hint", text: "Region: " + state.user.region })));
+
+    main.appendChild(el("div", { class: "grid stats" },
+      stat("Provider keys", sm.credentials + " / " + sm.limits.credentials, "Active keys on your account"),
+      stat("API tokens", sm.tokens + " / " + sm.limits.tokens, "Platform tokens for /v1"),
+      stat("Requests (7d)", usage.requests, "Across all providers"),
+      stat("Tokens (7d)", (usage.input_tokens + usage.output_tokens).toLocaleString(), usage.input_tokens.toLocaleString() + " in · " + usage.output_tokens.toLocaleString() + " out"),
+      stat("Errors (7d)", usage.errors, "Failed attempts")
+    ));
+
+    var base = window.location.origin.replace(/:\d+$/, ":8080");
+    var snippet = "curl " + base + "/v1/chat/completions \\\n  -H \"Authorization: Bearer ft_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"auto\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'";
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Quick start" }),
+      el("p", { class: "muted", style: "margin:0 0 10px", text: "Add at least one provider key, create an API token, then call the public data plane. Use model \"auto\" for automatic routing with fallback, or \"provider/model\" to pin one." }),
+      el("pre", { class: "code", text: snippet })
+    ));
+
+    var providers = (state.catalog && state.catalog.providers) || [];
+    var models = (state.catalog && state.catalog.models) || [];
+    var counts = {};
+    models.forEach(function (m) { counts[m.provider_id] = (counts[m.provider_id] || 0) + 1; });
+    var rows = providers.map(function (p) {
+      var kind = p.tos_status === "allowed" ? "ok" : (p.tos_status === "caution" ? "warn" : "bad");
+      return el("tr", null,
+        el("td", { text: p.name }),
+        el("td", { class: "mono", text: p.id }),
+        el("td", { class: "mono", text: p.protocol }),
+        el("td", { text: String(counts[p.id] || 0) }),
+        el("td", null, badge(p.tos_status, kind))
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Supported providers" }),
+      el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "ID" }), el("th", { text: "Protocol" }), el("th", { text: "Models" }), el("th", { text: "ToS status" }))),
+        el("tbody", null, rows)
+      ))
+    ));
+  }
+
+  // ------------------------------------------------------------ credentials
+  function renderCredentials(main) {
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Provider keys" }), el("span", { class: "hint", text: "Encrypted at rest with per-user envelope keys" })));
+
+    var providers = ((state.catalog && state.catalog.providers) || []).filter(function (p) { return p.enabled && p.tos_status !== "forbidden"; });
+    var sel = el("select", null, providers.map(function (p) { return el("option", { value: p.id, text: p.name + " (" + p.id + ")" }); }));
+    var key = el("input", { type: "password", autocomplete: "off", placeholder: "Paste provider API key", spellcheck: "false" });
+    var label = el("input", { type: "text", placeholder: "e.g. personal", maxlength: "60" });
+    var addBtn = el("button", { class: "btn primary", type: "submit", text: "Add key" });
+
+    var form = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        addBtn.disabled = true;
+        try {
+          await api("/api/credentials", { method: "POST", body: { provider_id: sel.value, api_key: key.value.trim(), label: label.value.trim() } });
+          key.value = ""; label.value = "";
+          toast("Provider key added");
+          await refresh();
+          state.section = "credentials";
+          renderShell();
+        } catch (err) {
+          toast(err.message, true);
+        } finally {
+          addBtn.disabled = false;
+        }
+      }
+    },
+      el("div", { class: "row" },
+        el("div", { class: "field" }, el("label", { text: "Provider" }), sel),
+        el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "API key" }), key),
+        el("div", { class: "field" }, el("label", { text: "Label" }), label),
+        addBtn
+      )
+    );
+    main.appendChild(el("div", { class: "card" }, el("h2", { text: "Add a provider key" }), form,
+      el("p", { class: "muted", style: "margin:12px 0 0;font-size:12px", text: "Keys are sealed with AES-256-GCM before they touch the database and are only decrypted in memory when a request is routed. Only the last 4 characters are ever shown again." })
+    ));
+
+    var rows = state.creds.map(function (c) {
+      var testBtn = el("button", {
+        class: "btn small", text: "Test",
+        onclick: async function () {
+          testBtn.disabled = true;
+          try {
+            var res = await api("/api/credentials/" + c.id + "/test", { method: "POST" });
+            var ok = res.status === "ok";
+            toast(ok ? "Key looks valid" : "Key test: " + res.status + (res.detail ? " (" + res.detail + ")" : ""), !ok);
+            await refresh(); state.section = "credentials"; renderShell();
+          } catch (err) { toast(err.message, true); } finally { testBtn.disabled = false; }
+        }
+      });
+      var delBtn = el("button", {
+        class: "btn small danger", text: "Remove",
+        onclick: async function () {
+          if (!window.confirm("Remove this provider key? Requests will stop using it immediately.")) return;
+          try {
+            await api("/api/credentials/" + c.id, { method: "DELETE" });
+            toast("Provider key removed");
+            await refresh(); state.section = "credentials"; renderShell();
+          } catch (err) { toast(err.message, true); }
+        }
+      });
+      return el("tr", null,
+        el("td", null, el("div", { text: c.label || "—" }), el("div", { class: "muted mono", text: c.provider_id })),
+        el("td", { class: "mono", text: c.key_hint || "••••" }),
+        el("td", null, statusBadge(c.status)),
+        el("td", { class: "muted", text: fmtTime(c.last_checked_at) }),
+        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, testBtn, delBtn))
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Your keys (" + state.creds.length + " / " + state.summary.limits.credentials + ")" }),
+      state.creds.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Label / provider" }), el("th", { text: "Key" }), el("th", { text: "Status" }), el("th", { text: "Last checked" }), el("th", null))),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No provider keys yet. Add a Groq, Cerebras or OpenRouter key above to get started." })
+    ));
+  }
+
+  // ------------------------------------------------------------ tokens
+  function renderTokens(main) {
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "API tokens" }), el("span", { class: "hint", text: "Used as Bearer tokens against /v1" })));
+
+    if (state.newToken) {
+      var box = el("div", { class: "card" },
+        el("h2", { text: "New token — copy it now" }),
+        el("div", { class: "secret-box" },
+          el("code", { text: state.newToken }),
+          el("button", {
+            class: "btn small primary", text: "Copy",
+            onclick: function () {
+              if (navigator.clipboard) navigator.clipboard.writeText(state.newToken).then(function () { toast("Copied to clipboard"); });
+            }
+          })
+        ),
+        el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "This is the only time the full token is shown. Only a hash is stored on the server." })
+      );
+      main.appendChild(box);
+    }
+
+    var name = el("input", { type: "text", placeholder: "e.g. laptop", maxlength: "60" });
+    var createBtn = el("button", { class: "btn primary", type: "submit", text: "Create token" });
+    var form = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        createBtn.disabled = true;
+        try {
+          var res = await api("/api/tokens", { method: "POST", body: { name: name.value.trim() } });
+          state.newToken = res.token;
+          toast("Token created");
+          await refresh();
+          state.section = "tokens";
+          renderShell();
+        } catch (err) { toast(err.message, true); } finally { createBtn.disabled = false; }
+      }
+    }, el("div", { class: "row" },
+      el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "Token name" }), name),
+      createBtn
+    ));
+    main.appendChild(el("div", { class: "card" }, el("h2", { text: "Create a platform token" }), form));
+
+    var rows = state.tokens.map(function (t) {
+      return el("tr", null,
+        el("td", { text: t.name }),
+        el("td", { class: "mono", text: t.token_prefix + "…" }),
+        el("td", { class: "muted", text: fmtTime(t.created_at) }),
+        el("td", { class: "muted", text: fmtTime(t.last_used_at) }),
+        el("td", null, el("button", {
+          class: "btn small danger", text: "Revoke",
+          onclick: async function () {
+            if (!window.confirm("Revoke token \"" + t.name + "\"? Clients using it will get 401.")) return;
+            try {
+              await api("/api/tokens/" + t.id, { method: "DELETE" });
+              toast("Token revoked");
+              await refresh(); state.section = "tokens"; renderShell();
+            } catch (err) { toast(err.message, true); }
+          }
+        }))
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Your tokens (" + state.tokens.length + " / " + state.summary.limits.tokens + ")" }),
+      state.tokens.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Name" }), el("th", { text: "Prefix" }), el("th", { text: "Created" }), el("th", { text: "Last used" }), el("th", null))),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No tokens yet. Create one to call /v1/chat/completions." })
+    ));
+  }
+
+  // ------------------------------------------------------------ usage
+  function renderUsage(main) {
+    var data = state.usage || { summary: { requests: 0, input_tokens: 0, output_tokens: 0, errors: 0 }, events: [] };
+    var sum = data.summary || {};
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Usage" }), el("span", { class: "hint", text: "Last 7 days" })));
+    main.appendChild(el("div", { class: "grid stats" },
+      stat("Requests", sum.requests || 0),
+      stat("Input tokens", (sum.input_tokens || 0).toLocaleString()),
+      stat("Output tokens", (sum.output_tokens || 0).toLocaleString()),
+      stat("Errors", sum.errors || 0)
+    ));
+
+    var events = data.events || [];
+    var rows = events.map(function (e) {
+      var kind = e.status === "ok" ? "ok" : (e.status === "rate_limited" ? "warn" : "bad");
+      return el("tr", null,
+        el("td", { class: "muted", text: fmtTime(e.created_at) }),
+        el("td", { class: "mono", text: e.provider_id }),
+        el("td", { class: "mono", text: e.model_key }),
+        el("td", null, badge(e.status, kind)),
+        el("td", { class: "mono", text: String(e.input_tokens) }),
+        el("td", { class: "mono", text: String(e.output_tokens) }),
+        el("td", { class: "mono", text: e.latency_ms + " ms" })
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Recent requests" }),
+      events.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null,
+          el("th", { text: "Time" }), el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Status" }),
+          el("th", { text: "In" }), el("th", { text: "Out" }), el("th", { text: "Latency" })
+        )),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No requests recorded yet." })
+    ));
+  }
+
+  // ------------------------------------------------------------ boot
+  async function boot() {
+    // Show the sign-in form right away so the page is never blank while the
+    // session check is in flight.
+    renderAuth("login");
+    try {
+      var me = await api("/api/me");
+      state.user = me.user;
+      await refresh();
+      renderShell();
+    } catch (err) {
+      state.user = null;
+      if (err.status && err.status !== 401) toast(err.message, true);
+    }
+  }
+  boot();
+})();
+</script>
+</body>
+</html>

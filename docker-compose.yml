@@ -1,0 +1,55 @@
+# Local development stack for freetoken.
+#
+#   cp .env.example .env
+#   # put a key from `go run ./cmd/freetoken genkey` into FREETOKEN_MASTER_KEY
+#   docker compose up --build
+#
+# Public data plane:  http://localhost:8080/v1   (exposed)
+# Console:            http://127.0.0.1:8081      (loopback only)
+#
+# The defaults here are for local development only. For production set
+# FREETOKEN_ENV=production, FREETOKEN_COOKIE_SECURE=true and terminate TLS in
+# front of the console; never publish the console port directly.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: freetoken
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-freetoken_local_dev}
+      POSTGRES_DB: freetoken
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U freetoken -d freetoken"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+    image: freetoken:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      FREETOKEN_ENV: ${FREETOKEN_ENV:-development}
+      FREETOKEN_ADDR: ":8080"
+      FREETOKEN_CONSOLE_ADDR: "0.0.0.0:8081"
+      FREETOKEN_CONSOLE_EXPOSE: "true"
+      FREETOKEN_DATABASE_URL: "postgres://freetoken:${POSTGRES_PASSWORD:-freetoken_local_dev}@postgres:5432/freetoken?sslmode=disable"
+      FREETOKEN_MASTER_KEY: ${FREETOKEN_MASTER_KEY:?set FREETOKEN_MASTER_KEY in .env (generate one with: go run ./cmd/freetoken genkey)}
+      FREETOKEN_COOKIE_SECURE: ${FREETOKEN_COOKIE_SECURE:-false}
+      FREETOKEN_REGION: ${FREETOKEN_REGION:-global}
+      FREETOKEN_LOG_LEVEL: ${FREETOKEN_LOG_LEVEL:-info}
+      FREETOKEN_SEED_CATALOG: "true"
+      FREETOKEN_ALLOW_PRIVATE_EGRESS: "false"
+    ports:
+      - "8080:8080"
+      - "127.0.0.1:8081:8081"
+    restart: unless-stopped
+
+volumes:
+  pgdata:

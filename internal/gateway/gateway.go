@@ -1,0 +1,549 @@
+// Package gateway implements the data-plane brain: candidate resolution,
+// quota reservation, credential decryption, upstream calls, fallback and
+// usage accounting.
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+
+	"github.com/316878750/freetoken/internal/catalog"
+	"github.com/316878750/freetoken/internal/egress"
+	"github.com/316878750/freetoken/internal/store"
+	"github.com/316878750/freetoken/internal/upstream"
+	"github.com/316878750/freetoken/internal/vault"
+)
+
+// Error is a client-facing gateway error with an HTTP status.
+type Error struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *Error) Error() string { return e.Message }
+
+// Candidate is one (provider, model, user credential) route option.
+type Candidate struct {
+	Provider   catalog.Provider
+	Model      catalog.Model
+	Credential store.Credential
+}
+
+// Attempt describes one tried candidate.
+type Attempt struct {
+	ProviderID   string    `json:"provider_id"`
+	ModelKey     string    `json:"model_key"`
+	CredentialID uuid.UUID `json:"credential_id"`
+	ErrorCode    string    `json:"error_code,omitempty"`
+}
+
+// Outcome is a successful upstream call ready to be relayed to the client.
+type Outcome struct {
+	Response       *upstream.Response
+	Candidate      Candidate
+	RequestID      uuid.UUID
+	Started        time.Time
+	MinuteStart    time.Time
+	DayStart       time.Time
+	PromptEstimate int
+	Attempts       []Attempt
+}
+
+// Gateway coordinates the data plane.
+type Gateway struct {
+	store           *store.Store
+	vault           *vault.Vault
+	egress          *egress.Guard
+	adapters        upstream.Registry
+	cooldown        *Cooldown
+	upstreamTimeout time.Duration
+	now             func() time.Time
+}
+
+// New constructs a Gateway.
+func New(st *store.Store, v *vault.Vault, eg *egress.Guard, adapters upstream.Registry, upstreamTimeout time.Duration) *Gateway {
+	return &Gateway{
+		store:           st,
+		vault:           v,
+		egress:          eg,
+		adapters:        adapters,
+		cooldown:        NewCooldown(),
+		upstreamTimeout: upstreamTimeout,
+		now:             time.Now,
+	}
+}
+
+// Candidates resolves the requested model against the user's credentials.
+func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedModel string, chat upstream.ChatRequest) ([]Candidate, error) {
+	providers, err := g.store.ListProviders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	models, err := g.store.ListModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	creds, err := g.store.ListCredentials(ctx, user.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	providerByID := make(map[string]catalog.Provider, len(providers))
+	for _, p := range providers {
+		providerByID[p.ID] = p
+	}
+	credsByProvider := make(map[string][]store.Credential)
+	for _, c := range creds {
+		if c.Enabled && c.Status != "invalid" && c.Status != "revoked" {
+			credsByProvider[c.ProviderID] = append(credsByProvider[c.ProviderID], c)
+		}
+	}
+
+	resolved := resolveModels(requestedModel, models)
+	if len(resolved) == 0 {
+		return nil, &Error{Status: http.StatusNotFound, Code: "model_not_found",
+			Message: fmt.Sprintf("unknown model %q; list available models with GET /v1/models", requestedModel)}
+	}
+
+	var out []Candidate
+	for _, m := range resolved {
+		p, ok := providerByID[m.ProviderID]
+		if !ok || p.TosStatus == "forbidden" {
+			continue
+		}
+		if !supportsRequest(m, chat) {
+			continue
+		}
+		for _, c := range credsByProvider[m.ProviderID] {
+			out = append(out, Candidate{Provider: p, Model: m, Credential: c})
+		}
+	}
+	if len(out) == 0 {
+		return nil, &Error{Status: http.StatusBadRequest, Code: "no_candidates",
+			Message: "no usable credential for the requested model; add or fix a provider key in the console"}
+	}
+	return out, nil
+}
+
+func resolveModels(requested string, models []catalog.Model) []catalog.Model {
+	req := strings.TrimSpace(requested)
+	if req == "" || strings.EqualFold(req, "auto") {
+		return models
+	}
+	if i := strings.IndexByte(req, '/'); i > 0 {
+		pid, key := req[:i], req[i+1:]
+		for _, m := range models {
+			if m.ProviderID == pid && m.ModelKey == key {
+				return []catalog.Model{m}
+			}
+		}
+	}
+	var out []catalog.Model
+	for _, m := range models {
+		if m.ModelKey == req {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func supportsRequest(m catalog.Model, chat upstream.ChatRequest) bool {
+	if hasTools(chat) && !m.Capabilities.Tools {
+		return false
+	}
+	if hasImage(chat) && !m.Capabilities.Vision {
+		return false
+	}
+	return true
+}
+
+func hasTools(chat upstream.ChatRequest) bool {
+	raw := strings.TrimSpace(string(chat.Tools))
+	return raw != "" && raw != "null" && raw != "[]"
+}
+
+func hasImage(chat upstream.ChatRequest) bool {
+	for _, m := range chat.Messages {
+		if strings.Contains(string(m.Content), `"image_url"`) {
+			return true
+		}
+	}
+	return false
+}
+
+// Execute tries candidates in order until one returns a successful response.
+// Errors returned with a *Error type are safe to show to the client. A
+// context.Canceled/DeadlineExceeded error means the client went away.
+func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIToken, raw map[string]json.RawMessage, chat upstream.ChatRequest) (*Outcome, []Attempt, error) {
+	started := g.now().UTC()
+	requestID := uuid.New()
+
+	candidates, err := g.Candidates(ctx, user, chat.Model, chat)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var attempts []Attempt
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return nil, attempts, ctx.Err()
+		}
+		key := cooldownKey(cand.Credential.ID, cand.Model.ModelKey)
+		if g.cooldown.Active(key) {
+			attempts = append(attempts, attemptOf(cand, "cooldown"))
+			continue
+		}
+
+		now := g.now().UTC()
+		minuteStart := now.Truncate(time.Minute)
+		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+		q := cand.Model.Quota
+
+		ok, err := g.store.ConsumeRequest(ctx, cand.Credential.ID, cand.Model.ModelKey, "minute", minuteStart, q.RPM)
+		if err != nil {
+			return nil, attempts, err
+		}
+		if !ok {
+			attempts = append(attempts, attemptOf(cand, "rpm_exhausted"))
+			continue
+		}
+		ok, err = g.store.ConsumeRequest(ctx, cand.Credential.ID, cand.Model.ModelKey, "day", dayStart, q.RPD)
+		if err != nil {
+			return nil, attempts, err
+		}
+		if !ok {
+			attempts = append(attempts, attemptOf(cand, "rpd_exhausted"))
+			continue
+		}
+
+		promptEst := EstimatePromptTokens(chat)
+		reserve := promptEst + 512
+		if chat.MaxTokens != nil && *chat.MaxTokens > 0 {
+			reserve = promptEst + *chat.MaxTokens
+		}
+		if q.TPM > 0 {
+			ok, err = g.store.ReserveTokens(ctx, cand.Credential.ID, cand.Model.ModelKey, "minute", minuteStart, q.TPM, reserve)
+			if err != nil {
+				return nil, attempts, err
+			}
+			if !ok {
+				attempts = append(attempts, attemptOf(cand, "tpm_exhausted"))
+				continue
+			}
+		}
+		if q.TPD > 0 {
+			ok, err = g.store.ReserveTokens(ctx, cand.Credential.ID, cand.Model.ModelKey, "day", dayStart, q.TPD, reserve)
+			if err != nil {
+				return nil, attempts, err
+			}
+			if !ok {
+				attempts = append(attempts, attemptOf(cand, "tpd_exhausted"))
+				continue
+			}
+		}
+
+		apiKey, err := g.decryptCredential(ctx, user.ID, cand.Credential)
+		if err != nil {
+			return nil, attempts, fmt.Errorf("decrypt credential: %w", err)
+		}
+		adapter := g.adapters[cand.Provider.Protocol]
+		if adapter == nil {
+			attempts = append(attempts, attemptOf(cand, "protocol_unsupported"))
+			continue
+		}
+		if err := g.egress.CheckURL(cand.Provider.BaseURL); err != nil {
+			attempts = append(attempts, attemptOf(cand, "egress_blocked"))
+			continue
+		}
+
+		upReq := upstream.Request{
+			Provider: cand.Provider,
+			Model:    cand.Model,
+			APIKey:   apiKey,
+			RawBody:  raw,
+			Chat:     chat,
+			Stream:   chat.Stream,
+		}
+
+		var resp *upstream.Response
+		var callErr error
+		if chat.Stream {
+			resp, callErr = adapter.Chat(ctx, g.egress.Client(), upReq)
+		} else {
+			callCtx, cancel := context.WithTimeout(ctx, g.upstreamTimeout)
+			resp, callErr = adapter.Chat(callCtx, g.egress.Client(), upReq)
+			cancel()
+		}
+		latency := int(g.now().Sub(now).Milliseconds())
+
+		if callErr != nil {
+			if errors.Is(callErr, upstream.ErrUnsupported) {
+				return nil, attempts, &Error{Status: http.StatusBadRequest, Code: "unsupported_feature", Message: callErr.Error()}
+			}
+			var he *upstream.HTTPError
+			if errors.As(callErr, &he) {
+				switch {
+				case he.StatusCode == http.StatusUnauthorized || he.StatusCode == http.StatusForbidden:
+					_ = g.store.UpdateCredentialStatus(ctx, cand.Credential.ID, "invalid", fmt.Sprintf("http_%d", he.StatusCode))
+					g.cooldown.Set(key, 10*time.Minute)
+					g.recordFailure(user, token, cand, requestID, promptEst, latency, "invalid_key", fmt.Sprintf("http_%d", he.StatusCode))
+					attempts = append(attempts, attemptOf(cand, "invalid_key"))
+					continue
+				case he.StatusCode == http.StatusTooManyRequests:
+					_ = g.store.UpdateCredentialStatus(ctx, cand.Credential.ID, "rate_limited", "http_429")
+					g.cooldown.Set(key, 60*time.Second)
+					g.recordFailure(user, token, cand, requestID, promptEst, latency, "rate_limited", "http_429")
+					attempts = append(attempts, attemptOf(cand, "rate_limited"))
+					continue
+				case he.StatusCode >= 500:
+					g.cooldown.Set(key, 20*time.Second)
+					g.recordFailure(user, token, cand, requestID, promptEst, latency, "upstream_error", fmt.Sprintf("http_%d", he.StatusCode))
+					attempts = append(attempts, attemptOf(cand, "upstream_error"))
+					continue
+				case he.StatusCode == http.StatusNotFound:
+					g.cooldown.Set(key, 5*time.Minute)
+					g.recordFailure(user, token, cand, requestID, promptEst, latency, "upstream_error", "http_404")
+					attempts = append(attempts, attemptOf(cand, "upstream_404"))
+					continue
+				default:
+					g.recordFailure(user, token, cand, requestID, promptEst, latency, "upstream_bad_request", fmt.Sprintf("http_%d", he.StatusCode))
+					return nil, attempts, &Error{Status: http.StatusBadRequest, Code: "upstream_bad_request", Message: sanitizeUpstreamMessage(he.Body)}
+				}
+			}
+			if ctx.Err() != nil {
+				return nil, attempts, ctx.Err()
+			}
+			code := "upstream_unreachable"
+			if errors.Is(callErr, context.DeadlineExceeded) {
+				code = "upstream_timeout"
+			}
+			g.cooldown.Set(key, 15*time.Second)
+			g.recordFailure(user, token, cand, requestID, promptEst, latency, code, "")
+			attempts = append(attempts, attemptOf(cand, code))
+			continue
+		}
+
+		return &Outcome{
+			Response:       resp,
+			Candidate:      cand,
+			RequestID:      requestID,
+			Started:        started,
+			MinuteStart:    minuteStart,
+			DayStart:       dayStart,
+			PromptEstimate: promptEst,
+			Attempts:       attempts,
+		}, attempts, nil
+	}
+
+	return nil, attempts, &Error{
+		Status:  http.StatusTooManyRequests,
+		Code:    "all_candidates_exhausted",
+		Message: "every eligible provider is cooling down, rate-limited, or out of free quota; try again later or add another provider key",
+	}
+}
+
+// Finish records the final usage of a successful request. It uses its own
+// context so a disconnected client still gets accurate accounting.
+func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usage upstream.Usage, status, errCode string) {
+	if usage.PromptTokens == 0 {
+		usage.PromptTokens = o.PromptEstimate
+	}
+	if usage.TotalTokens == 0 {
+		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+	}
+	bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	credID := o.Candidate.Credential.ID
+	modelKey := o.Candidate.Model.ModelKey
+	_ = g.store.AddOutputTokens(bg, credID, modelKey, "minute", o.MinuteStart, usage.CompletionTokens)
+	_ = g.store.AddOutputTokens(bg, credID, modelKey, "day", o.DayStart, usage.CompletionTokens)
+
+	tokenID := token.ID
+	credIDCopy := credID
+	_ = g.store.InsertUsageEvent(bg, store.UsageEvent{
+		UserID:       user.ID,
+		APITokenID:   &tokenID,
+		CredentialID: &credIDCopy,
+		ProviderID:   o.Candidate.Provider.ID,
+		ModelKey:     modelKey,
+		RequestID:    o.RequestID,
+		InputTokens:  usage.PromptTokens,
+		OutputTokens: usage.CompletionTokens,
+		LatencyMS:    int(g.now().Sub(o.Started).Milliseconds()),
+		Status:       status,
+		ErrorCode:    errCode,
+	})
+}
+
+func (g *Gateway) recordFailure(user store.User, token store.APIToken, cand Candidate, requestID uuid.UUID, promptEst, latency int, status, errCode string) {
+	bg, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tokenID := token.ID
+	credID := cand.Credential.ID
+	_ = g.store.InsertUsageEvent(bg, store.UsageEvent{
+		UserID:       user.ID,
+		APITokenID:   &tokenID,
+		CredentialID: &credID,
+		ProviderID:   cand.Provider.ID,
+		ModelKey:     cand.Model.ModelKey,
+		RequestID:    requestID,
+		InputTokens:  promptEst,
+		OutputTokens: 0,
+		LatencyMS:    latency,
+		Status:       status,
+		ErrorCode:    errCode,
+	})
+}
+
+func (g *Gateway) decryptCredential(ctx context.Context, userID int64, c store.Credential) (string, error) {
+	wrapped, _, err := g.store.GetUserDEK(ctx, userID)
+	if err != nil {
+		return "", fmt.Errorf("load user dek: %w", err)
+	}
+	dek, err := g.vault.UnwrapDEK(userID, wrapped)
+	if err != nil {
+		return "", err
+	}
+	return g.vault.DecryptCredential(dek, userID, c.ID.String(), c.ProviderID, c.KeyNonce, c.KeyCiphertext)
+}
+
+// TestCredential probes the provider's /models endpoint with the stored key
+// and updates the credential status. It returns the resulting status and an
+// optional non-secret detail code.
+func (g *Gateway) TestCredential(ctx context.Context, user store.User, cred store.Credential) (string, string) {
+	apiKey, err := g.decryptCredential(ctx, user.ID, cred)
+	if err != nil {
+		return cred.Status, "decrypt_failed"
+	}
+	provider, err := g.store.GetProvider(ctx, cred.ProviderID)
+	if err != nil {
+		return cred.Status, "provider_unavailable"
+	}
+	if err := g.egress.CheckURL(provider.BaseURL); err != nil {
+		return cred.Status, "egress_blocked"
+	}
+	endpoint := strings.TrimRight(provider.BaseURL, "/") + "/models"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return cred.Status, "invalid_request"
+	}
+	if provider.Protocol == "gemini" {
+		req.Header.Set("x-goog-api-key", apiKey)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := g.egress.Client().Do(req)
+	if err != nil {
+		_ = g.store.UpdateCredentialStatus(ctx, cred.ID, cred.Status, "unreachable")
+		return cred.Status, "unreachable"
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		_ = g.store.UpdateCredentialStatus(ctx, cred.ID, "ok", "")
+		return "ok", ""
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		code := fmt.Sprintf("http_%d", resp.StatusCode)
+		_ = g.store.UpdateCredentialStatus(ctx, cred.ID, "invalid", code)
+		return "invalid", code
+	default:
+		code := fmt.Sprintf("http_%d", resp.StatusCode)
+		_ = g.store.UpdateCredentialStatus(ctx, cred.ID, cred.Status, code)
+		return cred.Status, code
+	}
+}
+
+// EstimatePromptTokens returns a coarse token estimate from the request JSON.
+func EstimatePromptTokens(chat upstream.ChatRequest) int {
+	raw, err := json.Marshal(chat.Messages)
+	if err != nil {
+		return 1
+	}
+	runes := utf8.RuneCount(raw)
+	if runes == 0 {
+		return 1
+	}
+	return runes/4 + 1
+}
+
+func sanitizeUpstreamMessage(body string) string {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return "upstream rejected the request"
+	}
+	var parsed struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body), &parsed); err == nil && parsed.Error.Message != "" {
+		body = parsed.Error.Message
+	}
+	body = strings.Join(strings.Fields(body), " ")
+	if r := []rune(body); len(r) > 240 {
+		body = string(r[:240]) + "…"
+	}
+	return body
+}
+
+func attemptOf(c Candidate, code string) Attempt {
+	return Attempt{ProviderID: c.Provider.ID, ModelKey: c.Model.ModelKey, CredentialID: c.Credential.ID, ErrorCode: code}
+}
+
+func cooldownKey(credID uuid.UUID, modelKey string) string {
+	return credID.String() + "|" + modelKey
+}
+
+// Cooldown is an in-memory, per-(credential, model) cool-down map. Single
+// instance deployments do not need to share it; a restart merely clears it.
+type Cooldown struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+// NewCooldown creates an empty Cooldown.
+func NewCooldown() *Cooldown { return &Cooldown{until: make(map[string]time.Time)} }
+
+// Active reports whether key is still cooling down.
+func (c *Cooldown) Active(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	until, ok := c.until[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(c.until, key)
+		return false
+	}
+	return true
+}
+
+// Set puts key on cool-down for d.
+func (c *Cooldown) Set(key string, d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.until) > 100000 {
+		now := time.Now()
+		for k, v := range c.until {
+			if now.After(v) {
+				delete(c.until, k)
+			}
+		}
+	}
+	c.until[key] = time.Now().Add(d)
+}
