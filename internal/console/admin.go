@@ -13,10 +13,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"github.com/316878750/freetoken/internal/catalog"
 	"github.com/316878750/freetoken/internal/httpx"
 	"github.com/316878750/freetoken/internal/store"
+	"github.com/316878750/freetoken/internal/vault"
 )
 
 // ---------------------------------------------------------------- admin middleware & routes
@@ -43,6 +45,12 @@ func (s *Server) mountAdminRoutes(r chi.Router) {
 		r.Post("/providers", s.handleAdminCreateProvider)
 		r.Patch("/providers/{id}", s.handleAdminUpdateProvider)
 		r.Post("/providers/{id}/discover", s.handleAdminDiscoverModels)
+		r.Get("/providers/{id}/keys", s.handleAdminListPlatformKeys)
+		r.Post("/providers/{id}/keys", s.handleAdminCreatePlatformKey)
+		r.Get("/keys/{keyId}", s.handleAdminGetPlatformKey)
+		r.Patch("/keys/{keyId}", s.handleAdminUpdatePlatformKey)
+		r.Delete("/keys/{keyId}", s.handleAdminRevokePlatformKey)
+		r.Post("/keys/{keyId}/test", s.handleAdminTestPlatformKey)
 		r.Get("/models", s.handleAdminListModels)
 		r.Post("/models", s.handleAdminCreateModel)
 		r.Patch("/models/{id}", s.handleAdminUpdateModel)
@@ -114,8 +122,9 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 
 type adminProviderView struct {
 	catalog.Provider
-	ModelCount int             `json:"model_count"`
-	Models     []catalog.Model `json:"models"`
+	ModelCount   int                       `json:"model_count"`
+	Models       []catalog.Model           `json:"models"`
+	PlatformKeys *store.PlatformKeySummary `json:"platform_keys,omitempty"`
 }
 
 func (s *Server) handleAdminListProviders(w http.ResponseWriter, r *http.Request) {
@@ -131,6 +140,12 @@ func (s *Server) handleAdminListProviders(w http.ResponseWriter, r *http.Request
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
+	keySums, err := s.store.PlatformKeySummaries(r.Context())
+	if err != nil {
+		s.logger.Error("platform key summaries failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
 	byProvider := make(map[string][]catalog.Model)
 	for _, m := range models {
 		byProvider[m.ProviderID] = append(byProvider[m.ProviderID], m)
@@ -141,7 +156,12 @@ func (s *Server) handleAdminListProviders(w http.ResponseWriter, r *http.Request
 		if ms == nil {
 			ms = []catalog.Model{}
 		}
-		views = append(views, adminProviderView{Provider: p, ModelCount: len(ms), Models: ms})
+		v := adminProviderView{Provider: p, ModelCount: len(ms), Models: ms}
+		if sum, ok := keySums[p.ID]; ok {
+			s := sum
+			v.PlatformKeys = &s
+		}
+		views = append(views, v)
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"providers": views})
 }
@@ -349,7 +369,25 @@ func (s *Server) handleAdminDiscoverModels(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	apiKey := strings.TrimSpace(req.APIKey)
-	if len(apiKey) < 8 || len(apiKey) > 512 {
+	if apiKey == "" {
+		// No key supplied: fall back to the first usable platform key.
+		keys, kerr := s.store.ListUsablePlatformKeys(r.Context(), provider.ID)
+		if kerr != nil {
+			s.logger.Error("list platform keys failed", "error", kerr)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+		if len(keys) == 0 {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key is required (or add a platform key for this provider first)")
+			return
+		}
+		apiKey, kerr = s.vault.DecryptPlatformKey(keys[0].ID.String(), keys[0].ProviderID, keys[0].KeyNonce, keys[0].KeyCiphertext)
+		if kerr != nil {
+			s.logger.Error("decrypt platform key failed", "error", kerr)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+	} else if len(apiKey) < 8 || len(apiKey) > 512 {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key must be between 8 and 512 characters")
 		return
 	}
@@ -580,4 +618,196 @@ func (s *Server) handleAdminAudit(w http.ResponseWriter, r *http.Request) {
 		entries = []store.AuditLog{}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+// ---------------------------------------------------------------- platform keys
+
+func (s *Server) handleAdminListPlatformKeys(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(chi.URLParam(r, "id"))
+	if _, err := s.store.GetProviderAny(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "provider not found")
+			return
+		}
+		s.logger.Error("load provider failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	keys, err := s.store.ListPlatformKeys(r.Context(), id)
+	if err != nil {
+		s.logger.Error("list platform keys failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	if keys == nil {
+		keys = []store.PlatformKey{}
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"keys": keys})
+}
+
+func (s *Server) handleAdminCreatePlatformKey(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r.Context())
+	id := strings.TrimSpace(chi.URLParam(r, "id"))
+	provider, err := s.store.GetProviderAny(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "provider not found")
+			return
+		}
+		s.logger.Error("load provider failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	if provider.TosStatus == "forbidden" {
+		httpx.WriteError(w, http.StatusForbidden, "provider_not_allowed", "this provider forbids platform-side key pooling; only user-provided keys may be used")
+		return
+	}
+	var req struct {
+		APIKey string `json:"api_key"`
+		Label  string `json:"label"`
+	}
+	if status, msg, err := httpx.DecodeJSON(w, r, &req, 8<<10); err != nil {
+		httpx.WriteError(w, status, "invalid_request", msg)
+		return
+	}
+	apiKey := strings.TrimSpace(req.APIKey)
+	if len(apiKey) < 8 || len(apiKey) > 512 {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key must be between 8 and 512 characters")
+		return
+	}
+	label := strings.TrimSpace(req.Label)
+	if label == "" {
+		label = "platform key"
+	}
+	if utf8.RuneCountInString(label) > 60 {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_label", "label must be at most 60 characters")
+		return
+	}
+	keyID := uuid.New()
+	nonce, ciphertext, err := s.vault.EncryptPlatformKey(keyID.String(), provider.ID, apiKey)
+	if err != nil {
+		s.logger.Error("encrypt platform key failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	created, err := s.store.CreatePlatformKey(r.Context(), store.PlatformKey{
+		ID:             keyID,
+		ProviderID:     provider.ID,
+		Label:          label,
+		KeyCiphertext:  ciphertext,
+		KeyNonce:       nonce,
+		KeyFingerprint: s.vault.Fingerprint("platform:"+provider.ID, apiKey),
+		KeyHint:        vault.KeyHint(apiKey),
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			httpx.WriteError(w, http.StatusConflict, "key_exists", "an identical platform key already exists for this provider")
+			return
+		}
+		s.logger.Error("create platform key failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	s.audit(r, u.ID, "admin.key.create", "platform_key", keyID.String(), map[string]any{"provider_id": provider.ID, "label": label})
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"key": created})
+}
+
+func (s *Server) handleAdminGetPlatformKey(w http.ResponseWriter, r *http.Request) {
+	key, ok := s.loadPlatformKey(w, r)
+	if !ok {
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"key": key})
+}
+
+// loadPlatformKey parses the {keyId} route param and fetches the active key,
+// writing the error response itself when it fails.
+func (s *Server) loadPlatformKey(w http.ResponseWriter, r *http.Request) (store.PlatformKey, bool) {
+	keyID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "keyId")))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "key id is not a valid UUID")
+		return store.PlatformKey{}, false
+	}
+	key, err := s.store.GetPlatformKey(r.Context(), keyID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "platform key not found")
+			return store.PlatformKey{}, false
+		}
+		s.logger.Error("get platform key failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return store.PlatformKey{}, false
+	}
+	return key, true
+}
+
+func (s *Server) handleAdminUpdatePlatformKey(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r.Context())
+	key, ok := s.loadPlatformKey(w, r)
+	if !ok {
+		return
+	}
+	var patch struct {
+		Label   *string `json:"label"`
+		Enabled *bool   `json:"enabled"`
+	}
+	if status, msg, err := httpx.DecodeJSON(w, r, &patch, 8<<10); err != nil {
+		httpx.WriteError(w, status, "invalid_request", msg)
+		return
+	}
+	updated := key
+	var err error
+	if patch.Label != nil {
+		label := strings.TrimSpace(*patch.Label)
+		if label == "" || utf8.RuneCountInString(label) > 60 {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_label", "label must be non-empty and at most 60 characters")
+			return
+		}
+		updated, err = s.store.UpdatePlatformKeyLabel(r.Context(), key.ID, label)
+		if err != nil {
+			s.logger.Error("update platform key label failed", "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+	}
+	if patch.Enabled != nil {
+		updated, err = s.store.SetPlatformKeyEnabled(r.Context(), key.ID, *patch.Enabled)
+		if err != nil {
+			s.logger.Error("set platform key enabled failed", "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+	}
+	s.audit(r, u.ID, "admin.key.update", "platform_key", key.ID.String(), map[string]any{"provider_id": key.ProviderID, "enabled": updated.Enabled, "status": updated.Status})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"key": updated})
+}
+
+func (s *Server) handleAdminRevokePlatformKey(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r.Context())
+	key, ok := s.loadPlatformKey(w, r)
+	if !ok {
+		return
+	}
+	if err := s.store.RevokePlatformKey(r.Context(), key.ID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "platform key not found")
+			return
+		}
+		s.logger.Error("revoke platform key failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	s.audit(r, u.ID, "admin.key.revoke", "platform_key", key.ID.String(), map[string]any{"provider_id": key.ProviderID, "label": key.Label})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAdminTestPlatformKey(w http.ResponseWriter, r *http.Request) {
+	key, ok := s.loadPlatformKey(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	status, detail := s.gateway.TestPlatformKey(ctx, key)
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"status": status, "detail": detail})
 }

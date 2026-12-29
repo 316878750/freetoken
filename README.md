@@ -16,15 +16,18 @@ BYOK（Bring Your Own Key）免费模型聚合网关：用户带上自己在 Gro
                                       │
                                       ├─ 鉴权（token hash）→ 配额预占（RPM/RPD/TPM）
                                       ├─ 路由：auto / provider/model / model_key
-                                      ├─ 解密凭据（KEK → 用户 DEK → AES-256-GCM）
+                                      ├─ 候选：BYOK 凭据优先 → 平台 key 池兜底（免费模型）
+                                      ├─ 解密凭据（KEK → 用户 DEK / 平台子密钥 → AES-256-GCM）
                                       ├─ 出站防护（域名 allowlist、DNS 校验、禁重定向）
                                       └─ 适配器（openai / gemini）→ 首字节前 429/5xx 冷却换候选
                                       
  浏览器 ── cookie ──▶ 127.0.0.1:8081  /api/* + 内嵌控制台
                          注册登录 · 凭据 CRUD/探活 · 平台 token · 用量
+                         管理员：渠道 / 平台 key 池 / 模型 / 审计
                                       
                      PostgreSQL 17：users / sessions / user_deks / providers /
-                     models / credentials / api_tokens / quota_windows /
+                     models / credentials / platform_keys / api_tokens /
+                     quota_windows / platform_quota_windows / user_platform_windows /
                      usage_events（按月分区）/ payment_events / audit_logs
 ```
 
@@ -148,11 +151,12 @@ OPENROUTER_API_KEY=sk-or-... \
 freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 ```
 
-当前已实现（阶段 A）：
+当前已实现（阶段 A + B）：
 
 - **渠道管理 Channels**：新建/编辑上游厂商（`id`、名称、协议 openai/anthropic/gemini、HTTPS base URL、docs/ToS 链接、ToS 状态、免费额度说明、启停）；保存后即时刷新出站域名白名单，新渠道立刻可被路由；禁用厂商立即从 `/v1/models` 与候选中移除。
-- **模型管理 Models**：模型广场的数据源；按厂商/关键词筛选，新增/编辑模型的显示名、能力（chat/tools/vision/embedding）、上下文、优先级、上游配额（RPM/RPD/TPM/TPD）、是否免费、启停；`Fetch models from upstream` 可用临时 key 拉取上游 `/models` 并逐个加入。
-- **审计日志 Audit**：最近 100 条管理员操作（`admin.provider.create` / `admin.provider.update` / `admin.model.create` / `admin.model.update` 等）。
+- **平台 key 池 Platform keys**：管理员为厂商录入平台持有的上游 key（独立加密域存储，界面只显示 `••••` 尾号）。用户没有某厂商的个人 key（或个人 key 触发限流）时，免费模型自动回落到平台池：`BYOK 永远优先 → 平台 key 轮询（最久未用优先）→ 失败冷却后切换`。平台流量同时受三层配额约束——key 自身按模型计的 RPM/RPD/TPM/TPD、用户套餐的平台配额（与个人 key 配额分开计）、以及 ToS 状态为 `forbidden` 的厂商拒绝入池。支持逐个 key 的探活（Test）、启停、改名与吊销；坏 key 会被自动标记 `invalid` 并剔除出轮询，池内剩余 key 继续服务。Overview 显示用户当日平台池用量；Usage 页每条请求标注 `byok` / `platform` 来源（响应头 `X-Route-Source`）。开关 `FREETOKEN_PLATFORM_POOL_ENABLED`（默认开启）可整体停用。
+- **模型管理 Models**：模型广场的数据源；按厂商/关键词筛选，新增/编辑模型的显示名、能力（chat/tools/vision/embedding）、上下文、优先级、上游配额（RPM/RPD/TPM/TPD）、是否免费、启停；`Fetch models from upstream` 可用临时 key 或已登记的平台 key 拉取上游 `/models` 并逐个加入。
+- **审计日志 Audit**：最近 100 条管理员操作（`admin.provider.*` / `admin.model.*` / `admin.key.*` 等）。
 - **种子不覆盖管理员编辑**：`providers` / `models` 新增 `origin` 与 `admin_locked`；管理员改过或新建的行在启动 seed 时保持原样，未改动的内置行仍随代码更新。
 - 管理 API 全部位于控制面 `/api/admin/*`，需要 `role=admin` 会话（非管理员返回 403 `admin_required`），所有变更写入 `audit_logs`。
 
@@ -175,6 +179,7 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 | `FREETOKEN_SEED_CATALOG` | `true` | 启动时 upsert 内置目录 |
 | `FREETOKEN_ALLOW_PRIVATE_EGRESS` | `false` | 仅开发环境可开启，生产环境开启会启动失败 |
 | `FREETOKEN_ALLOW_CUSTOM_PROVIDERS` | `false` | 是否允许用户添加自定义 OpenAI 兼容端点（第三方中转/自建网关），见下文 |
+| `FREETOKEN_PLATFORM_POOL_ENABLED` | `true` | 是否启用平台 key 池（免费模型在用户无个人 key 时回落平台 key），见"管理后台" |
 | `FREETOKEN_UPSTREAM_PROXY` | 空 | 上游调用走指定代理（`http://`、`https://`、`socks5://`、`socks5h://`）。用于本机或机房无法直连 Groq/Cerebras 等厂商的网络；设置后目标域名解析与 IP 校验由代理完成，厂商域名 allowlist、HTTPS 与禁重定向仍然生效 |
 | `FREETOKEN_TRUST_PROXY` | `false` | 是否信任 `X-Forwarded-For` |
 | `FREETOKEN_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
@@ -230,7 +235,7 @@ go test ./... -timeout 8m
 - 目前仅实现 `openai` 与 `gemini` 协议适配器；`anthropic` 协议、`/v1/embeddings`、`/v1/models` 的完整 OpenAI 兼容字段尚未实现。
 - 自定义端点仅支持 OpenAI 兼容协议（`/chat/completions` 与 `/models`），不支持自定义请求头、模型名映射或按端点限流。
 - 支付/套餐升级（`payment_events` 表已建）尚未接入。
-- 管理后台（管理员角色已可创建）尚未提供界面。
+- 管理后台已提供 Web 界面（渠道/平台 key/模型/审计）；计费定价、分组折扣、用户钱包管理在路线图中（阶段 C）。
 - 中国区（`cn`）未开放，按计划首发只做海外区。
 
 ## 许可证

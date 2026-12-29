@@ -34,10 +34,11 @@ var (
 
 // Vault performs envelope encryption with a single master key.
 type Vault struct {
-	kek        []byte
-	wrapAEAD   cipher.AEAD
-	fpKey      []byte
-	kekVersion int
+	kek          []byte
+	wrapAEAD     cipher.AEAD
+	platformAEAD cipher.AEAD
+	fpKey        []byte
+	kekVersion   int
 }
 
 // New builds a Vault from a 32-byte master key. Sub-keys are derived with
@@ -61,9 +62,20 @@ func New(masterKey []byte, kekVersion int) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Platform-held keys (the platform key pool) use their own sub-key derived
+	// from the master KEK, so they never share a key/nonce space with user
+	// DEKs or wrapped DEKs.
+	platformBlock, err := aes.NewCipher(derive(masterKey, "freetoken/platform-credential/v1"))
+	if err != nil {
+		return nil, err
+	}
+	platformAEAD, err := cipher.NewGCM(platformBlock)
+	if err != nil {
+		return nil, err
+	}
 	kek := make([]byte, len(masterKey))
 	copy(kek, masterKey)
-	return &Vault{kek: kek, wrapAEAD: wrapAEAD, fpKey: fpKey, kekVersion: kekVersion}, nil
+	return &Vault{kek: kek, wrapAEAD: wrapAEAD, platformAEAD: platformAEAD, fpKey: fpKey, kekVersion: kekVersion}, nil
 }
 
 // credentialAEAD builds the per-user credential cipher from the user's DEK.
@@ -157,6 +169,32 @@ func (v *Vault) DecryptCredential(dek []byte, userID int64, credentialID, provid
 	return string(plain), nil
 }
 
+// EncryptPlatformKey encrypts a platform-held upstream API key. The AAD binds
+// the ciphertext to the platform key id and provider so it cannot be moved to
+// another key or provider row.
+func (v *Vault) EncryptPlatformKey(keyID, providerID, plaintext string) (nonce, ciphertext []byte, err error) {
+	nonce = make([]byte, nonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, nil, fmt.Errorf("vault: nonce: %w", err)
+	}
+	aad := platformKeyAAD(keyID, providerID)
+	ciphertext = v.platformAEAD.Seal(nil, nonce, []byte(plaintext), aad)
+	return nonce, ciphertext, nil
+}
+
+// DecryptPlatformKey reverses EncryptPlatformKey.
+func (v *Vault) DecryptPlatformKey(keyID, providerID string, nonce, ciphertext []byte) (string, error) {
+	if len(nonce) != nonceSize {
+		return "", ErrDecrypt
+	}
+	aad := platformKeyAAD(keyID, providerID)
+	plain, err := v.platformAEAD.Open(nil, nonce, ciphertext, aad)
+	if err != nil {
+		return "", ErrDecrypt
+	}
+	return string(plain), nil
+}
+
 // Fingerprint returns a keyed, non-reversible identifier used to reject
 // duplicate credentials without storing a plain hash of the secret.
 func (v *Vault) Fingerprint(providerID, apiKey string) []byte {
@@ -189,4 +227,8 @@ func dekAAD(userID int64, kekVersion int) []byte {
 
 func credentialAAD(userID int64, credentialID, providerID string) []byte {
 	return []byte(fmt.Sprintf("freetoken:cred:v1:user:%d:cred:%s:provider:%s", userID, credentialID, providerID))
+}
+
+func platformKeyAAD(keyID, providerID string) []byte {
+	return []byte("platform|" + keyID + "|" + providerID)
 }

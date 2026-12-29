@@ -19,6 +19,7 @@ import (
 
 	"github.com/316878750/freetoken/internal/catalog"
 	"github.com/316878750/freetoken/internal/egress"
+	"github.com/316878750/freetoken/internal/plans"
 	"github.com/316878750/freetoken/internal/store"
 	"github.com/316878750/freetoken/internal/upstream"
 	"github.com/316878750/freetoken/internal/vault"
@@ -33,11 +34,13 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
-// Candidate is one (provider, model, user credential) route option.
+// Candidate is one (provider, model, credential or platform key) route option.
 type Candidate struct {
-	Provider   catalog.Provider
-	Model      catalog.Model
-	Credential store.Credential
+	Provider    catalog.Provider
+	Model       catalog.Model
+	Credential  store.Credential
+	PlatformKey *store.PlatformKey
+	Source      string // "byok" | "platform" | "custom"
 }
 
 // Attempt describes one tried candidate.
@@ -58,6 +61,8 @@ type Outcome struct {
 	DayStart       time.Time
 	PromptEstimate int
 	Attempts       []Attempt
+	PlatformKeyID  *uuid.UUID
+	Source         string
 }
 
 // Gateway coordinates the data plane.
@@ -70,6 +75,7 @@ type Gateway struct {
 	upstreamTimeout time.Duration
 	now             func() time.Time
 	allowCustom     bool
+	platformPool    bool
 }
 
 // New constructs a Gateway.
@@ -92,6 +98,14 @@ func (g *Gateway) SetCustomProvidersEnabled(enabled bool) { g.allowCustom = enab
 
 // CustomProvidersEnabled reports whether custom endpoints are enabled.
 func (g *Gateway) CustomProvidersEnabled() bool { return g.allowCustom }
+
+// SetPlatformPoolEnabled toggles the platform key pool
+// (FREETOKEN_PLATFORM_POOL_ENABLED). When disabled, platform keys are neither
+// listed nor routed.
+func (g *Gateway) SetPlatformPoolEnabled(enabled bool) { g.platformPool = enabled }
+
+// PlatformPoolEnabled reports whether the platform key pool is enabled.
+func (g *Gateway) PlatformPoolEnabled() bool { return g.platformPool }
 
 const customProviderPrefix = "custom:"
 
@@ -149,7 +163,11 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 	for _, p := range providers {
 		providerByID[p.ID] = p
 	}
-	credsByProvider := make(map[string][]store.Credential)
+	type credCand struct {
+		cred   store.Credential
+		source string
+	}
+	credsByProvider := make(map[string][]credCand)
 	for _, c := range creds {
 		if !c.Enabled || c.Status == "invalid" || c.Status == "revoked" {
 			continue
@@ -157,11 +175,11 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 		if c.EndpointID != nil {
 			if g.allowCustom {
 				pid := customProviderID(*c.EndpointID)
-				credsByProvider[pid] = append(credsByProvider[pid], c)
+				credsByProvider[pid] = append(credsByProvider[pid], credCand{cred: c, source: "custom"})
 			}
 			continue
 		}
-		credsByProvider[c.ProviderID] = append(credsByProvider[c.ProviderID], c)
+		credsByProvider[c.ProviderID] = append(credsByProvider[c.ProviderID], credCand{cred: c, source: "byok"})
 	}
 	if g.allowCustom {
 		endpoints, err := g.store.ListUserEndpoints(ctx, user.ID)
@@ -172,6 +190,25 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 			p := providerForEndpoint(ep)
 			providerByID[p.ID] = p
 			models = append(models, modelsForEndpoint(ep)...)
+		}
+	}
+	// Platform key pool: candidate keys per provider, only when the pool is on
+	// and the user's plan allows platform usage.
+	platformKeys := make(map[string][]store.PlatformKey)
+	platformAllowed := g.platformPool && plans.For(user.Plan).PlatformAllowed()
+	if platformAllowed {
+		providerIDs, err := g.store.ListPlatformProviderIDs(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, pid := range providerIDs {
+			keys, err := g.store.ListUsablePlatformKeys(ctx, pid)
+			if err != nil {
+				return nil, err
+			}
+			if len(keys) > 0 {
+				platformKeys[pid] = keys
+			}
 		}
 	}
 
@@ -190,13 +227,21 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 		if !supportsRequest(m, chat) {
 			continue
 		}
-		for _, c := range credsByProvider[m.ProviderID] {
-			out = append(out, Candidate{Provider: p, Model: m, Credential: c})
+		for _, cc := range credsByProvider[m.ProviderID] {
+			out = append(out, Candidate{Provider: p, Model: m, Credential: cc.cred, Source: cc.source})
+		}
+		// Platform pool candidates come after the user's own credentials for the
+		// same model, and only serve upstream-free models.
+		if platformAllowed && m.IsFree {
+			for i := range platformKeys[m.ProviderID] {
+				key := platformKeys[m.ProviderID][i]
+				out = append(out, Candidate{Provider: p, Model: m, PlatformKey: &key, Source: "platform"})
+			}
 		}
 	}
 	if len(out) == 0 {
 		return nil, &Error{Status: http.StatusBadRequest, Code: "no_candidates",
-			Message: "no usable credential for the requested model; add or fix a provider key in the console"}
+			Message: "no usable credential for the requested model; add your own provider key in the console or use a model available on the platform"}
 	}
 	return out, nil
 }
@@ -259,12 +304,21 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 		return nil, nil, err
 	}
 
+	limits := plans.For(user.Plan)
+	userPlatformConsumed := false
+	userPlatformDenied := false
+
 	var attempts []Attempt
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
 			return nil, attempts, ctx.Err()
 		}
-		key := cooldownKey(cand.Credential.ID, cand.Model.ModelKey)
+		isPlatform := cand.PlatformKey != nil
+		if isPlatform && userPlatformDenied {
+			attempts = append(attempts, attemptOf(cand, "platform_quota_exceeded"))
+			continue
+		}
+		key := cooldownKeyFor(cand)
 		if g.cooldown.Active(key) {
 			attempts = append(attempts, attemptOf(cand, "cooldown"))
 			continue
@@ -274,53 +328,134 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 		minuteStart := now.Truncate(time.Minute)
 		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 		q := cand.Model.Quota
-
-		ok, err := g.store.ConsumeRequest(ctx, cand.Credential.ID, cand.Model.ModelKey, "minute", minuteStart, q.RPM)
-		if err != nil {
-			return nil, attempts, err
-		}
-		if !ok {
-			attempts = append(attempts, attemptOf(cand, "rpm_exhausted"))
-			continue
-		}
-		ok, err = g.store.ConsumeRequest(ctx, cand.Credential.ID, cand.Model.ModelKey, "day", dayStart, q.RPD)
-		if err != nil {
-			return nil, attempts, err
-		}
-		if !ok {
-			attempts = append(attempts, attemptOf(cand, "rpd_exhausted"))
-			continue
-		}
-
 		promptEst := EstimatePromptTokens(chat)
 		reserve := promptEst + 512
 		if chat.MaxTokens != nil && *chat.MaxTokens > 0 {
 			reserve = promptEst + *chat.MaxTokens
 		}
-		if q.TPM > 0 {
-			ok, err = g.store.ReserveTokens(ctx, cand.Credential.ID, cand.Model.ModelKey, "minute", minuteStart, q.TPM, reserve)
+
+		// The user's platform pool quota is consumed once per request, before
+		// the first platform key is tried.
+		if isPlatform && !userPlatformConsumed {
+			ok, err := g.store.ConsumeUserPlatformRequest(ctx, user.ID, "minute", minuteStart, limits.PlatformRPM)
 			if err != nil {
 				return nil, attempts, err
 			}
+			if ok {
+				ok, err = g.store.ConsumeUserPlatformRequest(ctx, user.ID, "day", dayStart, limits.PlatformRPD)
+				if err != nil {
+					return nil, attempts, err
+				}
+			}
+			if ok && limits.PlatformTPM > 0 {
+				ok, err = g.store.ReserveUserPlatformTokens(ctx, user.ID, "minute", minuteStart, limits.PlatformTPM, reserve)
+				if err != nil {
+					return nil, attempts, err
+				}
+			}
+			if ok && limits.PlatformTPD > 0 {
+				ok, err = g.store.ReserveUserPlatformTokens(ctx, user.ID, "day", dayStart, limits.PlatformTPD, reserve)
+				if err != nil {
+					return nil, attempts, err
+				}
+			}
 			if !ok {
-				attempts = append(attempts, attemptOf(cand, "tpm_exhausted"))
+				userPlatformDenied = true
+				attempts = append(attempts, attemptOf(cand, "platform_quota_exceeded"))
 				continue
 			}
+			userPlatformConsumed = true
 		}
-		if q.TPD > 0 {
-			ok, err = g.store.ReserveTokens(ctx, cand.Credential.ID, cand.Model.ModelKey, "day", dayStart, q.TPD, reserve)
+
+		// Per-key (platform) or per-credential (BYOK) upstream quota windows.
+		if isPlatform {
+			ok, err := g.store.ConsumePlatformRequest(ctx, cand.PlatformKey.ID, cand.Model.ModelKey, "minute", minuteStart, q.RPM)
+			if err != nil {
+				return nil, attempts, err
+			}
+			if ok {
+				ok, err = g.store.ConsumePlatformRequest(ctx, cand.PlatformKey.ID, cand.Model.ModelKey, "day", dayStart, q.RPD)
+				if err != nil {
+					return nil, attempts, err
+				}
+			}
+			if !ok {
+				attempts = append(attempts, attemptOf(cand, "rpm_exhausted"))
+				continue
+			}
+			if q.TPM > 0 {
+				ok, err = g.store.ReservePlatformTokens(ctx, cand.PlatformKey.ID, cand.Model.ModelKey, "minute", minuteStart, q.TPM, reserve)
+				if err != nil {
+					return nil, attempts, err
+				}
+				if !ok {
+					attempts = append(attempts, attemptOf(cand, "tpm_exhausted"))
+					continue
+				}
+			}
+			if q.TPD > 0 {
+				ok, err = g.store.ReservePlatformTokens(ctx, cand.PlatformKey.ID, cand.Model.ModelKey, "day", dayStart, q.TPD, reserve)
+				if err != nil {
+					return nil, attempts, err
+				}
+				if !ok {
+					attempts = append(attempts, attemptOf(cand, "tpd_exhausted"))
+					continue
+				}
+			}
+		} else {
+			ok, err := g.store.ConsumeRequest(ctx, cand.Credential.ID, cand.Model.ModelKey, "minute", minuteStart, q.RPM)
 			if err != nil {
 				return nil, attempts, err
 			}
 			if !ok {
-				attempts = append(attempts, attemptOf(cand, "tpd_exhausted"))
+				attempts = append(attempts, attemptOf(cand, "rpm_exhausted"))
 				continue
+			}
+			ok, err = g.store.ConsumeRequest(ctx, cand.Credential.ID, cand.Model.ModelKey, "day", dayStart, q.RPD)
+			if err != nil {
+				return nil, attempts, err
+			}
+			if !ok {
+				attempts = append(attempts, attemptOf(cand, "rpd_exhausted"))
+				continue
+			}
+			if q.TPM > 0 {
+				ok, err = g.store.ReserveTokens(ctx, cand.Credential.ID, cand.Model.ModelKey, "minute", minuteStart, q.TPM, reserve)
+				if err != nil {
+					return nil, attempts, err
+				}
+				if !ok {
+					attempts = append(attempts, attemptOf(cand, "tpm_exhausted"))
+					continue
+				}
+			}
+			if q.TPD > 0 {
+				ok, err = g.store.ReserveTokens(ctx, cand.Credential.ID, cand.Model.ModelKey, "day", dayStart, q.TPD, reserve)
+				if err != nil {
+					return nil, attempts, err
+				}
+				if !ok {
+					attempts = append(attempts, attemptOf(cand, "tpd_exhausted"))
+					continue
+				}
 			}
 		}
 
-		apiKey, err := g.decryptCredential(ctx, user.ID, cand.Credential)
-		if err != nil {
-			return nil, attempts, fmt.Errorf("decrypt credential: %w", err)
+		var apiKey string
+		if isPlatform {
+			apiKey, err = g.decryptPlatformKey(cand.PlatformKey)
+			if err != nil {
+				_ = g.store.UpdatePlatformKeyStatus(ctx, cand.PlatformKey.ID, "invalid", "decrypt_failed")
+				g.cooldown.Set(key, 10*time.Minute)
+				attempts = append(attempts, attemptOf(cand, "key_decrypt_failed"))
+				continue
+			}
+		} else {
+			apiKey, err = g.decryptCredential(ctx, user.ID, cand.Credential)
+			if err != nil {
+				return nil, attempts, fmt.Errorf("decrypt credential: %w", err)
+			}
 		}
 		adapter := g.adapters[cand.Provider.Protocol]
 		if adapter == nil {
@@ -360,13 +495,21 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			if errors.As(callErr, &he) {
 				switch {
 				case he.StatusCode == http.StatusUnauthorized || he.StatusCode == http.StatusForbidden:
-					_ = g.store.UpdateCredentialStatus(ctx, cand.Credential.ID, "invalid", fmt.Sprintf("http_%d", he.StatusCode))
+					if isPlatform {
+						_ = g.store.UpdatePlatformKeyStatus(ctx, cand.PlatformKey.ID, "invalid", fmt.Sprintf("http_%d", he.StatusCode))
+					} else {
+						_ = g.store.UpdateCredentialStatus(ctx, cand.Credential.ID, "invalid", fmt.Sprintf("http_%d", he.StatusCode))
+					}
 					g.cooldown.Set(key, 10*time.Minute)
 					g.recordFailure(user, token, cand, requestID, promptEst, latency, "invalid_key", fmt.Sprintf("http_%d", he.StatusCode))
 					attempts = append(attempts, attemptOf(cand, "invalid_key"))
 					continue
 				case he.StatusCode == http.StatusTooManyRequests:
-					_ = g.store.UpdateCredentialStatus(ctx, cand.Credential.ID, "rate_limited", "http_429")
+					if isPlatform {
+						_ = g.store.UpdatePlatformKeyStatus(ctx, cand.PlatformKey.ID, "rate_limited", "http_429")
+					} else {
+						_ = g.store.UpdateCredentialStatus(ctx, cand.Credential.ID, "rate_limited", "http_429")
+					}
 					g.cooldown.Set(key, 60*time.Second)
 					g.recordFailure(user, token, cand, requestID, promptEst, latency, "rate_limited", "http_429")
 					attempts = append(attempts, attemptOf(cand, "rate_limited"))
@@ -399,6 +542,15 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			continue
 		}
 
+		var platformKeyID *uuid.UUID
+		if isPlatform {
+			id := cand.PlatformKey.ID
+			platformKeyID = &id
+			bg, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = g.store.TouchPlatformKeyUsed(bg, id)
+			cancel()
+		}
+
 		return &Outcome{
 			Response:       resp,
 			Candidate:      cand,
@@ -408,9 +560,18 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			DayStart:       dayStart,
 			PromptEstimate: promptEst,
 			Attempts:       attempts,
+			PlatformKeyID:  platformKeyID,
+			Source:         cand.Source,
 		}, attempts, nil
 	}
 
+	if userPlatformDenied {
+		return nil, attempts, &Error{
+			Status:  http.StatusTooManyRequests,
+			Code:    "platform_quota_exceeded",
+			Message: "platform pool quota reached for your plan (requests or tokens); add your own provider key in the console or upgrade your plan",
+		}
+	}
 	return nil, attempts, &Error{
 		Status:  http.StatusTooManyRequests,
 		Code:    "all_candidates_exhausted",
@@ -432,23 +593,34 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 
 	credID := o.Candidate.Credential.ID
 	modelKey := o.Candidate.Model.ModelKey
-	_ = g.store.AddOutputTokens(bg, credID, modelKey, "minute", o.MinuteStart, usage.CompletionTokens)
-	_ = g.store.AddOutputTokens(bg, credID, modelKey, "day", o.DayStart, usage.CompletionTokens)
+	var credIDPtr *uuid.UUID
+	if o.PlatformKeyID == nil {
+		_ = g.store.AddOutputTokens(bg, credID, modelKey, "minute", o.MinuteStart, usage.CompletionTokens)
+		_ = g.store.AddOutputTokens(bg, credID, modelKey, "day", o.DayStart, usage.CompletionTokens)
+		id := credID
+		credIDPtr = &id
+	} else {
+		_ = g.store.AddPlatformOutputTokens(bg, *o.PlatformKeyID, modelKey, "minute", o.MinuteStart, usage.CompletionTokens)
+		_ = g.store.AddPlatformOutputTokens(bg, *o.PlatformKeyID, modelKey, "day", o.DayStart, usage.CompletionTokens)
+		_ = g.store.AddUserPlatformOutputTokens(bg, user.ID, "minute", o.MinuteStart, usage.CompletionTokens)
+		_ = g.store.AddUserPlatformOutputTokens(bg, user.ID, "day", o.DayStart, usage.CompletionTokens)
+	}
 
 	tokenID := token.ID
-	credIDCopy := credID
 	_ = g.store.InsertUsageEvent(bg, store.UsageEvent{
-		UserID:       user.ID,
-		APITokenID:   &tokenID,
-		CredentialID: &credIDCopy,
-		ProviderID:   o.Candidate.Provider.ID,
-		ModelKey:     modelKey,
-		RequestID:    o.RequestID,
-		InputTokens:  usage.PromptTokens,
-		OutputTokens: usage.CompletionTokens,
-		LatencyMS:    int(g.now().Sub(o.Started).Milliseconds()),
-		Status:       status,
-		ErrorCode:    errCode,
+		UserID:        user.ID,
+		APITokenID:    &tokenID,
+		CredentialID:  credIDPtr,
+		PlatformKeyID: o.PlatformKeyID,
+		ProviderID:    o.Candidate.Provider.ID,
+		ModelKey:      modelKey,
+		RequestID:     o.RequestID,
+		InputTokens:   usage.PromptTokens,
+		OutputTokens:  usage.CompletionTokens,
+		LatencyMS:     int(g.now().Sub(o.Started).Milliseconds()),
+		Status:        status,
+		ErrorCode:     errCode,
+		RouteSource:   o.Source,
 	})
 }
 
@@ -456,20 +628,37 @@ func (g *Gateway) recordFailure(user store.User, token store.APIToken, cand Cand
 	bg, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	tokenID := token.ID
-	credID := cand.Credential.ID
+	var credIDPtr *uuid.UUID
+	if cand.PlatformKey == nil {
+		id := cand.Credential.ID
+		credIDPtr = &id
+	}
+	var platformKeyPtr *uuid.UUID
+	if cand.PlatformKey != nil {
+		id := cand.PlatformKey.ID
+		platformKeyPtr = &id
+	}
 	_ = g.store.InsertUsageEvent(bg, store.UsageEvent{
-		UserID:       user.ID,
-		APITokenID:   &tokenID,
-		CredentialID: &credID,
-		ProviderID:   cand.Provider.ID,
-		ModelKey:     cand.Model.ModelKey,
-		RequestID:    requestID,
-		InputTokens:  promptEst,
-		OutputTokens: 0,
-		LatencyMS:    latency,
-		Status:       status,
-		ErrorCode:    errCode,
+		UserID:        user.ID,
+		APITokenID:    &tokenID,
+		CredentialID:  credIDPtr,
+		PlatformKeyID: platformKeyPtr,
+		ProviderID:    cand.Provider.ID,
+		ModelKey:      cand.Model.ModelKey,
+		RequestID:     requestID,
+		InputTokens:   promptEst,
+		OutputTokens:  0,
+		LatencyMS:     latency,
+		Status:        status,
+		ErrorCode:     errCode,
+		RouteSource:   cand.Source,
 	})
+}
+
+// decryptPlatformKey decrypts a platform-held upstream key (KEK-derived
+// platform sub-key; no user DEK involved).
+func (g *Gateway) decryptPlatformKey(k *store.PlatformKey) (string, error) {
+	return g.vault.DecryptPlatformKey(k.ID.String(), k.ProviderID, k.KeyNonce, k.KeyCiphertext)
 }
 
 func (g *Gateway) decryptCredential(ctx context.Context, userID int64, c store.Credential) (string, error) {
@@ -541,6 +730,53 @@ func (g *Gateway) TestCredential(ctx context.Context, user store.User, cred stor
 		detail := upstreamErrorDetail(resp.StatusCode, body)
 		_ = g.store.UpdateCredentialStatus(ctx, cred.ID, cred.Status, detail)
 		return cred.Status, detail
+	}
+}
+
+// TestPlatformKey probes the provider's /models endpoint with a platform key
+// and updates the key status. Same protected egress path as user keys.
+func (g *Gateway) TestPlatformKey(ctx context.Context, key store.PlatformKey) (string, string) {
+	apiKey, err := g.decryptPlatformKey(&key)
+	if err != nil {
+		return key.Status, "decrypt_failed"
+	}
+	provider, err := g.store.GetProviderAny(ctx, key.ProviderID)
+	if err != nil {
+		return key.Status, "provider_unavailable"
+	}
+	if err := g.checkProviderURL(provider); err != nil {
+		return key.Status, "egress_blocked"
+	}
+	endpoint := strings.TrimRight(provider.BaseURL, "/") + "/models"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return key.Status, "invalid_request"
+	}
+	if provider.Protocol == "gemini" {
+		req.Header.Set("x-goog-api-key", apiKey)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := g.egress.Client().Do(req)
+	if err != nil {
+		_ = g.store.UpdatePlatformKeyStatus(ctx, key.ID, key.Status, "unreachable")
+		return key.Status, "unreachable"
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		_ = g.store.UpdatePlatformKeyStatus(ctx, key.ID, "ok", "")
+		return "ok", ""
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		detail := upstreamErrorDetail(resp.StatusCode, body)
+		_ = g.store.UpdatePlatformKeyStatus(ctx, key.ID, "invalid", detail)
+		return "invalid", detail
+	default:
+		detail := upstreamErrorDetail(resp.StatusCode, body)
+		_ = g.store.UpdatePlatformKeyStatus(ctx, key.ID, key.Status, detail)
+		return key.Status, detail
 	}
 }
 
@@ -787,6 +1023,15 @@ func attemptOf(c Candidate, code string) Attempt {
 
 func cooldownKey(credID uuid.UUID, modelKey string) string {
 	return credID.String() + "|" + modelKey
+}
+
+// cooldownKeyFor namespaces the in-memory cooldown by candidate source so a
+// platform key and a user credential never collide.
+func cooldownKeyFor(c Candidate) string {
+	if c.PlatformKey != nil {
+		return "pk:" + c.PlatformKey.ID.String() + "|" + c.Model.ModelKey
+	}
+	return cooldownKey(c.Credential.ID, c.Model.ModelKey)
 }
 
 // Cooldown is an in-memory, per-(credential, model) cool-down map. Single

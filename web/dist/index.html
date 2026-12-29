@@ -149,6 +149,7 @@
 
   var state = { user: null, summary: null, catalog: null, creds: [], tokens: [], usage: null, endpoints: [], section: "overview", newToken: null,
     admin: { providers: [], models: [], audit: [], stats: null }, adminEdit: { provider: null, model: null }, discover: null,
+    adminKeys: { providerId: null, keys: [] },
     adminModelFilter: "", adminModelQuery: "" };
 
   // ------------------------------------------------------------ helpers
@@ -379,6 +380,20 @@
       stat("Errors (7d)", usage.errors, "Failed attempts")
     ));
 
+    var pu = sm.platform_usage;
+    if (pu && sm.features && sm.features.platform_pool) {
+      var pl = pu.limits || {};
+      main.appendChild(el("div", { class: "card" },
+        el("h2", { text: "Platform pool (today, UTC)" }),
+        el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Shared platform keys are used when you have no personal key for a provider (free models only). Counts against your plan's platform quota, separate from your own keys." }),
+        el("div", { class: "grid stats" },
+          stat("Requests", pu.requests || 0, "RPD " + (pl.rpd || 0) + " · RPM " + (pl.rpm || 0)),
+          stat("Input tokens", (pu.input_tokens || 0).toLocaleString(), "TPM " + (pl.tpm || 0).toLocaleString()),
+          stat("Output tokens", (pu.output_tokens || 0).toLocaleString(), "TPD " + (pl.tpd || 0).toLocaleString())
+        )
+      ));
+    }
+
     var base = window.location.origin.replace(/:\d+$/, ":8080");
     var snippet = "curl " + base + "/v1/chat/completions \\\n  -H \"Authorization: Bearer ft_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"auto\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'";
     main.appendChild(el("div", { class: "card" },
@@ -418,6 +433,12 @@
     var endpoints = state.endpoints || [];
 
     main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Provider keys" }), el("span", { class: "hint", text: "Encrypted at rest with per-user envelope keys" })));
+
+    if (sm.features && sm.features.platform_pool) {
+      main.appendChild(el("div", { class: "card", style: "border-left:3px solid var(--ok,#2a9d5c)" },
+        el("p", { class: "muted", style: "margin:0;font-size:12px", text: "Platform pool is available: for free-tier models, requests fall back to shared platform keys when you have no personal key for that provider (or when your personal key hits its limit). Platform-pool traffic counts against your plan's separate platform quota. Prefer adding your own key first — BYOK always wins." })
+      ));
+    }
 
     var providers = ((state.catalog && state.catalog.providers) || []).filter(function (p) { return p.enabled && p.tos_status !== "forbidden"; });
     var sel = el("select", null, providers.map(function (p) { return el("option", { value: p.id, text: p.name + " (" + p.id + ")" }); }));
@@ -689,11 +710,13 @@
     var events = data.events || [];
     var rows = events.map(function (e) {
       var kind = e.status === "ok" ? "ok" : (e.status === "rate_limited" ? "warn" : "bad");
+      var route = e.route_source === "platform" ? badge("platform", "warn") : (e.route_source ? badge(e.route_source, "ok") : el("span", { class: "muted", text: "—" }));
       return el("tr", null,
         el("td", { class: "muted", text: fmtTime(e.created_at) }),
         el("td", { class: "mono", text: e.provider_id }),
         el("td", { class: "mono", text: e.model_key }),
         el("td", null, badge(e.status, kind)),
+        el("td", null, route),
         el("td", { class: "mono", text: String(e.input_tokens) }),
         el("td", { class: "mono", text: String(e.output_tokens) }),
         el("td", { class: "mono", text: e.latency_ms + " ms" })
@@ -703,7 +726,7 @@
       el("h2", { text: "Recent requests" }),
       events.length ? el("div", { class: "table-wrap" }, el("table", null,
         el("thead", null, el("tr", null,
-          el("th", { text: "Time" }), el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Status" }),
+          el("th", { text: "Time" }), el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Status" }), el("th", { text: "Route" }),
           el("th", { text: "In" }), el("th", { text: "Out" }), el("th", { text: "Latency" })
         )),
         el("tbody", null, rows)
@@ -824,6 +847,14 @@
       var tosKind = p.tos_status === "allowed" ? "ok" : (p.tos_status === "caution" ? "warn" : "bad");
       var editBtn = el("button", { class: "btn small", text: "Edit", onclick: function () { state.adminEdit.provider = p; state.section = "admin-channels"; renderShell(); } });
       var modelsBtn = el("button", { class: "btn small", text: "Models (" + p.model_count + ")", onclick: function () { state.adminModelFilter = p.id; state.section = "admin-models"; renderShell(); } });
+      var keysBtn = p.id === "custom" ? null : el("button", {
+        class: "btn small", text: "Keys",
+        onclick: async function () {
+          state.adminKeys.providerId = p.id;
+          await loadAdminKeys();
+          renderShell();
+        }
+      });
       var toggleBtn = el("button", {
         class: "btn small", text: p.enabled ? "Disable" : "Enable",
         onclick: async function () {
@@ -834,6 +865,8 @@
           } catch (err) { toast(err.message, true); }
         }
       });
+      var pk = p.platform_keys;
+      var keysCell = p.id === "custom" ? el("span", { class: "muted", text: "—" }) : el("span", { class: "mono", text: pk ? pk.usable + " / " + pk.total : "0 / 0" });
       return el("tr", null,
         el("td", null, el("div", null, p.name, " ", p.id === "custom" ? badge("placeholder", "warn") : null), el("div", { class: "muted mono", style: "font-size:11px", text: p.id })),
         el("td", { class: "mono", text: p.protocol }),
@@ -841,18 +874,138 @@
         el("td", null, badge(p.tos_status, tosKind)),
         el("td", null, p.enabled ? badge("enabled", "ok") : badge("disabled", "warn")),
         el("td", { class: "mono", text: String(p.model_count) }),
-        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap" }, p.id === "custom" ? null : editBtn, modelsBtn, p.id === "custom" ? null : toggleBtn))
+        el("td", null, keysCell),
+        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap" }, p.id === "custom" ? null : editBtn, modelsBtn, keysBtn, p.id === "custom" ? null : toggleBtn))
       );
     });
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Providers (" + state.admin.providers.length + ")" }),
       el("div", { class: "table-wrap" }, el("table", null,
-        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "Protocol" }), el("th", { text: "Base URL" }), el("th", { text: "ToS" }), el("th", { text: "Status" }), el("th", { text: "Models" }), el("th", null))),
+        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "Protocol" }), el("th", { text: "Base URL" }), el("th", { text: "ToS" }), el("th", { text: "Status" }), el("th", { text: "Models" }), el("th", { text: "P. keys" }), el("th", null))),
         el("tbody", null, rows)
       ))
     ));
 
+    renderAdminPlatformKeys(main);
     renderAdminDiscover(main);
+  }
+
+  // ------------------------------------------------------------ admin: platform keys
+  async function loadAdminKeys() {
+    var pid = state.adminKeys.providerId;
+    if (!pid) return;
+    try {
+      var res = await api("/api/admin/providers/" + encodeURIComponent(pid) + "/keys", { method: "GET" });
+      state.adminKeys = { providerId: pid, keys: res.keys || [], loadedFor: pid };
+    } catch (err) { toast(err.message, true); }
+  }
+
+  function keyStatusBadge(k) {
+    var kind = k.status === "ok" ? "ok" : (k.status === "invalid" ? "bad" : "warn");
+    return badge(k.enabled ? k.status : "disabled", kind);
+  }
+
+  function renderAdminPlatformKeys(main) {
+    var provs = state.admin.providers.filter(function (p) { return p.id !== "custom"; });
+    var provSel = el("select", null, provs.map(function (p) {
+      return el("option", { value: p.id, text: p.name + " (" + p.id + ")" + (p.tos_status === "forbidden" ? " — forbidden" : ""), selected: state.adminKeys.providerId === p.id ? "selected" : null });
+    }));
+    provSel.value = state.adminKeys.providerId && provs.some(function (p) { return p.id === state.adminKeys.providerId; }) ? state.adminKeys.providerId : (provs[0] ? provs[0].id : "");
+    state.adminKeys.providerId = provSel.value;
+    if (state.adminKeys.loadedFor !== state.adminKeys.providerId && state.adminKeys.providerId) {
+      loadAdminKeys().then(function () { renderShell(); });
+    }
+
+    var keyIn = el("input", { type: "password", autocomplete: "off", placeholder: "Paste upstream API key", spellcheck: "false" });
+    var labelIn = el("input", { type: "text", placeholder: "e.g. groq-1", maxlength: "60" });
+    var addBtn = el("button", { class: "btn primary", type: "submit", text: "Add platform key" });
+    provSel.addEventListener("change", async function () {
+      state.adminKeys.providerId = provSel.value;
+      await loadAdminKeys();
+      renderShell();
+    });
+
+    var form = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        addBtn.disabled = true;
+        try {
+          await api("/api/admin/providers/" + encodeURIComponent(state.adminKeys.providerId) + "/keys", { method: "POST", body: { api_key: keyIn.value.trim(), label: labelIn.value.trim() } });
+          toast("Platform key added");
+          keyIn.value = ""; labelIn.value = "";
+          await refresh();
+          await loadAdminKeys();
+          renderShell();
+        } catch (err) { toast(err.message, true); } finally { addBtn.disabled = false; }
+      }
+    },
+      el("div", { class: "row" },
+        el("div", { class: "field" }, el("label", { text: "Provider" }), provSel),
+        el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "API key (encrypted, platform-owned)" }), keyIn),
+        el("div", { class: "field" }, el("label", { text: "Label" }), labelIn),
+        addBtn
+      )
+    );
+
+    var listWrap = el("div", { style: "margin-top:14px" });
+    var keys = state.adminKeys.keys || [];
+    if (!keys.length) {
+      listWrap.appendChild(el("div", { class: "empty", text: "No platform keys for this provider yet. Users fall back to the pool only when these exist." }));
+    } else {
+      var rows = keys.map(function (k) {
+        var testBtn = el("button", {
+          class: "btn small", text: "Test",
+          onclick: async function () {
+            testBtn.disabled = true;
+            try {
+              var res = await api("/api/admin/keys/" + k.id + "/test", { method: "POST", body: {} });
+              toast("Test: " + res.status + (res.detail ? " — " + res.detail : res.status === "ok" ? "" : ""), res.status !== "ok");
+              await loadAdminKeys(); renderShell();
+            } catch (err) { toast(err.message, true); } finally { testBtn.disabled = false; }
+          }
+        });
+        var toggleBtn = el("button", {
+          class: "btn small", text: k.enabled ? "Disable" : "Enable",
+          onclick: async function () {
+            try {
+              await api("/api/admin/keys/" + k.id, { method: "PATCH", body: { enabled: !k.enabled } });
+              await loadAdminKeys(); renderShell();
+            } catch (err) { toast(err.message, true); }
+          }
+        });
+        var revokeBtn = el("button", {
+          class: "btn small danger", text: "Revoke",
+          onclick: async function () {
+            try {
+              await api("/api/admin/keys/" + k.id, { method: "DELETE" });
+              toast("Platform key revoked");
+              await refresh();
+              await loadAdminKeys(); renderShell();
+            } catch (err) { toast(err.message, true); }
+          }
+        });
+        var checked = k.last_checked_at ? fmtTime(k.last_checked_at) : "never";
+        var used = k.last_used_at ? fmtTime(k.last_used_at) : "never";
+        return el("tr", null,
+          el("td", null, el("div", null, k.label), el("div", { class: "muted mono", style: "font-size:11px", text: k.key_hint })),
+          el("td", null, keyStatusBadge(k)),
+          el("td", { class: "muted", style: "font-size:11px", text: checked + (k.last_error_code ? " · " + k.last_error_code : "") }),
+          el("td", { class: "muted", style: "font-size:11px", text: used }),
+          el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, testBtn, toggleBtn, revokeBtn))
+        );
+      });
+      listWrap.appendChild(el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Key" }), el("th", { text: "Status" }), el("th", { text: "Last check" }), el("th", { text: "Last used" }), el("th", null))),
+        el("tbody", null, rows)
+      )));
+    }
+
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Platform keys（平台 key 池）" }),
+      el("p", { class: "muted", style: "margin:0 0 12px;font-size:12px", text: "Shared upstream keys used by free-tier models when a user has no personal key for the provider. Rotated least-recently-used; per-key and per-user platform quotas apply. Providers marked ToS forbidden reject pool keys." }),
+      form,
+      listWrap
+    ));
   }
 
   function renderAdminDiscover(main) {

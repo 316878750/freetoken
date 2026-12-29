@@ -134,17 +134,37 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Providers backed by the platform key pool make their free models visible
+	// even without a personal credential.
+	platformProviders := make(map[string]bool)
+	if s.gateway.PlatformPoolEnabled() {
+		pids, err := s.store.ListPlatformProviderIDs(r.Context())
+		if err != nil {
+			s.logger.Error("list platform providers failed", "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+		for _, pid := range pids {
+			platformProviders[pid] = true
+		}
+	}
 	data := make([]map[string]any, 0)
 	for _, m := range models {
-		if !usable[m.ProviderID] {
+		source := ""
+		if usable[m.ProviderID] {
+			source = "byok"
+		} else if platformProviders[m.ProviderID] && m.IsFree {
+			source = "platform"
+		} else {
 			continue
 		}
 		data = append(data, map[string]any{
-			"id":       m.QualifiedID(),
-			"object":   "model",
-			"created":  0,
-			"owned_by": m.ProviderID,
-			"root":     m.ModelKey,
+			"id":                 m.QualifiedID(),
+			"object":             "model",
+			"created":            0,
+			"owned_by":           m.ProviderID,
+			"root":               m.ModelKey,
+			"x_freetoken_source": source,
 		})
 	}
 	if s.gateway.CustomProvidersEnabled() {
@@ -220,6 +240,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Provider", outcome.Candidate.Provider.ID)
 	w.Header().Set("X-Model", outcome.Candidate.Model.ModelKey)
 	w.Header().Set("X-Fallback-Count", itoa(len(outcome.Attempts)))
+	w.Header().Set("X-Route-Source", outcome.Source)
 
 	if chat.Stream {
 		s.relayStream(w, r, cc, outcome)

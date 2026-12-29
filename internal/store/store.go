@@ -94,19 +94,21 @@ type APIToken struct {
 
 // UsageEvent is one completed or failed upstream attempt.
 type UsageEvent struct {
-	ID           int64      `json:"id"`
-	UserID       int64      `json:"-"`
-	APITokenID   *uuid.UUID `json:"api_token_id,omitempty"`
-	CredentialID *uuid.UUID `json:"credential_id,omitempty"`
-	ProviderID   string     `json:"provider_id"`
-	ModelKey     string     `json:"model_key"`
-	RequestID    uuid.UUID  `json:"request_id"`
-	InputTokens  int        `json:"input_tokens"`
-	OutputTokens int        `json:"output_tokens"`
-	LatencyMS    int        `json:"latency_ms"`
-	Status       string     `json:"status"`
-	ErrorCode    string     `json:"error_code,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
+	ID            int64      `json:"id"`
+	UserID        int64      `json:"-"`
+	APITokenID    *uuid.UUID `json:"api_token_id,omitempty"`
+	CredentialID  *uuid.UUID `json:"credential_id,omitempty"`
+	PlatformKeyID *uuid.UUID `json:"-"`
+	ProviderID    string     `json:"provider_id"`
+	ModelKey      string     `json:"model_key"`
+	RequestID     uuid.UUID  `json:"request_id"`
+	InputTokens   int        `json:"input_tokens"`
+	OutputTokens  int        `json:"output_tokens"`
+	LatencyMS     int        `json:"latency_ms"`
+	Status        string     `json:"status"`
+	ErrorCode     string     `json:"error_code,omitempty"`
+	RouteSource   string     `json:"route_source,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
 }
 
 // UsageSummary aggregates usage for a time window.
@@ -761,18 +763,19 @@ func (s *Store) AddOutputTokens(ctx context.Context, credentialID uuid.UUID, mod
 
 // InsertUsageEvent appends one usage record.
 func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) error {
-	_, err := s.pool.Exec(ctx, `insert into usage_events (user_id, api_token_id, credential_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, error_code)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nullif($11, ''))`,
-		e.UserID, e.APITokenID, e.CredentialID, e.ProviderID, e.ModelKey, e.RequestID, e.InputTokens, e.OutputTokens, e.LatencyMS, e.Status, e.ErrorCode)
+	_, err := s.pool.Exec(ctx, `insert into usage_events (user_id, api_token_id, credential_id, platform_key_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, error_code, route_source)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nullif($12, ''), nullif($13, ''))`,
+		e.UserID, e.APITokenID, e.CredentialID, e.PlatformKeyID, e.ProviderID, e.ModelKey, e.RequestID, e.InputTokens, e.OutputTokens, e.LatencyMS, e.Status, e.ErrorCode, e.RouteSource)
 	return err
 }
 
-// ListUsageEvents returns recent usage events for a user.
+// ListUsageEvents returns recent usage events for a user. The platform key id
+// is intentionally not returned to end users.
 func (s *Store) ListUsageEvents(ctx context.Context, userID int64, since time.Time, limit int) ([]UsageEvent, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.pool.Query(ctx, `select id, user_id, api_token_id, credential_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, coalesce(error_code, ''), created_at
+	rows, err := s.pool.Query(ctx, `select id, user_id, api_token_id, credential_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, coalesce(error_code, ''), coalesce(route_source, ''), created_at
 		from usage_events where user_id = $1 and created_at >= $2 order by created_at desc limit $3`, userID, since, limit)
 	if err != nil {
 		return nil, err
@@ -781,7 +784,7 @@ func (s *Store) ListUsageEvents(ctx context.Context, userID int64, since time.Ti
 	var out []UsageEvent
 	for rows.Next() {
 		var e UsageEvent
-		if err := rows.Scan(&e.ID, &e.UserID, &e.APITokenID, &e.CredentialID, &e.ProviderID, &e.ModelKey, &e.RequestID, &e.InputTokens, &e.OutputTokens, &e.LatencyMS, &e.Status, &e.ErrorCode, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.UserID, &e.APITokenID, &e.CredentialID, &e.ProviderID, &e.ModelKey, &e.RequestID, &e.InputTokens, &e.OutputTokens, &e.LatencyMS, &e.Status, &e.ErrorCode, &e.RouteSource, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

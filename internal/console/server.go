@@ -676,13 +676,32 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
+	limits := plans.For(u.Plan)
+	dayStart := time.Now().UTC().Truncate(24 * time.Hour)
+	platformUsage, err := s.store.PlatformUsageDay(r.Context(), u.ID, dayStart)
+	if err != nil {
+		s.logger.Error("platform usage failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"user":          u,
-		"limits":        plans.For(u.Plan),
+		"limits":        limits,
 		"features":      s.customFeatures(),
 		"credentials":   credCount,
 		"tokens":        tokenCount,
 		"usage_last_7d": sum,
+		"platform_usage": map[string]any{
+			"requests":      platformUsage.Requests,
+			"input_tokens":  platformUsage.InputTokens,
+			"output_tokens": platformUsage.OutputTokens,
+			"limits": map[string]int{
+				"rpm": limits.PlatformRPM,
+				"rpd": limits.PlatformRPD,
+				"tpm": limits.PlatformTPM,
+				"tpd": limits.PlatformTPD,
+			},
+		},
 	})
 }
 
@@ -694,7 +713,10 @@ type endpointView struct {
 }
 
 func (s *Server) customFeatures() map[string]bool {
-	return map[string]bool{"custom_providers": s.cfg.AllowCustomProviders}
+	return map[string]bool{
+		"custom_providers": s.cfg.AllowCustomProviders,
+		"platform_pool":    s.cfg.PlatformPoolEnabled,
+	}
 }
 
 func (s *Server) requireCustomProviders(w http.ResponseWriter) bool {

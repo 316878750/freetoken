@@ -148,6 +148,10 @@ func runServe() {
 	if cfg.AllowCustomProviders {
 		logger.Info("custom OpenAI-compatible endpoints are enabled")
 	}
+	gw.SetPlatformPoolEnabled(cfg.PlatformPoolEnabled)
+	if !cfg.PlatformPoolEnabled {
+		logger.Info("platform key pool is disabled")
+	}
 
 	publicHandler := httpapi.New(st, gw, logger, cfg.MaxBodyBytes).Router()
 	consoleHandler := console.New(st, v, gw, cfg, logger, web.Dist()).Router()

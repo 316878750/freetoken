@@ -103,3 +103,35 @@ func TestFingerprintAndHint(t *testing.T) {
 		t.Fatalf("short key hint leaked: %q", got)
 	}
 }
+
+func TestPlatformKeyRoundTripAndAAD(t *testing.T) {
+	v := newTestVault(t)
+	const secret = "platform-super-secret-key"
+	nonce, ct, err := v.EncryptPlatformKey("key-1", "groq", secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(ct, []byte(secret)) {
+		t.Fatal("ciphertext contains plaintext")
+	}
+	got, err := v.DecryptPlatformKey("key-1", "groq", nonce, ct)
+	if err != nil || got != secret {
+		t.Fatalf("roundtrip failed: %q %v", got, err)
+	}
+	if _, err := v.DecryptPlatformKey("key-2", "groq", nonce, ct); err == nil {
+		t.Fatal("expected failure for different key id")
+	}
+	if _, err := v.DecryptPlatformKey("key-1", "cerebras", nonce, ct); err == nil {
+		t.Fatal("expected failure for different provider")
+	}
+	// A user credential ciphertext must not decrypt with the platform path and
+	// vice versa (domain-separated keys).
+	dek, _ := v.GenerateDEK()
+	cn, cct, _ := v.EncryptCredential(dek, 1, "key-1", "groq", secret)
+	if _, err := v.DecryptPlatformKey("key-1", "groq", cn, cct); err == nil {
+		t.Fatal("user credential ciphertext decrypted with platform key")
+	}
+	if _, err := v.DecryptCredential(dek, 1, "key-1", "groq", nonce, ct); err == nil {
+		t.Fatal("platform ciphertext decrypted with user DEK")
+	}
+}

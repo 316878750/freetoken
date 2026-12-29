@@ -39,6 +39,7 @@ type Config struct {
 	SeedCatalog          bool
 	AllowPrivateEgress   bool
 	AllowCustomProviders bool
+	PlatformPoolEnabled  bool
 	UpstreamProxy        string
 	TrustProxy           bool
 	UpstreamTimeout      time.Duration
@@ -153,6 +154,10 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 	}
 
 	cfg.AllowCustomProviders = parseBool(getenv("FREETOKEN_ALLOW_CUSTOM_PROVIDERS"), false)
+
+	// The platform key pool is on by default: with an empty pool it has no
+	// effect, and operators can turn it off to hide platform-backed models.
+	cfg.PlatformPoolEnabled = parseBool(getenv("FREETOKEN_PLATFORM_POOL_ENABLED"), true)
 
 	cfg.UpstreamProxy = strings.TrimSpace(getenv("FREETOKEN_UPSTREAM_PROXY"))
 	if cfg.UpstreamProxy != "" {
