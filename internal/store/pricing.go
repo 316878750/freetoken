@@ -22,6 +22,48 @@ type Pricing struct {
 	DiscountSource   string `json:"discount_source"` // none | model | group | special
 }
 
+// DiscountSource is "none" when the list price applies.
+// Free reports whether both list prices are zero (no billing at all).
+func (p Pricing) Free() bool { return p.InputPriceMicro <= 0 && p.OutputPriceMicro <= 0 }
+
+// EffectiveInputMicro / EffectiveOutputMicro return the discounted per-million
+// price (rounded up to one micro-CNY), useful for display.
+func (p Pricing) EffectiveInputMicro() int64  { return applyBps(p.InputPriceMicro, p.DiscountBps) }
+func (p Pricing) EffectiveOutputMicro() int64 { return applyBps(p.OutputPriceMicro, p.DiscountBps) }
+
+func applyBps(priceMicro int64, bps int) int64 {
+	if priceMicro <= 0 {
+		return 0
+	}
+	num := new(big.Int).Mul(big.NewInt(priceMicro), big.NewInt(int64(bps)))
+	q, r := new(big.Int).QuoRem(num, big.NewInt(10_000), new(big.Int))
+	if r.Sign() > 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	if !q.IsInt64() {
+		return 1<<62 - 1
+	}
+	return q.Int64()
+}
+
+// HoldMicro estimates the conservative amount to pre-debit for a request
+// (spec §1.4): prompt estimate + expected output (max_tokens or the 1024
+// default) priced at the (discounted) output price.
+func (p Pricing) HoldMicro(promptEstimate int64, maxTokens int) int64 {
+	if p.Free() {
+		return 0
+	}
+	out := maxTokens
+	if out <= 0 {
+		out = 1024
+	}
+	in := promptEstimate
+	if in < 0 {
+		in = 0
+	}
+	return p.CostMicro(in, int64(out))
+}
+
 // CostMicro computes the ceil'd cost in micro-CNY for the given token counts:
 // cost = ceil((in*pin + out*pout) * bps / 10000 / 1e6). Big-number arithmetic
 // avoids int64 overflow for extreme inputs.
@@ -128,7 +170,7 @@ func (s *Store) DeleteUserModelDiscount(ctx context.Context, userID, modelID int
 func (s *Store) ResolvePricing(ctx context.Context, userID int64, modelID int64) (Pricing, error) {
 	var in, out int64
 	var modelBps, groupBps *int
-	var groupEnabled bool
+	var groupEnabled *bool
 	err := s.pool.QueryRow(ctx, `select m.price_input_micro, m.price_output_micro, m.discount_bps, m.group_id,
 			g.discount_bps, g.enabled
 		from models m left join model_groups g on g.id = m.group_id
@@ -148,7 +190,7 @@ func (s *Store) ResolvePricing(ctx context.Context, userID int64, modelID int64)
 		p.DiscountBps = *modelBps
 		p.DiscountSource = "model"
 	}
-	if groupBps != nil && groupEnabled && *groupBps != 10000 {
+	if groupBps != nil && groupEnabled != nil && *groupEnabled && *groupBps != 10000 {
 		p.DiscountBps = *groupBps
 		p.DiscountSource = "group"
 	}

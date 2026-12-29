@@ -150,3 +150,29 @@ func TestLoadDevelopmentAllowsHTTPOrigins(t *testing.T) {
 		t.Fatalf("origin was not normalized: %q", cfg.AllowedOrigins[1])
 	}
 }
+
+func TestLoadSignupBonusValidation(t *testing.T) {
+	cfg, err := LoadFrom(lookup(validEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SignupBonusMicro != 0 {
+		t.Fatalf("default signup bonus = %d, want 0", cfg.SignupBonusMicro)
+	}
+	for _, raw := range []string{"-1", "abc", "1000000000001"} {
+		env := validEnv()
+		env["FREETOKEN_SIGNUP_BONUS_MICRO"] = raw
+		if _, err := LoadFrom(lookup(env)); err == nil {
+			t.Fatalf("FREETOKEN_SIGNUP_BONUS_MICRO=%q should be rejected", raw)
+		}
+	}
+	env := validEnv()
+	env["FREETOKEN_SIGNUP_BONUS_MICRO"] = "1000000"
+	cfg, err = LoadFrom(lookup(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SignupBonusMicro != 1_000_000 {
+		t.Fatalf("signup bonus = %d, want 1000000", cfg.SignupBonusMicro)
+	}
+}

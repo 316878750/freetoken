@@ -108,6 +108,8 @@ func (s *Server) Router() http.Handler {
 
 			r.Get("/usage", s.handleUsage)
 			r.Get("/summary", s.handleSummary)
+			r.Get("/square", s.handleSquare)
+			r.Get("/wallet", s.handleWallet)
 
 			s.mountAdminRoutes(r)
 		})
@@ -283,6 +285,13 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r, u.ID, "auth.register", "user", strconv.FormatInt(u.ID, 10), nil)
+	// Credit the signup bonus (when configured) inside the same request so the
+	// ledger always shows the bonus before any spend.
+	if s.cfg.SignupBonusMicro > 0 {
+		if _, werr := s.store.CreditSignupBonus(r.Context(), u.ID, s.cfg.SignupBonusMicro); werr != nil {
+			s.logger.Error("signup bonus failed", "user_id", u.ID, "error", werr)
+		}
+	}
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"user": u})
 }
 
@@ -677,7 +686,19 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limits := plans.For(u.Plan)
+	wallet, err := s.store.GetWallet(r.Context(), u.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.logger.Error("wallet lookup failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
 	dayStart := time.Now().UTC().Truncate(24 * time.Hour)
+	todaySpent, err := s.store.SpentSince(r.Context(), u.ID, dayStart)
+	if err != nil {
+		s.logger.Error("today spent failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
 	platformUsage, err := s.store.PlatformUsageDay(r.Context(), u.ID, dayStart)
 	if err != nil {
 		s.logger.Error("platform usage failed", "error", err)
@@ -691,6 +712,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		"credentials":   credCount,
 		"tokens":        tokenCount,
 		"usage_last_7d": sum,
+		"wallet":        walletView(wallet, todaySpent),
 		"platform_usage": map[string]any{
 			"requests":      platformUsage.Requests,
 			"input_tokens":  platformUsage.InputTokens,

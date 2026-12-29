@@ -242,6 +242,13 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Fallback-Count", itoa(len(outcome.Attempts)))
 	w.Header().Set("X-Route-Source", outcome.Source)
 
+	// The client may already be gone before we relay; release any wallet hold
+	// so an aborted request never leaves money on hold.
+	if r.Context().Err() != nil && outcome.WalletHeld {
+		s.gateway.Finish(cc.user, cc.token, outcome, upstream.Usage{}, "aborted", "client_disconnected")
+		return
+	}
+
 	if chat.Stream {
 		s.relayStream(w, r, cc, outcome)
 		return

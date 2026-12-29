@@ -108,6 +108,15 @@ func runServe() {
 	}
 
 	st := store.New(pool)
+	// Recover wallet holds left behind by a crashed process (older than 15m).
+	if n, err := st.ReleaseStaleHolds(ctx, 15*time.Minute); err != nil {
+		logger.Warn("stale wallet hold recovery failed", "error", err)
+	} else if n > 0 {
+		logger.Info("released stale wallet holds", "count", n)
+	}
+	if cfg.SignupBonusMicro > 0 {
+		logger.Info("signup bonus enabled", "micro", cfg.SignupBonusMicro)
+	}
 	if cfg.SeedCatalog {
 		if err := catalog.Seed(ctx, pool); err != nil {
 			logger.Error("catalog seed failed", "error", err)

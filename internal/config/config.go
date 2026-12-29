@@ -40,11 +40,14 @@ type Config struct {
 	AllowPrivateEgress   bool
 	AllowCustomProviders bool
 	PlatformPoolEnabled  bool
-	UpstreamProxy        string
-	TrustProxy           bool
-	UpstreamTimeout      time.Duration
-	MaxBodyBytes         int64
-	LogLevel             string
+	// SignupBonusMicro is credited to a new user's wallet on registration
+	// (micro-CNY). Zero disables the bonus.
+	SignupBonusMicro int64
+	UpstreamProxy    string
+	TrustProxy       bool
+	UpstreamTimeout  time.Duration
+	MaxBodyBytes     int64
+	LogLevel         string
 }
 
 // Getenv is the environment lookup used by LoadFrom.
@@ -158,6 +161,16 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 	// The platform key pool is on by default: with an empty pool it has no
 	// effect, and operators can turn it off to hide platform-backed models.
 	cfg.PlatformPoolEnabled = parseBool(getenv("FREETOKEN_PLATFORM_POOL_ENABLED"), true)
+
+	// Signup bonus in micro-CNY: 0 disables, 1_000_000 = ¥1.00.
+	cfg.SignupBonusMicro = 0
+	if raw := strings.TrimSpace(getenv("FREETOKEN_SIGNUP_BONUS_MICRO")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 || n > 1_000_000_000_000 {
+			return nil, fmt.Errorf("FREETOKEN_SIGNUP_BONUS_MICRO must be an integer between 0 and 1000000000000, got %q", raw)
+		}
+		cfg.SignupBonusMicro = n
+	}
 
 	cfg.UpstreamProxy = strings.TrimSpace(getenv("FREETOKEN_UPSTREAM_PROXY"))
 	if cfg.UpstreamProxy != "" {

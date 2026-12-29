@@ -300,3 +300,44 @@ func (s *Store) ListWalletLedger(ctx context.Context, userID int64, limit int) (
 	}
 	return out, rows.Err()
 }
+
+// CreditSignupBonus creates the user's wallet (if missing) and credits the
+// registration bonus atomically, writing a signup_bonus ledger entry.
+func (s *Store) CreditSignupBonus(ctx context.Context, userID, amountMicro int64) (Wallet, error) {
+	if amountMicro <= 0 {
+		return s.GetWallet(ctx, userID)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Wallet{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `insert into user_wallets (user_id) values ($1) on conflict (user_id) do nothing`, userID); err != nil {
+		return Wallet{}, err
+	}
+	var w Wallet
+	err = tx.QueryRow(ctx, `update user_wallets set balance_micro = balance_micro + $2, updated_at = now()
+		where user_id = $1 returning `+walletColumns, userID, amountMicro).
+		Scan(&w.UserID, &w.BalanceMicro, &w.TotalRechargedMicro, &w.TotalSpentMicro, &w.UpdatedAt)
+	if err != nil {
+		return Wallet{}, err
+	}
+	if _, err := tx.Exec(ctx, `insert into wallet_ledger (user_id, kind, amount_micro, balance_after_micro, note)
+		values ($1, 'signup_bonus', $2, $3, 'new user signup bonus')`, userID, amountMicro, w.BalanceMicro); err != nil {
+		return Wallet{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Wallet{}, err
+	}
+	return w, nil
+}
+
+// SpentSince returns the sum of consume costs (micro-CNY) for a user since the
+// given time, derived from the immutable wallet ledger.
+func (s *Store) SpentSince(ctx context.Context, userID int64, since time.Time) (int64, error) {
+	var total int64
+	err := s.pool.QueryRow(ctx, `select coalesce(sum(-amount_micro), 0) from wallet_ledger
+		where user_id = $1 and kind = 'consume' and created_at >= $2`, userID, since).Scan(&total)
+	return total, err
+}

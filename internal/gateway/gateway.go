@@ -41,6 +41,9 @@ type Candidate struct {
 	Credential  store.Credential
 	PlatformKey *store.PlatformKey
 	Source      string // "byok" | "platform" | "custom"
+	// Pricing is the resolved price for platform-pool candidates. It is the
+	// zero value (free) for BYOK/custom routes, which are never billed.
+	Pricing store.Pricing
 }
 
 // Attempt describes one tried candidate.
@@ -63,6 +66,12 @@ type Outcome struct {
 	Attempts       []Attempt
 	PlatformKeyID  *uuid.UUID
 	Source         string
+	// Billing state. Pricing is meaningful only for platform-pool outcomes.
+	Pricing     store.Pricing
+	HoldMicro   int64
+	WalletHeld  bool
+	CostMicro   int64
+	DiscountBps int
 }
 
 // Gateway coordinates the data plane.
@@ -232,10 +241,14 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 		}
 		// Platform pool candidates come after the user's own credentials for the
 		// same model, and only serve upstream-free models.
-		if platformAllowed && m.IsFree {
+		if platformAllowed && m.IsFree && len(platformKeys[m.ProviderID]) > 0 {
+			pricing, err := g.store.ResolvePricing(ctx, user.ID, m.ID)
+			if err != nil {
+				return nil, err
+			}
 			for i := range platformKeys[m.ProviderID] {
 				key := platformKeys[m.ProviderID][i]
-				out = append(out, Candidate{Provider: p, Model: m, PlatformKey: &key, Source: "platform"})
+				out = append(out, Candidate{Provider: p, Model: m, PlatformKey: &key, Source: "platform", Pricing: pricing})
 			}
 		}
 	}
@@ -295,7 +308,7 @@ func hasImage(chat upstream.ChatRequest) bool {
 // Execute tries candidates in order until one returns a successful response.
 // Errors returned with a *Error type are safe to show to the client. A
 // context.Canceled/DeadlineExceeded error means the client went away.
-func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIToken, raw map[string]json.RawMessage, chat upstream.ChatRequest) (*Outcome, []Attempt, error) {
+func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIToken, raw map[string]json.RawMessage, chat upstream.ChatRequest) (outcome *Outcome, attempts []Attempt, err error) {
 	started := g.now().UTC()
 	requestID := uuid.New()
 
@@ -307,8 +320,18 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 	limits := plans.For(user.Plan)
 	userPlatformConsumed := false
 	userPlatformDenied := false
+	insufficientBalance := false
+	walletHeld := false
 
-	var attempts []Attempt
+	// Any error path that never produced an Outcome must release the hold so
+	// the user is not charged for a failed request.
+	defer func() {
+		if walletHeld && outcome == nil {
+			bg, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = g.store.ReleaseHold(bg, requestID)
+			cancel()
+		}
+	}()
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
 			return nil, attempts, ctx.Err()
@@ -316,6 +339,10 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 		isPlatform := cand.PlatformKey != nil
 		if isPlatform && userPlatformDenied {
 			attempts = append(attempts, attemptOf(cand, "platform_quota_exceeded"))
+			continue
+		}
+		if isPlatform && insufficientBalance {
+			attempts = append(attempts, attemptOf(cand, "insufficient_balance"))
 			continue
 		}
 		key := cooldownKeyFor(cand)
@@ -365,6 +392,25 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 				continue
 			}
 			userPlatformConsumed = true
+
+			// Billable platform models hold a conservative amount from the
+			// user's wallet before the first upstream call. The hold is reused
+			// for subsequent candidates of the same request.
+			if !walletHeld && !cand.Pricing.Free() {
+				hold := cand.Pricing.HoldMicro(int64(promptEst), maxTokensOf(chat))
+				if hold > 0 {
+					okHold, err := g.store.HoldWallet(ctx, requestID, user.ID, hold)
+					if err != nil {
+						return nil, attempts, err
+					}
+					if !okHold {
+						insufficientBalance = true
+						attempts = append(attempts, attemptOf(cand, "insufficient_balance"))
+						continue
+					}
+					walletHeld = true
+				}
+			}
 		}
 
 		// Per-key (platform) or per-credential (BYOK) upstream quota windows.
@@ -562,9 +608,18 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			Attempts:       attempts,
 			PlatformKeyID:  platformKeyID,
 			Source:         cand.Source,
+			Pricing:        cand.Pricing,
+			WalletHeld:     walletHeld,
 		}, attempts, nil
 	}
 
+	if insufficientBalance {
+		return nil, attempts, &Error{
+			Status:  http.StatusPaymentRequired,
+			Code:    "insufficient_balance",
+			Message: "insufficient wallet balance for this platform model; top up in the console or pick a free model",
+		}
+	}
 	if userPlatformDenied {
 		return nil, attempts, &Error{
 			Status:  http.StatusTooManyRequests,
@@ -582,6 +637,7 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 // Finish records the final usage of a successful request. It uses its own
 // context so a disconnected client still gets accurate accounting.
 func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usage upstream.Usage, status, errCode string) {
+	hadUsage := usage.PromptTokens > 0 || usage.CompletionTokens > 0
 	if usage.PromptTokens == 0 {
 		usage.PromptTokens = o.PromptEstimate
 	}
@@ -606,21 +662,55 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 		_ = g.store.AddUserPlatformOutputTokens(bg, user.ID, "day", o.DayStart, usage.CompletionTokens)
 	}
 
+	// Billing: platform-pool requests with a non-zero price settle against the
+	// wallet hold. BYOK/custom routes and free models never touch the wallet.
+	var costMicro int64
+	discountBps := 10000
+	var modelIDPtr *int64
+	var inPrice, outPrice int64
+	if o.PlatformKeyID != nil {
+		modelID := o.Candidate.Model.ID
+		modelIDPtr = &modelID
+		discountBps = o.Pricing.DiscountBps
+		inPrice = o.Pricing.InputPriceMicro
+		outPrice = o.Pricing.OutputPriceMicro
+		if !o.Pricing.Free() {
+			costMicro = o.Pricing.CostMicro(int64(usage.PromptTokens), int64(usage.CompletionTokens))
+			if o.WalletHeld {
+				if status != "ok" && !hadUsage {
+					// Upstream failed or the client went away before any usage
+					// was reported: release the hold in full, no charge.
+					_ = g.store.ReleaseHold(bg, o.RequestID)
+					costMicro = 0
+				} else {
+					_ = g.store.SettleWallet(bg, o.RequestID, user.ID, costMicro, modelID)
+				}
+			}
+		}
+	}
+	o.CostMicro = costMicro
+	o.DiscountBps = discountBps
+
 	tokenID := token.ID
 	_ = g.store.InsertUsageEvent(bg, store.UsageEvent{
-		UserID:        user.ID,
-		APITokenID:    &tokenID,
-		CredentialID:  credIDPtr,
-		PlatformKeyID: o.PlatformKeyID,
-		ProviderID:    o.Candidate.Provider.ID,
-		ModelKey:      modelKey,
-		RequestID:     o.RequestID,
-		InputTokens:   usage.PromptTokens,
-		OutputTokens:  usage.CompletionTokens,
-		LatencyMS:     int(g.now().Sub(o.Started).Milliseconds()),
-		Status:        status,
-		ErrorCode:     errCode,
-		RouteSource:   o.Source,
+		UserID:           user.ID,
+		APITokenID:       &tokenID,
+		CredentialID:     credIDPtr,
+		PlatformKeyID:    o.PlatformKeyID,
+		ProviderID:       o.Candidate.Provider.ID,
+		ModelKey:         modelKey,
+		RequestID:        o.RequestID,
+		InputTokens:      usage.PromptTokens,
+		OutputTokens:     usage.CompletionTokens,
+		LatencyMS:        int(g.now().Sub(o.Started).Milliseconds()),
+		Status:           status,
+		ErrorCode:        errCode,
+		RouteSource:      o.Source,
+		ModelID:          modelIDPtr,
+		CostMicro:        costMicro,
+		DiscountBps:      discountBps,
+		InputPriceMicro:  inPrice,
+		OutputPriceMicro: outPrice,
 	})
 }
 
@@ -1072,4 +1162,13 @@ func (c *Cooldown) Set(key string, d time.Duration) {
 		}
 	}
 	c.until[key] = time.Now().Add(d)
+}
+
+// maxTokensOf returns the request's max_tokens when set, else 0 so the caller
+// can fall back to the default hold budget.
+func maxTokensOf(chat upstream.ChatRequest) int {
+	if chat.MaxTokens != nil && *chat.MaxTokens > 0 {
+		return *chat.MaxTokens
+	}
+	return 0
 }
