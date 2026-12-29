@@ -54,6 +54,14 @@ type Model struct {
 	Quirks        map[string]any `json:"-"`
 	Priority      int            `json:"priority"`
 	Enabled       bool           `json:"enabled"`
+	// GroupID references model_groups (nil = ungrouped).
+	GroupID *int64 `json:"group_id,omitempty"`
+	// Pricing in micro-CNY per million tokens; zero price means the platform
+	// pool serves this model free of charge.
+	PriceInputMicro  int64 `json:"price_input_micro,omitempty"`
+	PriceOutputMicro int64 `json:"price_output_micro,omitempty"`
+	// DiscountBps is the model-level discount: 10000 = 1.0000 (list price).
+	DiscountBps int `json:"discount_bps,omitempty"`
 	// Origin/AdminLocked mirror Provider: seeded rows are not overwritten once
 	// an administrator has edited them.
 	Origin      string `json:"origin,omitempty"`

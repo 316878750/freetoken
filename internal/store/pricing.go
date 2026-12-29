@@ -1,0 +1,169 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"math/big"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Pricing is the resolved price for one user × one model.
+//
+// Prices are micro-CNY per million tokens (list price); DiscountBps is the
+// effective discount after applying the priority chain: special discount
+// (user × model, unexpired) > group discount (enabled group) > model
+// discount > 10000 (list price).
+type Pricing struct {
+	InputPriceMicro  int64  `json:"input_price_micro"`
+	OutputPriceMicro int64  `json:"output_price_micro"`
+	DiscountBps      int    `json:"discount_bps"`
+	DiscountSource   string `json:"discount_source"` // none | model | group | special
+}
+
+// CostMicro computes the ceil'd cost in micro-CNY for the given token counts:
+// cost = ceil((in*pin + out*pout) * bps / 10000 / 1e6). Big-number arithmetic
+// avoids int64 overflow for extreme inputs.
+func (p Pricing) CostMicro(inputTokens, outputTokens int64) int64 {
+	if p.InputPriceMicro <= 0 && p.OutputPriceMicro <= 0 {
+		return 0
+	}
+	num := new(big.Int).Mul(big.NewInt(inputTokens), big.NewInt(p.InputPriceMicro))
+	outPart := new(big.Int).Mul(big.NewInt(outputTokens), big.NewInt(p.OutputPriceMicro))
+	num.Add(num, outPart)
+	num.Mul(num, big.NewInt(int64(p.DiscountBps)))
+	den := big.NewInt(10_000 * 1_000_000)
+	// ceil(num/den)
+	q, r := new(big.Int).QuoRem(num, den, new(big.Int))
+	if r.Sign() > 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	if !q.IsInt64() {
+		// Practically unreachable given validation caps; clamp defensively.
+		return 1<<62 - 1
+	}
+	return q.Int64()
+}
+
+// UserModelDiscount is a per-user override for one model. It may expire.
+type UserModelDiscount struct {
+	UserID      int64      `json:"user_id"`
+	ModelID     int64      `json:"model_id"`
+	DiscountBps int        `json:"discount_bps"`
+	Note        string     `json:"note,omitempty"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	CreatedBy   *int64     `json:"created_by,omitempty"`
+	CreatedAt   *time.Time `json:"created_at,omitempty"`
+	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
+	// Joined for list views.
+	UserEmail  string `json:"user_email,omitempty"`
+	ModelKey   string `json:"model_key,omitempty"`
+	ProviderID string `json:"provider_id,omitempty"`
+}
+
+const userDiscountColumns = `user_id, model_id, discount_bps, note, expires_at, created_by, created_at, updated_at`
+
+func scanUserDiscount(row pgx.Row) (UserModelDiscount, error) {
+	var d UserModelDiscount
+	err := row.Scan(&d.UserID, &d.ModelID, &d.DiscountBps, &d.Note, &d.ExpiresAt, &d.CreatedBy, &d.CreatedAt, &d.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserModelDiscount{}, ErrNotFound
+	}
+	return d, err
+}
+
+// ListUserModelDiscounts returns all special discounts, newest first, with the
+// user email and model identity joined for display.
+func (s *Store) ListUserModelDiscounts(ctx context.Context, limit int) ([]UserModelDiscount, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	rows, err := s.pool.Query(ctx, `select d.user_id, d.model_id, d.discount_bps, d.note, d.expires_at, d.created_by, d.created_at, d.updated_at, u.email, m.model_key, m.provider_id
+		from user_model_discounts d
+		join users u on u.id = d.user_id
+		join models m on m.id = d.model_id
+		order by d.updated_at desc, d.user_id asc limit $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserModelDiscount
+	for rows.Next() {
+		var d UserModelDiscount
+		if err := rows.Scan(&d.UserID, &d.ModelID, &d.DiscountBps, &d.Note, &d.ExpiresAt, &d.CreatedBy, &d.CreatedAt, &d.UpdatedAt, &d.UserEmail, &d.ModelKey, &d.ProviderID); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// UpsertUserModelDiscount inserts or updates the discount for (user, model).
+func (s *Store) UpsertUserModelDiscount(ctx context.Context, d UserModelDiscount) (UserModelDiscount, error) {
+	row := s.pool.QueryRow(ctx, `insert into user_model_discounts (user_id, model_id, discount_bps, note, expires_at, created_by)
+		values ($1, $2, $3, $4, $5, $6)
+		on conflict (user_id, model_id) do update set
+			discount_bps = excluded.discount_bps, note = excluded.note,
+			expires_at = excluded.expires_at, created_by = excluded.created_by, updated_at = now()
+		returning `+userDiscountColumns,
+		d.UserID, d.ModelID, d.DiscountBps, d.Note, d.ExpiresAt, d.CreatedBy)
+	return scanUserDiscount(row)
+}
+
+// DeleteUserModelDiscount removes a special discount.
+func (s *Store) DeleteUserModelDiscount(ctx context.Context, userID, modelID int64) error {
+	tag, err := s.pool.Exec(ctx, `delete from user_model_discounts where user_id = $1 and model_id = $2`, userID, modelID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ResolvePricing computes the effective price for one user × one model using
+// the discount priority chain (§1.2 of the plan): special > group > model.
+func (s *Store) ResolvePricing(ctx context.Context, userID int64, modelID int64) (Pricing, error) {
+	var in, out int64
+	var modelBps, groupBps *int
+	var groupEnabled bool
+	err := s.pool.QueryRow(ctx, `select m.price_input_micro, m.price_output_micro, m.discount_bps, m.group_id,
+			g.discount_bps, g.enabled
+		from models m left join model_groups g on g.id = m.group_id
+		where m.id = $1`, modelID).
+		Scan(&in, &out, &modelBps, new(*int64), &groupBps, &groupEnabled)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Pricing{}, ErrNotFound
+	}
+	if err != nil {
+		return Pricing{}, err
+	}
+
+	p := Pricing{InputPriceMicro: in, OutputPriceMicro: out, DiscountBps: 10000, DiscountSource: "none"}
+	// Override chain (§1.2): later rules replace earlier ones. A rule counts as
+	// set only when its bps differs from the neutral 10000.
+	if modelBps != nil && *modelBps != 10000 {
+		p.DiscountBps = *modelBps
+		p.DiscountSource = "model"
+	}
+	if groupBps != nil && groupEnabled && *groupBps != 10000 {
+		p.DiscountBps = *groupBps
+		p.DiscountSource = "group"
+	}
+
+	// Special discount wins when present and unexpired.
+	var special *int
+	err = s.pool.QueryRow(ctx, `select discount_bps from user_model_discounts
+		where user_id = $1 and model_id = $2 and (expires_at is null or expires_at > now())`,
+		userID, modelID).Scan(&special)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return Pricing{}, err
+	}
+	if special != nil {
+		p.DiscountBps = *special
+		p.DiscountSource = "special"
+	}
+	return p, nil
+}
