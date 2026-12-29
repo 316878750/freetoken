@@ -1,6 +1,6 @@
 module github.com/316878750/freetoken
 
-go 1.27.1
+go 1.27.5
 
 require (
 	github.com/fergusstrange/embedded-postgres v1.34.0

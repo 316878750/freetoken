@@ -46,7 +46,7 @@ docker compose up --build
 
 ### 方式二：本地 Go 进程
 
-需要 Go 1.27+ 与一个 PostgreSQL 17 实例。
+需要 Go 1.27.5+（已修复标准库 GO-2026-7052）与一个 PostgreSQL 17 实例。
 
 ```bash
 export FREETOKEN_ENV=development
