@@ -54,6 +54,17 @@ func (s *Server) mountAdminRoutes(r chi.Router) {
 		r.Get("/models", s.handleAdminListModels)
 		r.Post("/models", s.handleAdminCreateModel)
 		r.Patch("/models/{id}", s.handleAdminUpdateModel)
+		r.Get("/model-groups", s.handleAdminListModelGroups)
+		r.Post("/model-groups", s.handleAdminCreateModelGroup)
+		r.Patch("/model-groups/{id}", s.handleAdminUpdateModelGroup)
+		r.Delete("/model-groups/{id}", s.handleAdminDeleteModelGroup)
+		r.Get("/discounts", s.handleAdminListDiscounts)
+		r.Post("/discounts", s.handleAdminUpsertDiscount)
+		r.Delete("/discounts/{userId}/{modelId}", s.handleAdminDeleteDiscount)
+		r.Get("/users", s.handleAdminListUsers)
+		r.Get("/users/{id}", s.handleAdminGetUser)
+		r.Patch("/users/{id}", s.handleAdminUpdateUser)
+		r.Post("/users/{id}/wallet", s.handleAdminWallet)
 		r.Get("/audit", s.handleAdminAudit)
 	})
 }
@@ -411,11 +422,22 @@ func (s *Server) handleAdminListModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	providerID := strings.TrimSpace(r.URL.Query().Get("provider_id"))
+	groupFilter := strings.TrimSpace(r.URL.Query().Get("group_id"))
 	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("query")))
 	out := make([]catalog.Model, 0, len(models))
 	for _, m := range models {
 		if providerID != "" && m.ProviderID != providerID {
 			continue
+		}
+		if groupFilter != "" {
+			// "none" selects ungrouped models; otherwise match the id.
+			if groupFilter == "none" {
+				if m.GroupID != nil {
+					continue
+				}
+			} else if m.GroupID == nil || strconv.FormatInt(*m.GroupID, 10) != groupFilter {
+				continue
+			}
 		}
 		if q != "" && !strings.Contains(strings.ToLower(m.ModelKey), q) && !strings.Contains(strings.ToLower(m.DisplayName), q) {
 			continue
@@ -433,6 +455,26 @@ type modelPatch struct {
 	Quota         *catalog.Quota        `json:"quota"`
 	Priority      *int                  `json:"priority"`
 	Enabled       *bool                 `json:"enabled"`
+	GroupID       *int64                `json:"group_id"`
+	// Price fields are micro-CNY per million tokens.
+	PriceInputMicro  *int64 `json:"price_input_micro"`
+	PriceOutputMicro *int64 `json:"price_output_micro"`
+	// DiscountBps is the model-level discount (10000 = list price).
+	DiscountBps *int `json:"discount_bps"`
+}
+
+// maxPriceMicro caps a model price at ¥100,000 per million tokens.
+const maxPriceMicro int64 = 100_000 * 1_000_000
+
+// validatePricing checks model price and discount bounds.
+func validatePricing(m catalog.Model) (code, msg string) {
+	if m.PriceInputMicro < 0 || m.PriceInputMicro > maxPriceMicro || m.PriceOutputMicro < 0 || m.PriceOutputMicro > maxPriceMicro {
+		return "invalid_price", "price per million tokens must be between 0 and 100000000000 micro-CNY (¥100,000)"
+	}
+	if m.DiscountBps < 1 || m.DiscountBps > 10000 {
+		return "invalid_discount", "discount_bps must be between 1 and 10000 (0.0001–1.0000)"
+	}
+	return "", ""
 }
 
 func normalizeModel(m *catalog.Model) (code, msg string) {
@@ -461,15 +503,19 @@ func normalizeModel(m *catalog.Model) (code, msg string) {
 
 func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ProviderID    string                `json:"provider_id"`
-		ModelKey      string                `json:"model_key"`
-		DisplayName   string                `json:"display_name"`
-		Capabilities  *catalog.Capabilities `json:"capabilities"`
-		ContextWindow *int                  `json:"context_window"`
-		IsFree        *bool                 `json:"is_free"`
-		Quota         *catalog.Quota        `json:"quota"`
-		Priority      *int                  `json:"priority"`
-		Enabled       *bool                 `json:"enabled"`
+		ProviderID       string                `json:"provider_id"`
+		ModelKey         string                `json:"model_key"`
+		DisplayName      string                `json:"display_name"`
+		Capabilities     *catalog.Capabilities `json:"capabilities"`
+		ContextWindow    *int                  `json:"context_window"`
+		IsFree           *bool                 `json:"is_free"`
+		Quota            *catalog.Quota        `json:"quota"`
+		Priority         *int                  `json:"priority"`
+		Enabled          *bool                 `json:"enabled"`
+		GroupID          *int64                `json:"group_id"`
+		PriceInputMicro  *int64                `json:"price_input_micro"`
+		PriceOutputMicro *int64                `json:"price_output_micro"`
+		DiscountBps      *int                  `json:"discount_bps"`
 	}
 	if status, msg, err := httpx.DecodeJSON(w, r, &req, 16<<10); err != nil {
 		httpx.WriteError(w, status, "invalid_request", msg)
@@ -516,7 +562,37 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 	if req.Enabled != nil {
 		m.Enabled = *req.Enabled
 	}
+	if req.PriceInputMicro != nil {
+		m.PriceInputMicro = *req.PriceInputMicro
+	}
+	if req.PriceOutputMicro != nil {
+		m.PriceOutputMicro = *req.PriceOutputMicro
+	}
+	m.DiscountBps = 10000
+	if req.DiscountBps != nil {
+		m.DiscountBps = *req.DiscountBps
+	}
+	if req.GroupID != nil {
+		m.GroupID = req.GroupID
+	}
+	if req.GroupID != nil && *req.GroupID > 0 {
+		if _, gerr := s.store.GetModelGroup(r.Context(), *req.GroupID); gerr != nil {
+			if errors.Is(gerr, store.ErrNotFound) {
+				httpx.WriteError(w, http.StatusBadRequest, "unknown_group", "model group not found")
+				return
+			}
+			s.logger.Error("load model group failed", "error", gerr)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+	} else {
+		m.GroupID = nil
+	}
 	if code, msg := normalizeModel(&m); msg != "" {
+		httpx.WriteError(w, http.StatusBadRequest, code, msg)
+		return
+	}
+	if code, msg := validatePricing(m); msg != "" {
 		httpx.WriteError(w, http.StatusBadRequest, code, msg)
 		return
 	}
@@ -577,7 +653,44 @@ func (s *Server) handleAdminUpdateModel(w http.ResponseWriter, r *http.Request) 
 	if patch.Enabled != nil {
 		existing.Enabled = *patch.Enabled
 	}
+	if patch.PriceInputMicro != nil {
+		existing.PriceInputMicro = *patch.PriceInputMicro
+	}
+	if patch.PriceOutputMicro != nil {
+		existing.PriceOutputMicro = *patch.PriceOutputMicro
+	}
+	if patch.DiscountBps != nil {
+		if *patch.DiscountBps < 1 || *patch.DiscountBps > 10000 {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_discount", "discount_bps must be between 1 and 10000 (0.0001–1.0000)")
+			return
+		}
+		existing.DiscountBps = *patch.DiscountBps
+	}
+	if patch.GroupID != nil {
+		if *patch.GroupID > 0 {
+			if _, gerr := s.store.GetModelGroup(r.Context(), *patch.GroupID); gerr != nil {
+				if errors.Is(gerr, store.ErrNotFound) {
+					httpx.WriteError(w, http.StatusBadRequest, "unknown_group", "model group not found")
+					return
+				}
+				s.logger.Error("load model group failed", "error", gerr)
+				httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+				return
+			}
+			gid := *patch.GroupID
+			existing.GroupID = &gid
+		} else {
+			existing.GroupID = nil
+		}
+	}
+	if existing.DiscountBps <= 0 {
+		existing.DiscountBps = 10000
+	}
 	if code, msg := normalizeModel(&existing); msg != "" {
+		httpx.WriteError(w, http.StatusBadRequest, code, msg)
+		return
+	}
+	if code, msg := validatePricing(existing); msg != "" {
 		httpx.WriteError(w, http.StatusBadRequest, code, msg)
 		return
 	}

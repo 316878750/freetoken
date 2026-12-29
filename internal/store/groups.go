@@ -102,3 +102,15 @@ func (s *Store) DeleteModelGroup(ctx context.Context, id int64) error {
 	}
 	return nil
 }
+
+// GetModelGroup returns one group by id, with its model count.
+func (s *Store) GetModelGroup(ctx context.Context, id int64) (ModelGroup, error) {
+	var g ModelGroup
+	err := s.pool.QueryRow(ctx, `select `+modelGroupColumns+`, (select count(*) from models m where m.group_id = g.id)
+		from model_groups g where g.id = $1`, id).
+		Scan(&g.ID, &g.Name, &g.Description, &g.DiscountBps, &g.SortOrder, &g.Enabled, &g.CreatedAt, &g.UpdatedAt, &g.ModelCount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ModelGroup{}, ErrNotFound
+	}
+	return g, err
+}
