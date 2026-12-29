@@ -1,4 +1,4 @@
-.PHONY: build test vet tidy run migrate seed genkey smoke docker-up docker-down
+.PHONY: build test vet tidy run migrate seed genkey smoke dev-db docker-up docker-down
 
 BINARY := bin/freetoken
 
@@ -28,6 +28,9 @@ genkey:
 
 smoke:
 	./scripts/smoke.sh
+
+dev-db:
+	go run ./cmd/devdb
 
 docker-up:
 	docker compose up --build

@@ -40,7 +40,7 @@ services:
       FREETOKEN_CONSOLE_ADDR: "0.0.0.0:8081"
       FREETOKEN_CONSOLE_EXPOSE: "true"
       FREETOKEN_DATABASE_URL: "postgres://freetoken:${POSTGRES_PASSWORD:-freetoken_local_dev}@postgres:5432/freetoken?sslmode=disable"
-      FREETOKEN_MASTER_KEY: ${FREETOKEN_MASTER_KEY:?set FREETOKEN_MASTER_KEY in .env (generate one with: go run ./cmd/freetoken genkey)}
+      FREETOKEN_MASTER_KEY: "${FREETOKEN_MASTER_KEY:?set FREETOKEN_MASTER_KEY in .env - generate one with: go run ./cmd/freetoken genkey}"
       FREETOKEN_COOKIE_SECURE: ${FREETOKEN_COOKIE_SECURE:-false}
       FREETOKEN_REGION: ${FREETOKEN_REGION:-global}
       FREETOKEN_LOG_LEVEL: ${FREETOKEN_LOG_LEVEL:-info}

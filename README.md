@@ -58,6 +58,24 @@ export FREETOKEN_COOKIE_SECURE=false
 go run ./cmd/freetoken serve     # 启动时自动迁移、建分区、写入目录种子
 ```
 
+### 方式三：无 Docker 本地开发（Windows 友好）
+
+机器上没有可用的 Docker 时，可以用内置的 `devdb` 启动一个本地 PostgreSQL 18（首次运行会解压约 80 MB 二进制，耗时约 30 秒）：
+
+```bash
+# 终端 A：启动数据库（数据保存在用户缓存目录 freetoken/devdb，Ctrl+C 停止）
+go run ./cmd/devdb
+
+# 终端 B：启动网关
+export FREETOKEN_ENV=development
+export FREETOKEN_COOKIE_SECURE=false
+export FREETOKEN_DATABASE_URL='postgres://freetoken:freetoken_local_dev@127.0.0.1:5432/freetoken?sslmode=disable'
+export FREETOKEN_MASTER_KEY="$(go run ./cmd/freetoken genkey)"   # 想复用同一把主密钥可写进 .env 再 source
+go run ./cmd/freetoken serve
+```
+
+`devdb` 只监听 `127.0.0.1`，仅用于开发；可用 `-port` 换端口、`-data` 换数据目录、`-verbose` 看数据库日志。
+
 常用子命令：
 
 ```bash
@@ -135,6 +153,7 @@ OPENROUTER_API_KEY=sk-or-... \
 
 ```
 cmd/freetoken/          单二进制入口：serve / migrate / seed / admin / genkey
+cmd/devdb/              无 Docker 本地开发用的 PostgreSQL 18 启动器
 cmd/smoke/              真实上游冒烟工具（Groq / Cerebras / OpenRouter）
 internal/config/        环境变量加载与强校验
 internal/db/            pgx 连接、内嵌 SQL 迁移、用量分区维护
