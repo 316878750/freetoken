@@ -69,6 +69,7 @@ type Gateway struct {
 	cooldown        *Cooldown
 	upstreamTimeout time.Duration
 	now             func() time.Time
+	allowCustom     bool
 }
 
 // New constructs a Gateway.
@@ -82,6 +83,51 @@ func New(st *store.Store, v *vault.Vault, eg *egress.Guard, adapters upstream.Re
 		upstreamTimeout: upstreamTimeout,
 		now:             time.Now,
 	}
+}
+
+// SetCustomProvidersEnabled toggles user-owned OpenAI-compatible endpoints
+// (FREETOKEN_ALLOW_CUSTOM_PROVIDERS). When disabled, stored custom endpoints
+// are neither listed by /v1/models nor routed.
+func (g *Gateway) SetCustomProvidersEnabled(enabled bool) { g.allowCustom = enabled }
+
+// CustomProvidersEnabled reports whether custom endpoints are enabled.
+func (g *Gateway) CustomProvidersEnabled() bool { return g.allowCustom }
+
+const customProviderPrefix = "custom:"
+
+func customProviderID(id uuid.UUID) string { return customProviderPrefix + id.String() }
+
+func isCustomProviderID(id string) bool { return strings.HasPrefix(id, customProviderPrefix) }
+
+// providerForEndpoint turns a stored custom endpoint into a routing provider.
+func providerForEndpoint(ep store.UserEndpoint) catalog.Provider {
+	return catalog.Provider{
+		ID:        customProviderID(ep.ID),
+		Name:      ep.Name,
+		Protocol:  "openai",
+		BaseURL:   ep.BaseURL,
+		TosStatus: "allowed",
+		Enabled:   true,
+	}
+}
+
+// modelsForEndpoint synthesizes catalog models for a custom endpoint. They get
+// a priority far below official catalog entries so "auto" prefers official
+// free-tier providers and only falls back to custom endpoints when needed.
+func modelsForEndpoint(ep store.UserEndpoint) []catalog.Model {
+	out := make([]catalog.Model, 0, len(ep.Models))
+	for i, key := range ep.Models {
+		out = append(out, catalog.Model{
+			ProviderID:   customProviderID(ep.ID),
+			ModelKey:     key,
+			DisplayName:  key,
+			Capabilities: catalog.Capabilities{Chat: true, Tools: true, Vision: true},
+			IsFree:       true,
+			Priority:     1000 + i,
+			Enabled:      true,
+		})
+	}
+	return out
 }
 
 // Candidates resolves the requested model against the user's credentials.
@@ -105,8 +151,27 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 	}
 	credsByProvider := make(map[string][]store.Credential)
 	for _, c := range creds {
-		if c.Enabled && c.Status != "invalid" && c.Status != "revoked" {
-			credsByProvider[c.ProviderID] = append(credsByProvider[c.ProviderID], c)
+		if !c.Enabled || c.Status == "invalid" || c.Status == "revoked" {
+			continue
+		}
+		if c.EndpointID != nil {
+			if g.allowCustom {
+				pid := customProviderID(*c.EndpointID)
+				credsByProvider[pid] = append(credsByProvider[pid], c)
+			}
+			continue
+		}
+		credsByProvider[c.ProviderID] = append(credsByProvider[c.ProviderID], c)
+	}
+	if g.allowCustom {
+		endpoints, err := g.store.ListUserEndpoints(ctx, user.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, ep := range endpoints {
+			p := providerForEndpoint(ep)
+			providerByID[p.ID] = p
+			models = append(models, modelsForEndpoint(ep)...)
 		}
 	}
 
@@ -262,7 +327,7 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			attempts = append(attempts, attemptOf(cand, "protocol_unsupported"))
 			continue
 		}
-		if err := g.egress.CheckURL(cand.Provider.BaseURL); err != nil {
+		if err := g.checkProviderURL(cand.Provider); err != nil {
 			attempts = append(attempts, attemptOf(cand, "egress_blocked"))
 			continue
 		}
@@ -427,11 +492,23 @@ func (g *Gateway) TestCredential(ctx context.Context, user store.User, cred stor
 	if err != nil {
 		return cred.Status, "decrypt_failed"
 	}
-	provider, err := g.store.GetProvider(ctx, cred.ProviderID)
-	if err != nil {
-		return cred.Status, "provider_unavailable"
+	var provider catalog.Provider
+	if cred.EndpointID != nil {
+		if !g.allowCustom {
+			return cred.Status, "custom_providers_disabled"
+		}
+		ep, err := g.store.GetUserEndpoint(ctx, user.ID, *cred.EndpointID)
+		if err != nil {
+			return cred.Status, "endpoint_unavailable"
+		}
+		provider = providerForEndpoint(ep)
+	} else {
+		provider, err = g.store.GetProvider(ctx, cred.ProviderID)
+		if err != nil {
+			return cred.Status, "provider_unavailable"
+		}
 	}
-	if err := g.egress.CheckURL(provider.BaseURL); err != nil {
+	if err := g.checkProviderURL(provider); err != nil {
 		return cred.Status, "egress_blocked"
 	}
 	endpoint := strings.TrimRight(provider.BaseURL, "/") + "/models"
@@ -539,6 +616,115 @@ func extractUpstreamMessage(body []byte) string {
 
 func collapseSpace(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+// checkProviderURL enforces the outbound policy for a routing provider:
+// catalog providers must be on the global hostname allowlist, while custom
+// endpoints must be a valid HTTPS (or dev-mode HTTP) URL; both go through the
+// transport dialer's private/metadata IP blocking.
+func (g *Gateway) checkProviderURL(p catalog.Provider) error {
+	if isCustomProviderID(p.ID) {
+		_, _, err := g.egress.ValidateCustomBaseURL(p.BaseURL)
+		return err
+	}
+	return g.egress.CheckURL(p.BaseURL)
+}
+
+// ValidateCustomBaseURL validates and normalizes a user-supplied custom
+// endpoint base URL using the same rules as routing.
+func (g *Gateway) ValidateCustomBaseURL(raw string) (string, error) {
+	base, _, err := g.egress.ValidateCustomBaseURL(raw)
+	return base, err
+}
+
+// DiscoverModels calls GET {baseURL}/models with the given key and returns the
+// model ids advertised by an OpenAI-compatible endpoint. It uses the guarded
+// egress client: HTTPS only (plain HTTP only in development allow-private
+// mode), private/metadata IPs blocked by the dialer, and redirects are not
+// followed.
+func (g *Gateway) DiscoverModels(ctx context.Context, rawBaseURL, apiKey string) ([]string, error) {
+	base, _, err := g.egress.ValidateCustomBaseURL(rawBaseURL)
+	if err != nil {
+		return nil, &Error{Status: http.StatusBadRequest, Code: "invalid_base_url", Message: err.Error()}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/models", nil)
+	if err != nil {
+		return nil, &Error{Status: http.StatusBadRequest, Code: "invalid_base_url", Message: "could not build request for base url"}
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Accept", "application/json")
+	resp, err := g.egress.Client().Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, &Error{Status: http.StatusGatewayTimeout, Code: "timeout", Message: "endpoint did not respond in time"}
+		}
+		return nil, &Error{Status: http.StatusBadGateway, Code: "unreachable", Message: "could not reach the endpoint; check the base URL and network"}
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		detail := upstreamErrorDetail(resp.StatusCode, body)
+		return nil, &Error{Status: http.StatusBadRequest, Code: "discovery_failed", Message: "endpoint returned " + detail}
+	}
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+		Models []json.RawMessage `json:"models"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, &Error{Status: http.StatusBadRequest, Code: "discovery_failed", Message: "endpoint did not return an OpenAI-compatible model list"}
+	}
+	ids := make([]string, 0, len(payload.Data)+len(payload.Models))
+	for _, m := range payload.Data {
+		ids = append(ids, m.ID)
+	}
+	for _, raw := range payload.Models {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			ids = append(ids, s)
+			continue
+		}
+		var obj struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(raw, &obj); err == nil {
+			if obj.ID != "" {
+				ids = append(ids, obj.ID)
+			} else {
+				ids = append(ids, obj.Name)
+			}
+		}
+	}
+	models := NormalizeModelList(ids)
+	if len(models) == 0 {
+		return nil, &Error{Status: http.StatusBadRequest, Code: "discovery_failed", Message: "endpoint returned no models; enter the model names manually"}
+	}
+	return models, nil
+}
+
+// NormalizeModelList trims, de-duplicates and bounds a list of model names.
+func NormalizeModelList(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' || r == '\t' }) {
+			name := strings.TrimSpace(part)
+			if name == "" || utf8.RuneCountInString(name) > 200 {
+				continue
+			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			out = append(out, name)
+			if len(out) >= 100 {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 // EstimatePromptTokens returns a coarse token estimate from the request JSON.

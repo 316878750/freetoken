@@ -26,23 +26,24 @@ const (
 
 // Config is the fully validated runtime configuration.
 type Config struct {
-	Env                string
-	Addr               string
-	ConsoleAddr        string
-	ConsoleExpose      bool
-	DatabaseURL        string
-	MasterKey          []byte
-	CookieSecure       bool
-	AllowedOrigins     []string
-	Region             string
-	SessionTTL         time.Duration
-	SeedCatalog        bool
-	AllowPrivateEgress bool
-	UpstreamProxy      string
-	TrustProxy         bool
-	UpstreamTimeout    time.Duration
-	MaxBodyBytes       int64
-	LogLevel           string
+	Env                  string
+	Addr                 string
+	ConsoleAddr          string
+	ConsoleExpose        bool
+	DatabaseURL          string
+	MasterKey            []byte
+	CookieSecure         bool
+	AllowedOrigins       []string
+	Region               string
+	SessionTTL           time.Duration
+	SeedCatalog          bool
+	AllowPrivateEgress   bool
+	AllowCustomProviders bool
+	UpstreamProxy        string
+	TrustProxy           bool
+	UpstreamTimeout      time.Duration
+	MaxBodyBytes         int64
+	LogLevel             string
 }
 
 // Getenv is the environment lookup used by LoadFrom.
@@ -150,6 +151,8 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 	if production && cfg.AllowPrivateEgress {
 		return nil, errors.New("FREETOKEN_ALLOW_PRIVATE_EGRESS is only allowed in development")
 	}
+
+	cfg.AllowCustomProviders = parseBool(getenv("FREETOKEN_ALLOW_CUSTOM_PROVIDERS"), false)
 
 	cfg.UpstreamProxy = strings.TrimSpace(getenv("FREETOKEN_UPSTREAM_PROXY"))
 	if cfg.UpstreamProxy != "" {

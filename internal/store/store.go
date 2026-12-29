@@ -62,6 +62,19 @@ type Credential struct {
 	LastErrorCode  *string    `json:"last_error_code,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
 	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
+	EndpointID     *uuid.UUID `json:"endpoint_id,omitempty"`
+}
+
+// UserEndpoint is a user-owned OpenAI-compatible endpoint (a third-party relay
+// or a self-hosted gateway). Its API key is stored as an ordinary encrypted
+// credential whose provider_id is "custom" and whose endpoint_id points here.
+type UserEndpoint struct {
+	ID        uuid.UUID `json:"id"`
+	UserID    int64     `json:"-"`
+	Name      string    `json:"name"`
+	BaseURL   string    `json:"base_url"`
+	Models    []string  `json:"models"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // APIToken is a platform token used against the public /v1 API.
@@ -296,11 +309,11 @@ func (s *Store) FindModelsByKey(ctx context.Context, modelKey string) ([]catalog
 
 // ---------------------------------------------------------------- credentials
 
-const credentialColumns = `id, user_id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled, last_checked_at, last_error_code, created_at, revoked_at`
+const credentialColumns = `id, user_id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled, last_checked_at, last_error_code, created_at, revoked_at, endpoint_id`
 
 func scanCredential(row pgx.Row) (Credential, error) {
 	var c Credential
-	err := row.Scan(&c.ID, &c.UserID, &c.ProviderID, &c.Label, &c.KeyCiphertext, &c.KeyNonce, &c.KeyFingerprint, &c.KeyHint, &c.Status, &c.Enabled, &c.LastCheckedAt, &c.LastErrorCode, &c.CreatedAt, &c.RevokedAt)
+	err := row.Scan(&c.ID, &c.UserID, &c.ProviderID, &c.Label, &c.KeyCiphertext, &c.KeyNonce, &c.KeyFingerprint, &c.KeyHint, &c.Status, &c.Enabled, &c.LastCheckedAt, &c.LastErrorCode, &c.CreatedAt, &c.RevokedAt, &c.EndpointID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Credential{}, ErrNotFound
 	}
@@ -310,9 +323,9 @@ func scanCredential(row pgx.Row) (Credential, error) {
 // CreateCredential inserts an encrypted credential. Duplicate fingerprint
 // returns ErrConflict.
 func (s *Store) CreateCredential(ctx context.Context, c Credential) (Credential, error) {
-	row := s.pool.QueryRow(ctx, `insert into credentials (id, user_id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, 'unknown', true) returning `+credentialColumns,
-		c.ID, c.UserID, c.ProviderID, c.Label, c.KeyCiphertext, c.KeyNonce, c.KeyFingerprint, c.KeyHint)
+	row := s.pool.QueryRow(ctx, `insert into credentials (id, user_id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled, endpoint_id)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, 'unknown', true, $9) returning `+credentialColumns,
+		c.ID, c.UserID, c.ProviderID, c.Label, c.KeyCiphertext, c.KeyNonce, c.KeyFingerprint, c.KeyHint, c.EndpointID)
 	out, err := scanCredential(row)
 	if isUniqueViolation(err) {
 		return Credential{}, ErrConflict
@@ -366,6 +379,101 @@ func (s *Store) RevokeCredential(ctx context.Context, userID int64, id uuid.UUID
 func (s *Store) UpdateCredentialStatus(ctx context.Context, id uuid.UUID, status, errCode string) error {
 	_, err := s.pool.Exec(ctx, `update credentials set status = $2, last_error_code = nullif($3, ''), last_checked_at = now() where id = $1`, id, status, errCode)
 	return err
+}
+
+// GetCredentialByEndpoint returns the active credential attached to one of
+// userID's custom endpoints.
+func (s *Store) GetCredentialByEndpoint(ctx context.Context, userID int64, endpointID uuid.UUID) (Credential, error) {
+	return scanCredential(s.pool.QueryRow(ctx, `select `+credentialColumns+` from credentials where endpoint_id = $1 and user_id = $2 and revoked_at is null order by created_at desc limit 1`, endpointID, userID))
+}
+
+// ---------------------------------------------------------------- custom endpoints
+
+const endpointColumns = `id, user_id, name, base_url, models, created_at`
+
+func scanEndpoint(row pgx.Row) (UserEndpoint, error) {
+	var e UserEndpoint
+	var models []byte
+	err := row.Scan(&e.ID, &e.UserID, &e.Name, &e.BaseURL, &models, &e.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return UserEndpoint{}, ErrNotFound
+	}
+	if err != nil {
+		return UserEndpoint{}, err
+	}
+	if len(models) > 0 {
+		if err := json.Unmarshal(models, &e.Models); err != nil {
+			return UserEndpoint{}, fmt.Errorf("decode endpoint models: %w", err)
+		}
+	}
+	if e.Models == nil {
+		e.Models = []string{}
+	}
+	return e, nil
+}
+
+// CreateUserEndpointWithCredential inserts a custom endpoint and its encrypted
+// credential in one transaction.
+func (s *Store) CreateUserEndpointWithCredential(ctx context.Context, ep UserEndpoint, c Credential) error {
+	models, err := json.Marshal(ep.Models)
+	if err != nil {
+		return err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `insert into user_endpoints (id, user_id, name, base_url, models) values ($1, $2, $3, $4, $5)`,
+		ep.ID, ep.UserID, ep.Name, ep.BaseURL, models); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `insert into credentials (id, user_id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled, endpoint_id)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, 'unknown', true, $9)`,
+		c.ID, c.UserID, c.ProviderID, c.Label, c.KeyCiphertext, c.KeyNonce, c.KeyFingerprint, c.KeyHint, ep.ID); err != nil {
+		if isUniqueViolation(err) {
+			return ErrConflict
+		}
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ListUserEndpoints returns all custom endpoints owned by userID.
+func (s *Store) ListUserEndpoints(ctx context.Context, userID int64) ([]UserEndpoint, error) {
+	rows, err := s.pool.Query(ctx, `select `+endpointColumns+` from user_endpoints where user_id = $1 order by created_at desc`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserEndpoint
+	for rows.Next() {
+		e, err := scanEndpoint(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// GetUserEndpoint returns one custom endpoint owned by userID.
+func (s *Store) GetUserEndpoint(ctx context.Context, userID int64, id uuid.UUID) (UserEndpoint, error) {
+	return scanEndpoint(s.pool.QueryRow(ctx, `select `+endpointColumns+` from user_endpoints where id = $1 and user_id = $2`, id, userID))
+}
+
+// DeleteUserEndpoint removes a custom endpoint owned by userID. Credentials
+// pointing at it are removed by the foreign key cascade.
+func (s *Store) DeleteUserEndpoint(ctx context.Context, userID int64, id uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `delete from user_endpoints where id = $1 and user_id = $2`, id, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- API tokens

@@ -7,7 +7,7 @@ BYOK（Bring Your Own Key）免费模型聚合网关：用户带上自己在 Gro
 - **首发区域**：海外（`FREETOKEN_REGION=global`）
 - **许可证**：[AGPL-3.0](LICENSE)
 
-> 当前版本 `0.1.0` 是可运行的最小闭环：配置强校验、迁移、注册登录、信封加密密钥库、Top 10 厂商目录种子、`/v1/chat/completions` 流式/非流式、失败冷却与跨厂商降级、用量账本、本地 docker-compose、真实上游冒烟脚本。
+> 当前版本 `0.1.0` 是可运行的最小闭环：配置强校验、迁移、注册登录、信封加密密钥库、Top 10 厂商目录种子、`/v1/chat/completions` 流式/非流式、失败冷却与跨厂商降级、用量账本、可选的自定义 OpenAI 兼容端点（第三方/自建，默认关闭）、本地 docker-compose、真实上游冒烟脚本。
 
 ## 架构
 
@@ -130,6 +130,16 @@ OPENROUTER_API_KEY=sk-or-... \
 - 三个变量可以只设置其中一部分，未设置的厂商会被跳过。
 - 可用参数：`-console`、`-api`、`-email`、`-password`（默认每次注册一个 `smoke<时间戳>@example.com` 的一次性账号）。
 
+## 第三方 / 自建 OpenAI 兼容端点（默认关闭）
+
+设置 `FREETOKEN_ALLOW_CUSTOM_PROVIDERS=true` 后，用户可以在控制台 **Provider keys** 里选择 **Custom (OpenAI-compatible) — 第三方 / 自建**，填写名称、HTTPS base URL、API key 和模型列表（可点 **Fetch models** 自动请求 `GET {base_url}/models` 拉取，留空保存时也会自动拉取）：
+
+- 数据模型：每个端点一行 `user_endpoints`（`base_url`、`models` JSONB，按 `user_id` 隔离）；API key 仍是 `credentials` 表里的信封加密密文（`provider_id='custom'`，`endpoint_id` 外键指向端点，删除端点会级联删除凭据）。
+- 路由：模型 ID 为 `custom:<endpoint-id>/<model>`，`/v1/models` 只列出当前用户自己的端点模型；`auto` 会优先走官方免费厂商，官方不可用时才回退到自定义端点。
+- 安全约束：生产环境只允许 HTTPS（仅开发环境开启 `FREETOKEN_ALLOW_PRIVATE_EGRESS` 时允许 http，便于本地 mock）；base URL 不允许内嵌账号密码、query 或 fragment；出站请求只发往该端点登记的主机，沿用 egress 的私网/回环/云元数据 IP 拦截与禁止重定向；`Test`、`Fetch models` 和真实请求走同一条受保护链路；端点与凭据对其他用户不可见（跨用户访问返回 404）；自定义端点同样占用套餐凭据额度。
+- 关闭开关时：控制台不显示该选项，创建/发现/测试接口返回 403 `custom_providers_disabled`，已存在的自定义端点不再出现在 `/v1/models`，也不会被路由。
+- 风险提示：第三方中转或自建网关能看到明文 key 和全部请求/响应内容；免费层 ToS 通常禁止转手或代理。界面会明确标注“第三方/自建”，请只添加你信任的服务。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -148,6 +158,7 @@ OPENROUTER_API_KEY=sk-or-... \
 | `FREETOKEN_MAX_BODY_BYTES` | `1048576` | `/v1` 请求体上限 |
 | `FREETOKEN_SEED_CATALOG` | `true` | 启动时 upsert 内置目录 |
 | `FREETOKEN_ALLOW_PRIVATE_EGRESS` | `false` | 仅开发环境可开启，生产环境开启会启动失败 |
+| `FREETOKEN_ALLOW_CUSTOM_PROVIDERS` | `false` | 是否允许用户添加自定义 OpenAI 兼容端点（第三方中转/自建网关），见下文 |
 | `FREETOKEN_UPSTREAM_PROXY` | 空 | 上游调用走指定代理（`http://`、`https://`、`socks5://`、`socks5h://`）。用于本机或机房无法直连 Groq/Cerebras 等厂商的网络；设置后目标域名解析与 IP 校验由代理完成，厂商域名 allowlist、HTTPS 与禁重定向仍然生效 |
 | `FREETOKEN_TRUST_PROXY` | `false` | 是否信任 `X-Forwarded-For` |
 | `FREETOKEN_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
@@ -201,6 +212,7 @@ go test ./... -timeout 8m
 
 - 目录里的免费额度（RPM/RPD/TPM/TPD）是快照数据，需要定期复核；目前无后台自动刷新。
 - 目前仅实现 `openai` 与 `gemini` 协议适配器；`anthropic` 协议、`/v1/embeddings`、`/v1/models` 的完整 OpenAI 兼容字段尚未实现。
+- 自定义端点仅支持 OpenAI 兼容协议（`/chat/completions` 与 `/models`），不支持自定义请求头、模型名映射或按端点限流。
 - 支付/套餐升级（`payment_events` 表已建）尚未接入。
 - 管理后台（管理员角色已可创建）尚未提供界面。
 - 中国区（`cn`）未开放，按计划首发只做海外区。

@@ -46,6 +46,7 @@ type Server struct {
 	logger          *slog.Logger
 	loginLimiter    *ratelimit.Limiter
 	registerLimiter *ratelimit.Limiter
+	discoverLimiter *ratelimit.Limiter
 	dummyHash       string
 	webFS           fs.FS
 }
@@ -61,6 +62,7 @@ func New(st *store.Store, v *vault.Vault, gw *gateway.Gateway, cfg *config.Confi
 		logger:          logger,
 		loginLimiter:    ratelimit.New(20, 15*time.Minute),
 		registerLimiter: ratelimit.New(10, time.Hour),
+		discoverLimiter: ratelimit.New(30, time.Hour),
 		dummyHash:       dummy,
 		webFS:           webFS,
 	}
@@ -93,6 +95,12 @@ func (s *Server) Router() http.Handler {
 			r.Post("/credentials", s.handleCreateCredential)
 			r.Delete("/credentials/{id}", s.handleDeleteCredential)
 			r.Post("/credentials/{id}/test", s.handleTestCredential)
+
+			r.Get("/endpoints", s.handleListEndpoints)
+			r.Post("/endpoints", s.handleCreateEndpoint)
+			r.Post("/endpoints/discover", s.handleDiscoverModels)
+			r.Delete("/endpoints/{id}", s.handleDeleteEndpoint)
+			r.Post("/endpoints/{id}/test", s.handleTestEndpoint)
 
 			r.Get("/tokens", s.handleListTokens)
 			r.Post("/tokens", s.handleCreateToken)
@@ -337,7 +345,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": u, "limits": plans.For(u.Plan)})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": u, "limits": plans.For(u.Plan), "features": s.customFeatures()})
 }
 
 // ---------------------------------------------------------------- catalog
@@ -388,6 +396,10 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 	providerID := strings.TrimSpace(req.ProviderID)
 	apiKey := strings.TrimSpace(req.APIKey)
 	label := strings.TrimSpace(req.Label)
+	if providerID == "custom" {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_provider", "use POST /api/endpoints to add a custom OpenAI-compatible endpoint")
+		return
+	}
 	if len(apiKey) < 8 || len(apiKey) > 512 {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key must be between 8 and 512 characters")
 		return
@@ -665,10 +677,255 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"user":          u,
 		"limits":        plans.For(u.Plan),
+		"features":      s.customFeatures(),
 		"credentials":   credCount,
 		"tokens":        tokenCount,
 		"usage_last_7d": sum,
 	})
+}
+
+// ---------------------------------------------------------------- custom endpoints
+
+type endpointView struct {
+	store.UserEndpoint
+	Credential *store.Credential `json:"credential,omitempty"`
+}
+
+func (s *Server) customFeatures() map[string]bool {
+	return map[string]bool{"custom_providers": s.cfg.AllowCustomProviders}
+}
+
+func (s *Server) requireCustomProviders(w http.ResponseWriter) bool {
+	if !s.cfg.AllowCustomProviders {
+		httpx.WriteError(w, http.StatusForbidden, "custom_providers_disabled",
+			"custom OpenAI-compatible endpoints are disabled on this server; set FREETOKEN_ALLOW_CUSTOM_PROVIDERS=true to enable them")
+		return false
+	}
+	return true
+}
+
+func (s *Server) writeGatewayError(w http.ResponseWriter, err error) {
+	var ge *gateway.Error
+	if errors.As(err, &ge) {
+		httpx.WriteError(w, ge.Status, ge.Code, ge.Message)
+		return
+	}
+	s.logger.Error("gateway request failed", "error", err)
+	httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+}
+
+func (s *Server) handleListEndpoints(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r.Context())
+	endpoints, err := s.store.ListUserEndpoints(r.Context(), u.ID)
+	if err != nil {
+		s.logger.Error("list endpoints failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	creds, err := s.store.ListCredentials(r.Context(), u.ID)
+	if err != nil {
+		s.logger.Error("list credentials failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	byEndpoint := make(map[string]store.Credential)
+	for _, c := range creds {
+		if c.EndpointID != nil {
+			byEndpoint[c.EndpointID.String()] = c
+		}
+	}
+	views := make([]endpointView, 0, len(endpoints))
+	for _, ep := range endpoints {
+		v := endpointView{UserEndpoint: ep}
+		if c, ok := byEndpoint[ep.ID.String()]; ok {
+			cc := c
+			v.Credential = &cc
+		}
+		views = append(views, v)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"endpoints": views, "enabled": s.cfg.AllowCustomProviders})
+}
+
+func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r.Context())
+	if !s.requireCustomProviders(w) {
+		return
+	}
+	if !s.discoverLimiter.Allow(strconv.FormatInt(u.ID, 10)) {
+		httpx.WriteError(w, http.StatusTooManyRequests, "too_many_requests", "too many model discovery attempts; try again later")
+		return
+	}
+	var req struct {
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+	}
+	if status, msg, err := httpx.DecodeJSON(w, r, &req, 8<<10); err != nil {
+		httpx.WriteError(w, status, "invalid_request", msg)
+		return
+	}
+	apiKey := strings.TrimSpace(req.APIKey)
+	if len(apiKey) < 8 || len(apiKey) > 512 {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key must be between 8 and 512 characters")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	models, err := s.gateway.DiscoverModels(ctx, req.BaseURL, apiKey)
+	if err != nil {
+		s.writeGatewayError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"models": models})
+}
+
+func (s *Server) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r.Context())
+	if !s.requireCustomProviders(w) {
+		return
+	}
+	var req struct {
+		Name    string   `json:"name"`
+		BaseURL string   `json:"base_url"`
+		APIKey  string   `json:"api_key"`
+		Models  []string `json:"models"`
+	}
+	if status, msg, err := httpx.DecodeJSON(w, r, &req, 32<<10); err != nil {
+		httpx.WriteError(w, status, "invalid_request", msg)
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || utf8.RuneCountInString(name) > 60 {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_name", "name is required and must be at most 60 characters")
+		return
+	}
+	apiKey := strings.TrimSpace(req.APIKey)
+	if len(apiKey) < 8 || len(apiKey) > 512 {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key must be between 8 and 512 characters")
+		return
+	}
+	baseURL, err := s.gateway.ValidateCustomBaseURL(req.BaseURL)
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_base_url", err.Error())
+		return
+	}
+	models := gateway.NormalizeModelList(req.Models)
+	if len(models) == 0 {
+		// No model list supplied: discover it from the endpoint's /models.
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		discovered, derr := s.gateway.DiscoverModels(ctx, baseURL, apiKey)
+		cancel()
+		if derr != nil {
+			s.writeGatewayError(w, derr)
+			return
+		}
+		models = discovered
+	}
+
+	limits := plans.For(u.Plan)
+	count, err := s.store.CountActiveCredentials(r.Context(), u.ID)
+	if err != nil {
+		s.logger.Error("count credentials failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	if count >= limits.Credentials {
+		httpx.WriteError(w, http.StatusForbidden, "plan_limit", "credential limit reached for your plan; remove a key or upgrade")
+		return
+	}
+
+	dek, err := s.userDEK(r.Context(), u.ID)
+	if err != nil {
+		s.logger.Error("user dek failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+
+	epID := uuid.New()
+	credID := uuid.New()
+	nonce, ciphertext, err := s.vault.EncryptCredential(dek, u.ID, credID.String(), "custom", apiKey)
+	if err != nil {
+		s.logger.Error("encrypt credential failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	ep := store.UserEndpoint{ID: epID, UserID: u.ID, Name: name, BaseURL: baseURL, Models: models}
+	cred := store.Credential{
+		ID:             credID,
+		UserID:         u.ID,
+		ProviderID:     "custom",
+		Label:          name,
+		KeyCiphertext:  ciphertext,
+		KeyNonce:       nonce,
+		KeyFingerprint: s.vault.Fingerprint("custom:"+epID.String(), apiKey),
+		KeyHint:        vault.KeyHint(apiKey),
+		EndpointID:     &epID,
+	}
+	if err := s.store.CreateUserEndpointWithCredential(r.Context(), ep, cred); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			httpx.WriteError(w, http.StatusConflict, "endpoint_exists", "this endpoint or key is already registered")
+			return
+		}
+		s.logger.Error("create endpoint failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	s.audit(r, u.ID, "endpoint.create", "endpoint", epID.String(), map[string]any{"models": len(models)})
+	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"endpoint": endpointView{UserEndpoint: ep, Credential: &cred}})
+}
+
+func (s *Server) handleDeleteEndpoint(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "endpoint id is not a valid UUID")
+		return
+	}
+	if err := s.store.DeleteUserEndpoint(r.Context(), u.ID, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "endpoint not found")
+			return
+		}
+		s.logger.Error("delete endpoint failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	s.audit(r, u.ID, "endpoint.delete", "endpoint", id.String(), nil)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleTestEndpoint(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r.Context())
+	if !s.requireCustomProviders(w) {
+		return
+	}
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "endpoint id is not a valid UUID")
+		return
+	}
+	if _, err := s.store.GetUserEndpoint(r.Context(), u.ID, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "endpoint not found")
+			return
+		}
+		s.logger.Error("load endpoint failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	cred, err := s.store.GetCredentialByEndpoint(r.Context(), u.ID, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "endpoint has no active credential")
+			return
+		}
+		s.logger.Error("load endpoint credential failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	status, detail := s.gateway.TestCredential(ctx, u, cred)
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"status": status, "detail": detail})
 }
 
 // ---------------------------------------------------------------- web console

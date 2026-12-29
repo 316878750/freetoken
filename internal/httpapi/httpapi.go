@@ -124,9 +124,14 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	usable := make(map[string]bool)
+	usableEndpoints := make(map[string]bool)
 	for _, c := range creds {
 		if c.Enabled && c.Status != "invalid" && c.Status != "revoked" {
-			usable[c.ProviderID] = true
+			if c.EndpointID != nil {
+				usableEndpoints[c.EndpointID.String()] = true
+			} else {
+				usable[c.ProviderID] = true
+			}
 		}
 	}
 	data := make([]map[string]any, 0)
@@ -141,6 +146,29 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			"owned_by": m.ProviderID,
 			"root":     m.ModelKey,
 		})
+	}
+	if s.gateway.CustomProvidersEnabled() {
+		endpoints, err := s.store.ListUserEndpoints(r.Context(), cc.user.ID)
+		if err != nil {
+			s.logger.Error("list endpoints failed", "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+		for _, ep := range endpoints {
+			if !usableEndpoints[ep.ID.String()] {
+				continue
+			}
+			pid := "custom:" + ep.ID.String()
+			for _, mk := range ep.Models {
+				data = append(data, map[string]any{
+					"id":       pid + "/" + mk,
+					"object":   "model",
+					"created":  0,
+					"owned_by": pid,
+					"root":     mk,
+				})
+			}
+		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }

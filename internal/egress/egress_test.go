@@ -56,3 +56,33 @@ func TestIPAllowedBlocksInternalRanges(t *testing.T) {
 		t.Fatal("development guard should allow loopback")
 	}
 }
+
+func TestValidateCustomBaseURL(t *testing.T) {
+	prod := New(false, time.Second)
+	base, host, err := prod.ValidateCustomBaseURL("https://Relay.Example.com/v1/")
+	if err != nil {
+		t.Fatalf("valid https url rejected: %v", err)
+	}
+	if base != "https://relay.example.com/v1" || host != "relay.example.com" {
+		t.Fatalf("unexpected normalization: base=%q host=%q", base, host)
+	}
+	rejected := []string{
+		"",
+		"http://relay.example.com/v1",
+		"ftp://relay.example.com/v1",
+		"https://user:pass@relay.example.com/v1",
+		"https://relay.example.com/v1?x=1",
+		"https://relay.example.com/v1#frag",
+		"https:///v1",
+		"not a url",
+	}
+	for _, raw := range rejected {
+		if _, _, err := prod.ValidateCustomBaseURL(raw); err == nil {
+			t.Fatalf("expected %q to be rejected in production mode", raw)
+		}
+	}
+	dev := New(true, time.Second)
+	if _, _, err := dev.ValidateCustomBaseURL("http://127.0.0.1:9000/v1"); err != nil {
+		t.Fatalf("development mode should allow http loopback endpoints: %v", err)
+	}
+}

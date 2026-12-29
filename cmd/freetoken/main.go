@@ -144,6 +144,10 @@ func runServe() {
 	}
 
 	gw := gateway.New(st, v, eg, upstream.NewRegistry(), cfg.UpstreamTimeout)
+	gw.SetCustomProvidersEnabled(cfg.AllowCustomProviders)
+	if cfg.AllowCustomProviders {
+		logger.Info("custom OpenAI-compatible endpoints are enabled")
+	}
 
 	publicHandler := httpapi.New(st, gw, logger, cfg.MaxBodyBytes).Router()
 	consoleHandler := console.New(st, v, gw, cfg, logger, web.Dist()).Router()

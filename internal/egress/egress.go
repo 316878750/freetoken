@@ -117,6 +117,36 @@ func (g *Guard) CheckURL(raw string) error {
 	return nil
 }
 
+// ValidateCustomBaseURL validates a user-supplied OpenAI-compatible base URL
+// and returns it normalized (no trailing slash) plus its lowercase hostname.
+// Custom endpoints must use HTTPS; plain HTTP is accepted only when the guard
+// runs in allow-private (development) mode. Embedded credentials, query
+// strings and fragments are rejected. IP-level blocking of private, loopback
+// and metadata ranges is still enforced by the transport dialer when requests
+// are actually sent.
+func (g *Guard) ValidateCustomBaseURL(raw string) (string, string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", errors.New("egress: base url is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" {
+		return "", "", errors.New("egress: invalid base url")
+	}
+	if u.User != nil {
+		return "", "", errors.New("egress: credentials in url are not allowed")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", "", errors.New("egress: query strings and fragments are not allowed in base url")
+	}
+	if u.Scheme != "https" && !(g.allowPrivate && u.Scheme == "http") {
+		return "", "", errors.New("egress: custom endpoints must use https")
+	}
+	host := strings.ToLower(u.Hostname())
+	base := u.Scheme + "://" + strings.ToLower(u.Host) + strings.TrimRight(u.Path, "/")
+	return base, host, nil
+}
+
 func (g *Guard) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {

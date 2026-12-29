@@ -101,6 +101,25 @@ func TestLoadUpstreamProxy(t *testing.T) {
 	}
 }
 
+func TestLoadCustomProvidersFlag(t *testing.T) {
+	cfg, err := LoadFrom(lookup(validEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AllowCustomProviders {
+		t.Fatal("custom providers must be disabled by default")
+	}
+	env := validEnv()
+	env["FREETOKEN_ALLOW_CUSTOM_PROVIDERS"] = "true"
+	cfg, err = LoadFrom(lookup(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AllowCustomProviders {
+		t.Fatal("FREETOKEN_ALLOW_CUSTOM_PROVIDERS=true should enable custom providers")
+	}
+}
+
 func TestLoadAllowsExplicitConsoleExpose(t *testing.T) {
 	env := validEnv()
 	env["FREETOKEN_CONSOLE_ADDR"] = "0.0.0.0:8081"

@@ -137,7 +137,7 @@
 (function () {
   "use strict";
 
-  var state = { user: null, summary: null, catalog: null, creds: [], tokens: [], usage: null, section: "overview", newToken: null };
+  var state = { user: null, summary: null, catalog: null, creds: [], tokens: [], usage: null, endpoints: [], section: "overview", newToken: null };
 
   // ------------------------------------------------------------ helpers
   function el(tag, attrs) {
@@ -319,13 +319,15 @@
       api("/api/catalog"),
       api("/api/credentials"),
       api("/api/tokens"),
-      api("/api/usage?days=7")
+      api("/api/usage?days=7"),
+      api("/api/endpoints")
     ]);
     state.summary = results[0];
     state.catalog = results[1];
     state.creds = results[2].credentials || [];
     state.tokens = results[3].tokens || [];
     state.usage = results[4];
+    state.endpoints = results[5].endpoints || [];
   }
 
   // ------------------------------------------------------------ overview
@@ -379,22 +381,85 @@
 
   // ------------------------------------------------------------ credentials
   function renderCredentials(main) {
+    var sm = state.summary;
+    var customEnabled = !!(sm.features && sm.features.custom_providers);
+    var officialCreds = state.creds.filter(function (c) { return !c.endpoint_id; });
+    var endpoints = state.endpoints || [];
+
     main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Provider keys" }), el("span", { class: "hint", text: "Encrypted at rest with per-user envelope keys" })));
 
     var providers = ((state.catalog && state.catalog.providers) || []).filter(function (p) { return p.enabled && p.tos_status !== "forbidden"; });
     var sel = el("select", null, providers.map(function (p) { return el("option", { value: p.id, text: p.name + " (" + p.id + ")" }); }));
+    if (customEnabled) {
+      sel.appendChild(el("option", { value: "__custom__", text: "Custom (OpenAI-compatible) — 第三方 / 自建" }));
+    }
     var key = el("input", { type: "password", autocomplete: "off", placeholder: "Paste provider API key", spellcheck: "false" });
     var label = el("input", { type: "text", placeholder: "e.g. personal", maxlength: "60" });
+
+    var epName = el("input", { type: "text", placeholder: "e.g. my-relay or vllm-local", maxlength: "60" });
+    var epBase = el("input", { type: "url", placeholder: "https://relay.example.com/v1", spellcheck: "false" });
+    var epModels = el("input", { type: "text", placeholder: "gpt-4o-mini, qwen2.5-72b-instruct" });
+    var discoverBtn = el("button", { class: "btn", type: "button", text: "Fetch models" });
+    var officialFields = el("div", { class: "field" }, el("label", { text: "Label" }), label);
+    var customFields = el("div", { class: "hidden", style: "margin-top:14px;padding-top:12px;border-top:1px dashed var(--border)" },
+      el("div", { class: "row" },
+        el("div", { class: "field" }, el("label", { text: "Endpoint name" }), epName),
+        el("div", { class: "field", style: "flex:2 1 260px" }, el("label", { text: "Base URL (HTTPS)" }), epBase),
+        discoverBtn
+      ),
+      el("div", { class: "row", style: "margin-top:10px" },
+        el("div", { class: "field", style: "flex:1 1 320px" }, el("label", { text: "Models (comma separated; leave empty to auto-fetch from /models)" }), epModels)
+      ),
+      el("p", { class: "muted", style: "margin:8px 0 0;font-size:12px", text: "第三方中转或自建网关（OpenAI 兼容）。对方能看到你的明文 key 和全部请求内容，请只添加你信任的服务；免费层 ToS 通常不允许转手，风险自负。" })
+    );
     var addBtn = el("button", { class: "btn primary", type: "submit", text: "Add key" });
+
+    function syncMode() {
+      var isCustom = sel.value === "__custom__";
+      customFields.classList.toggle("hidden", !isCustom);
+      officialFields.classList.toggle("hidden", isCustom);
+      addBtn.textContent = isCustom ? "Add custom endpoint" : "Add key";
+      key.placeholder = isCustom ? "Paste endpoint API key" : "Paste provider API key";
+    }
+    sel.addEventListener("change", syncMode);
+    syncMode();
+
+    discoverBtn.addEventListener("click", async function () {
+      discoverBtn.disabled = true;
+      try {
+        var res = await api("/api/endpoints/discover", { method: "POST", body: { base_url: epBase.value.trim(), api_key: key.value.trim() } });
+        var found = res.models || [];
+        epModels.value = found.join(", ");
+        toast("Found " + found.length + " models");
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        discoverBtn.disabled = false;
+      }
+    });
 
     var form = el("form", {
       onsubmit: async function (ev) {
         ev.preventDefault();
         addBtn.disabled = true;
         try {
-          await api("/api/credentials", { method: "POST", body: { provider_id: sel.value, api_key: key.value.trim(), label: label.value.trim() } });
-          key.value = ""; label.value = "";
-          toast("Provider key added");
+          if (sel.value === "__custom__") {
+            await api("/api/endpoints", {
+              method: "POST",
+              body: {
+                name: epName.value.trim(),
+                base_url: epBase.value.trim(),
+                api_key: key.value.trim(),
+                models: epModels.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean)
+              }
+            });
+            epName.value = ""; epBase.value = ""; epModels.value = ""; key.value = "";
+            toast("Custom endpoint added");
+          } else {
+            await api("/api/credentials", { method: "POST", body: { provider_id: sel.value, api_key: key.value.trim(), label: label.value.trim() } });
+            key.value = ""; label.value = "";
+            toast("Provider key added");
+          }
           await refresh();
           state.section = "credentials";
           renderShell();
@@ -408,15 +473,16 @@
       el("div", { class: "row" },
         el("div", { class: "field" }, el("label", { text: "Provider" }), sel),
         el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "API key" }), key),
-        el("div", { class: "field" }, el("label", { text: "Label" }), label),
+        officialFields,
         addBtn
-      )
+      ),
+      customFields
     );
     main.appendChild(el("div", { class: "card" }, el("h2", { text: "Add a provider key" }), form,
       el("p", { class: "muted", style: "margin:12px 0 0;font-size:12px", text: "Keys are sealed with AES-256-GCM before they touch the database and are only decrypted in memory when a request is routed. Only the last 4 characters are ever shown again." })
     ));
 
-    var rows = state.creds.map(function (c) {
+    var rows = officialCreds.map(function (c) {
       var testBtn = el("button", {
         class: "btn small", text: "Test",
         onclick: async function () {
@@ -449,12 +515,62 @@
       );
     });
     main.appendChild(el("div", { class: "card" },
-      el("h2", { text: "Your keys (" + state.creds.length + " / " + state.summary.limits.credentials + ")" }),
-      state.creds.length ? el("div", { class: "table-wrap" }, el("table", null,
+      el("h2", { text: "Your keys (" + officialCreds.length + " / " + sm.limits.credentials + ")" }),
+      officialCreds.length ? el("div", { class: "table-wrap" }, el("table", null,
         el("thead", null, el("tr", null, el("th", { text: "Label / provider" }), el("th", { text: "Key" }), el("th", { text: "Status" }), el("th", { text: "Last checked" }), el("th", null))),
         el("tbody", null, rows)
       )) : el("div", { class: "empty", text: "No provider keys yet. Add a Groq, Cerebras or OpenRouter key above to get started." })
     ));
+
+    if (customEnabled || endpoints.length) {
+      var epRows = endpoints.map(function (ep) {
+        var cred = ep.credential || null;
+        var testBtn = el("button", {
+          class: "btn small", text: "Test",
+          onclick: async function () {
+            testBtn.disabled = true;
+            try {
+              var res = await api("/api/endpoints/" + ep.id + "/test", { method: "POST" });
+              var ok = res.status === "ok";
+              toast(ok ? "Endpoint key looks valid" : "Endpoint test: " + res.status + (res.detail ? " (" + res.detail + ")" : ""), !ok);
+              await refresh(); state.section = "credentials"; renderShell();
+            } catch (err) { toast(err.message, true); } finally { testBtn.disabled = false; }
+          }
+        });
+        var delBtn = el("button", {
+          class: "btn small danger", text: "Remove",
+          onclick: async function () {
+            if (!window.confirm("Remove endpoint \"" + ep.name + "\" and its stored key?")) return;
+            try {
+              await api("/api/endpoints/" + ep.id, { method: "DELETE" });
+              toast("Endpoint removed");
+              await refresh(); state.section = "credentials"; renderShell();
+            } catch (err) { toast(err.message, true); }
+          }
+        });
+        return el("tr", null,
+          el("td", null,
+            el("div", null, ep.name, " ", badge("第三方/自建", "warn")),
+            el("div", { class: "muted mono", style: "font-size:11px;margin-top:3px;word-break:break-all", text: ep.base_url })
+          ),
+          el("td", { class: "mono", text: cred ? (cred.key_hint || "••••") : "—" }),
+          el("td", null,
+            cred ? statusBadge(cred.status) : badge("missing", "bad"),
+            cred && cred.last_error_code ? el("div", { class: "muted mono", style: "font-size:11px;margin-top:4px;white-space:normal", text: cred.last_error_code }) : null
+          ),
+          el("td", { class: "mono", style: "font-size:12px;max-width:280px;white-space:normal", text: (ep.models || []).join(", ") || "—" }),
+          el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, testBtn, delBtn))
+        );
+      });
+      main.appendChild(el("div", { class: "card" },
+        el("h2", null, "Custom endpoints — 第三方 / 自建 (", String(endpoints.length), ")"),
+        el("p", { class: "muted", style: "margin:0 0 12px;font-size:12px", text: "OpenAI-compatible relays or self-hosted gateways you registered. Call them with model \"custom:<id>/<model>\"; \"auto\" only falls back to them after official providers." }),
+        endpoints.length ? el("div", { class: "table-wrap" }, el("table", null,
+          el("thead", null, el("tr", null, el("th", { text: "Name / base URL" }), el("th", { text: "Key" }), el("th", { text: "Status" }), el("th", { text: "Models" }), el("th", null))),
+          el("tbody", null, epRows)
+        )) : el("div", { class: "empty", text: customEnabled ? "No custom endpoints yet. Choose \"Custom (OpenAI-compatible)\" above to add a third-party or self-hosted endpoint." : "Custom endpoints are disabled on this server (FREETOKEN_ALLOW_CUSTOM_PROVIDERS=false)." })
+      ));
+    }
   }
 
   // ------------------------------------------------------------ tokens
