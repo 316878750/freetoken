@@ -69,6 +69,8 @@ func TestLoadRejectsBadConfig(t *testing.T) {
 		{"bad origin", func(m map[string]string) { m["FREETOKEN_ALLOWED_ORIGINS"] = "not-a-url" }, "ALLOWED_ORIGINS"},
 		{"bad session ttl", func(m map[string]string) { m["FREETOKEN_SESSION_TTL"] = "5m" }, "SESSION_TTL"},
 		{"bad addr", func(m map[string]string) { m["FREETOKEN_ADDR"] = "8080" }, "host:port"},
+		{"bad upstream proxy scheme", func(m map[string]string) { m["FREETOKEN_UPSTREAM_PROXY"] = "ftp://127.0.0.1:21" }, "UPSTREAM_PROXY scheme"},
+		{"upstream proxy without host", func(m map[string]string) { m["FREETOKEN_UPSTREAM_PROXY"] = "http://" }, "UPSTREAM_PROXY"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,6 +84,20 @@ func TestLoadRejectsBadConfig(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %q", tc.wantSub, err.Error())
 			}
 		})
+	}
+}
+
+func TestLoadUpstreamProxy(t *testing.T) {
+	for _, raw := range []string{"http://127.0.0.1:7890", "socks5://127.0.0.1:1080", "socks5h://user:pass@proxy.example.com:1080"} {
+		env := validEnv()
+		env["FREETOKEN_UPSTREAM_PROXY"] = raw
+		cfg, err := LoadFrom(lookup(env))
+		if err != nil {
+			t.Fatalf("proxy %q should be accepted: %v", raw, err)
+		}
+		if cfg.UpstreamProxy != raw {
+			t.Fatalf("expected %q, got %q", raw, cfg.UpstreamProxy)
+		}
 	}
 }
 

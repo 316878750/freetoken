@@ -25,7 +25,8 @@ type Guard struct {
 	mu    sync.RWMutex
 	hosts map[string]struct{}
 
-	client *http.Client
+	transport *http.Transport
+	client    *http.Client
 }
 
 // New creates a Guard. headerTimeout bounds the wait for upstream response
@@ -43,6 +44,7 @@ func New(allowPrivate bool, headerTimeout time.Duration) *Guard {
 		ResponseHeaderTimeout: headerTimeout,
 		ExpectContinueTimeout: time.Second,
 	}
+	g.transport = transport
 	g.client = &http.Client{
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -50,6 +52,28 @@ func New(allowPrivate bool, headerTimeout time.Duration) *Guard {
 		},
 	}
 	return g
+}
+
+// SetProxy routes provider calls through an outbound HTTP(S)/SOCKS5 proxy. It
+// is meant for networks that cannot reach provider APIs directly (regional
+// blocks, corporate egress gateways). The proxy is operator-configured; when
+// it is set, target DNS resolution and IP checks happen at the proxy, so the
+// DNS/IP pinning protection no longer applies, while the provider hostname
+// allowlist, HTTPS requirement and redirect ban still do. Call it before the
+// server starts serving requests.
+func (g *Guard) SetProxy(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("egress: invalid proxy url %q", raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("egress: proxy scheme %q is not supported", u.Scheme)
+	}
+	g.transport.Proxy = http.ProxyURL(u)
+	g.transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	return nil
 }
 
 // Client returns the guarded HTTP client.

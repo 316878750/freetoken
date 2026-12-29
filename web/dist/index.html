@@ -443,7 +443,7 @@
       return el("tr", null,
         el("td", null, el("div", { text: c.label || "—" }), el("div", { class: "muted mono", text: c.provider_id })),
         el("td", { class: "mono", text: c.key_hint || "••••" }),
-        el("td", null, statusBadge(c.status)),
+        el("td", null, statusBadge(c.status), c.last_error_code ? el("div", { class: "muted mono", style: "font-size:11px;margin-top:4px;white-space:normal", text: c.last_error_code }) : null),
         el("td", { class: "muted", text: fmtTime(c.last_checked_at) }),
         el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, testBtn, delBtn))
       );

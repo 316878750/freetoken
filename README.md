@@ -71,6 +71,8 @@ export FREETOKEN_ENV=development
 export FREETOKEN_COOKIE_SECURE=false
 export FREETOKEN_DATABASE_URL='postgres://freetoken:freetoken_local_dev@127.0.0.1:5432/freetoken?sslmode=disable'
 export FREETOKEN_MASTER_KEY="$(go run ./cmd/freetoken genkey)"   # 想复用同一把主密钥可写进 .env 再 source
+# 如果本机直连 Groq / Cerebras 被 Cloudflare 拦截（Test 返回 http_403），让上游请求走本地代理：
+# export FREETOKEN_UPSTREAM_PROXY=http://127.0.0.1:7890
 go run ./cmd/freetoken serve
 ```
 
@@ -146,6 +148,7 @@ OPENROUTER_API_KEY=sk-or-... \
 | `FREETOKEN_MAX_BODY_BYTES` | `1048576` | `/v1` 请求体上限 |
 | `FREETOKEN_SEED_CATALOG` | `true` | 启动时 upsert 内置目录 |
 | `FREETOKEN_ALLOW_PRIVATE_EGRESS` | `false` | 仅开发环境可开启，生产环境开启会启动失败 |
+| `FREETOKEN_UPSTREAM_PROXY` | 空 | 上游调用走指定代理（`http://`、`https://`、`socks5://`、`socks5h://`）。用于本机或机房无法直连 Groq/Cerebras 等厂商的网络；设置后目标域名解析与 IP 校验由代理完成，厂商域名 allowlist、HTTPS 与禁重定向仍然生效 |
 | `FREETOKEN_TRUST_PROXY` | `false` | 是否信任 `X-Forwarded-For` |
 | `FREETOKEN_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
 

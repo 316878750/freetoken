@@ -122,6 +122,13 @@ func runServe() {
 	}
 
 	eg := egress.New(cfg.AllowPrivateEgress, cfg.UpstreamTimeout)
+	if cfg.UpstreamProxy != "" {
+		if err := eg.SetProxy(cfg.UpstreamProxy); err != nil {
+			logger.Error("upstream proxy config failed", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("upstream calls use proxy", "proxy", cfg.UpstreamProxy)
+	}
 	providers, err := st.ListProviders(ctx)
 	if err != nil {
 		logger.Error("load providers failed", "error", err)

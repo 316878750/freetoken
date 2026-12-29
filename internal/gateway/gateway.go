@@ -450,21 +450,95 @@ func (g *Gateway) TestCredential(ctx context.Context, user store.User, cred stor
 		return cred.Status, "unreachable"
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		_ = g.store.UpdateCredentialStatus(ctx, cred.ID, "ok", "")
 		return "ok", ""
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		code := fmt.Sprintf("http_%d", resp.StatusCode)
-		_ = g.store.UpdateCredentialStatus(ctx, cred.ID, "invalid", code)
-		return "invalid", code
+		detail := upstreamErrorDetail(resp.StatusCode, body)
+		_ = g.store.UpdateCredentialStatus(ctx, cred.ID, "invalid", detail)
+		return "invalid", detail
 	default:
-		code := fmt.Sprintf("http_%d", resp.StatusCode)
-		_ = g.store.UpdateCredentialStatus(ctx, cred.ID, cred.Status, code)
-		return cred.Status, code
+		detail := upstreamErrorDetail(resp.StatusCode, body)
+		_ = g.store.UpdateCredentialStatus(ctx, cred.ID, cred.Status, detail)
+		return cred.Status, detail
 	}
+}
+
+// upstreamErrorDetail turns an upstream error response into a short,
+// non-secret diagnostic string such as `http_403: Not authenticated` or
+// `http_403: error code: 1009`. Provider keys never appear in error bodies,
+// and the result is truncated before it is stored or shown.
+func upstreamErrorDetail(status int, body []byte) string {
+	code := fmt.Sprintf("http_%d", status)
+	msg := extractUpstreamMessage(body)
+	if msg == "" {
+		return code
+	}
+	detail := code + ": " + msg
+	if utf8.RuneCountInString(detail) > 160 {
+		detail = string([]rune(detail)[:160]) + "…"
+	}
+	return detail
+}
+
+func extractUpstreamMessage(body []byte) string {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var env struct {
+			Error   json.RawMessage `json:"error"`
+			Detail  string          `json:"detail"`
+			Message string          `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &env); err == nil {
+			if len(env.Error) > 0 {
+				var obj struct {
+					Message string `json:"message"`
+					Code    any    `json:"code"`
+				}
+				if err := json.Unmarshal(env.Error, &obj); err == nil && obj.Message != "" {
+					if obj.Code != nil {
+						if s, ok := obj.Code.(string); ok && s != "" {
+							return collapseSpace(obj.Message) + " (" + s + ")"
+						}
+					}
+					return collapseSpace(obj.Message)
+				}
+				var s string
+				if err := json.Unmarshal(env.Error, &s); err == nil && s != "" {
+					return collapseSpace(s)
+				}
+			}
+			if env.Detail != "" {
+				return collapseSpace(env.Detail)
+			}
+			if env.Message != "" {
+				return collapseSpace(env.Message)
+			}
+		}
+	}
+	// Cloudflare and other HTML/proxy errors: keep the first line only.
+	line := trimmed
+	if i := strings.IndexAny(line, "\r\n"); i >= 0 {
+		line = line[:i]
+	}
+	line = collapseSpace(line)
+	if strings.HasPrefix(strings.ToLower(line), "<") {
+		return "non-JSON error response"
+	}
+	if utf8.RuneCountInString(line) > 100 {
+		line = string([]rune(line)[:100]) + "…"
+	}
+	return line
+}
+
+func collapseSpace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 // EstimatePromptTokens returns a coarse token estimate from the request JSON.

@@ -38,6 +38,7 @@ type Config struct {
 	SessionTTL         time.Duration
 	SeedCatalog        bool
 	AllowPrivateEgress bool
+	UpstreamProxy      string
 	TrustProxy         bool
 	UpstreamTimeout    time.Duration
 	MaxBodyBytes       int64
@@ -148,6 +149,19 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 	cfg.AllowPrivateEgress = parseBool(getenv("FREETOKEN_ALLOW_PRIVATE_EGRESS"), false)
 	if production && cfg.AllowPrivateEgress {
 		return nil, errors.New("FREETOKEN_ALLOW_PRIVATE_EGRESS is only allowed in development")
+	}
+
+	cfg.UpstreamProxy = strings.TrimSpace(getenv("FREETOKEN_UPSTREAM_PROXY"))
+	if cfg.UpstreamProxy != "" {
+		u, err := url.Parse(cfg.UpstreamProxy)
+		if err != nil || u.Host == "" {
+			return nil, fmt.Errorf("FREETOKEN_UPSTREAM_PROXY must be a proxy URL like http://127.0.0.1:7890, got %q", cfg.UpstreamProxy)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, fmt.Errorf("FREETOKEN_UPSTREAM_PROXY scheme must be http, https, socks5 or socks5h, got %q", u.Scheme)
+		}
 	}
 
 	cfg.TrustProxy = parseBool(getenv("FREETOKEN_TRUST_PROXY"), false)
