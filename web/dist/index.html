@@ -260,7 +260,11 @@
       el("div", { class: "auth-card" },
         el("div", { class: "brand" }, el("span", { class: "dot" }), "freetoken"),
         el("p", { class: "sub", text: "Bring your own provider keys. One OpenAI-compatible endpoint, automatic fallback across free-tier models." }),
-        tabs, form
+        tabs, form,
+        el("p", { class: "muted", style: "margin:16px 0 0;font-size:12px" },
+          "AGPL-3.0 · ",
+          el("a", { href: "https://github.com/316878750/freetoken", target: "_blank", rel: "noopener noreferrer", text: "Source code" })
+        )
       )
     ));
     email.focus();
@@ -296,7 +300,10 @@
             state.user = null;
             renderAuth("login");
           }
-        })
+        }),
+        el("div", { style: "margin-top:10px;font-size:11px" },
+          el("a", { href: "https://github.com/316878750/freetoken", target: "_blank", rel: "noopener noreferrer", text: "Source code (AGPL-3.0)" })
+        )
       )
     );
     app.appendChild(el("div", { class: "shell" }, side, main));
