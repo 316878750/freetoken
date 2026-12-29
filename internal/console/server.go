@@ -108,6 +108,8 @@ func (s *Server) Router() http.Handler {
 
 			r.Get("/usage", s.handleUsage)
 			r.Get("/summary", s.handleSummary)
+
+			s.mountAdminRoutes(r)
 		})
 	})
 

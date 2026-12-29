@@ -83,7 +83,7 @@ go run ./cmd/freetoken serve
 ```bash
 freetoken serve                          # 启动服务
 freetoken migrate                        # 只执行迁移与分区维护
-freetoken seed                           # 只 upsert 内置厂商/模型目录
+freetoken seed                           # 只 upsert 内置厂商/模型目录（不覆盖管理员已编辑的行）
 freetoken admin create -email a@b.com -password '...'   # 创建/提升管理员
 freetoken genkey                         # 生成 base64 32 字节主密钥
 freetoken version
@@ -139,6 +139,22 @@ OPENROUTER_API_KEY=sk-or-... \
 - 安全约束：生产环境只允许 HTTPS（仅开发环境开启 `FREETOKEN_ALLOW_PRIVATE_EGRESS` 时允许 http，便于本地 mock）；base URL 不允许内嵌账号密码、query 或 fragment；出站请求只发往该端点登记的主机，沿用 egress 的私网/回环/云元数据 IP 拦截与禁止重定向；`Test`、`Fetch models` 和真实请求走同一条受保护链路；端点与凭据对其他用户不可见（跨用户访问返回 404）；自定义端点同样占用套餐凭据额度。
 - 关闭开关时：控制台不显示该选项，创建/发现/测试接口返回 403 `custom_providers_disabled`，已存在的自定义端点不再出现在 `/v1/models`，也不会被路由。
 - 风险提示：第三方中转或自建网关能看到明文 key 和全部请求/响应内容；免费层 ToS 通常禁止转手或代理。界面会明确标注“第三方/自建”，请只添加你信任的服务。
+
+## 管理后台（管理员）
+
+用 CLI 创建或提升管理员账号（`role=admin`），然后用该账号登录控制台即可看到侧栏 **ADMIN** 分组：
+
+```bash
+freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
+```
+
+当前已实现（阶段 A）：
+
+- **渠道管理 Channels**：新建/编辑上游厂商（`id`、名称、协议 openai/anthropic/gemini、HTTPS base URL、docs/ToS 链接、ToS 状态、免费额度说明、启停）；保存后即时刷新出站域名白名单，新渠道立刻可被路由；禁用厂商立即从 `/v1/models` 与候选中移除。
+- **模型管理 Models**：模型广场的数据源；按厂商/关键词筛选，新增/编辑模型的显示名、能力（chat/tools/vision/embedding）、上下文、优先级、上游配额（RPM/RPD/TPM/TPD）、是否免费、启停；`Fetch models from upstream` 可用临时 key 拉取上游 `/models` 并逐个加入。
+- **审计日志 Audit**：最近 100 条管理员操作（`admin.provider.create` / `admin.provider.update` / `admin.model.create` / `admin.model.update` 等）。
+- **种子不覆盖管理员编辑**：`providers` / `models` 新增 `origin` 与 `admin_locked`；管理员改过或新建的行在启动 seed 时保持原样，未改动的内置行仍随代码更新。
+- 管理 API 全部位于控制面 `/api/admin/*`，需要 `role=admin` 会话（非管理员返回 403 `admin_required`），所有变更写入 `audit_logs`。
 
 ## 环境变量
 

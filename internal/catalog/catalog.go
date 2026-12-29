@@ -17,6 +17,11 @@ type Provider struct {
 	TosStatus    string `json:"tos_status"` // allowed | caution | forbidden
 	FreeTierNote string `json:"free_tier_note,omitempty"`
 	Enabled      bool   `json:"enabled"`
+	// Origin is "seed" for built-in providers and "admin" for providers created
+	// through the admin console. AdminLocked is set once an administrator edits
+	// the row so the boot seed stops overwriting it.
+	Origin      string `json:"origin,omitempty"`
+	AdminLocked bool   `json:"admin_locked,omitempty"`
 }
 
 // Capabilities declares what a model can do so the router can filter.
@@ -38,7 +43,7 @@ type Quota struct {
 
 // Model is a provider/model pair exposed through the gateway.
 type Model struct {
-	ID            int64          `json:"-"`
+	ID            int64          `json:"id"`
 	ProviderID    string         `json:"provider_id"`
 	ModelKey      string         `json:"model_key"`
 	DisplayName   string         `json:"display_name"`
@@ -49,6 +54,10 @@ type Model struct {
 	Quirks        map[string]any `json:"-"`
 	Priority      int            `json:"priority"`
 	Enabled       bool           `json:"enabled"`
+	// Origin/AdminLocked mirror Provider: seeded rows are not overwritten once
+	// an administrator has edited them.
+	Origin      string `json:"origin,omitempty"`
+	AdminLocked bool   `json:"admin_locked,omitempty"`
 }
 
 // QualifiedID returns the stable `provider/model_key` identifier used by the

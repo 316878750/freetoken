@@ -134,7 +134,9 @@ func SeedModels() []Model {
 }
 
 // Seed upserts the built-in catalog. It is idempotent and safe to call on
-// every boot; operator edits to names/quotas are overwritten by the seed.
+// every boot. Built-in rows are refreshed from code unless an administrator
+// has edited them (admin_locked = true) or they were created by an
+// administrator (origin = 'admin').
 func Seed(ctx context.Context, pool *pgxpool.Pool) error {
 	for _, p := range SeedProviders() {
 		if _, err := pool.Exec(ctx, `
@@ -148,7 +150,8 @@ func Seed(ctx context.Context, pool *pgxpool.Pool) error {
 				tos_url = excluded.tos_url,
 				tos_status = excluded.tos_status,
 				free_tier_note = excluded.free_tier_note,
-				updated_at = now()`,
+				updated_at = now()
+			where providers.origin = 'seed' and providers.admin_locked = false`,
 			p.ID, p.Name, p.Protocol, p.BaseURL, p.DocsURL, p.TosURL, p.TosStatus, p.FreeTierNote, p.Enabled); err != nil {
 			return fmt.Errorf("seed provider %s: %w", p.ID, err)
 		}
@@ -181,7 +184,8 @@ func Seed(ctx context.Context, pool *pgxpool.Pool) error {
 				is_free = excluded.is_free,
 				quota = excluded.quota,
 				quirks = excluded.quirks,
-				priority = excluded.priority`,
+				priority = excluded.priority
+			where models.origin = 'seed' and models.admin_locked = false`,
 			m.ProviderID, m.ModelKey, m.DisplayName, string(caps), m.ContextWindow, m.IsFree, string(quota), string(quirksJSON), m.Priority); err != nil {
 			return fmt.Errorf("seed model %s/%s: %w", m.ProviderID, m.ModelKey, err)
 		}

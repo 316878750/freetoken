@@ -212,17 +212,27 @@ func (s *Store) GetUserDEK(ctx context.Context, userID int64) (wrapped []byte, k
 
 // ---------------------------------------------------------------- catalog
 
-// ListProviders returns enabled providers.
-func (s *Store) ListProviders(ctx context.Context) ([]catalog.Provider, error) {
-	rows, err := s.pool.Query(ctx, `select id, name, protocol, base_url, coalesce(docs_url, ''), coalesce(tos_url, ''), tos_status, free_tier_note, enabled from providers where enabled order by id`)
+const providerColumns = `id, name, protocol, base_url, coalesce(docs_url, ''), coalesce(tos_url, ''), tos_status, free_tier_note, enabled, origin, admin_locked`
+
+func scanProvider(row pgx.Row) (catalog.Provider, error) {
+	var p catalog.Provider
+	err := row.Scan(&p.ID, &p.Name, &p.Protocol, &p.BaseURL, &p.DocsURL, &p.TosURL, &p.TosStatus, &p.FreeTierNote, &p.Enabled, &p.Origin, &p.AdminLocked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.Provider{}, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *Store) queryProviders(ctx context.Context, where string, args ...any) ([]catalog.Provider, error) {
+	rows, err := s.pool.Query(ctx, `select `+providerColumns+` from providers `+where, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []catalog.Provider
 	for rows.Next() {
-		var p catalog.Provider
-		if err := rows.Scan(&p.ID, &p.Name, &p.Protocol, &p.BaseURL, &p.DocsURL, &p.TosURL, &p.TosStatus, &p.FreeTierNote, &p.Enabled); err != nil {
+		p, err := scanProvider(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -230,24 +240,59 @@ func (s *Store) ListProviders(ctx context.Context) ([]catalog.Provider, error) {
 	return out, rows.Err()
 }
 
-// GetProvider returns one enabled provider.
-func (s *Store) GetProvider(ctx context.Context, id string) (catalog.Provider, error) {
-	var p catalog.Provider
-	err := s.pool.QueryRow(ctx, `select id, name, protocol, base_url, coalesce(docs_url, ''), coalesce(tos_url, ''), tos_status, free_tier_note, enabled from providers where id = $1 and enabled`, id).
-		Scan(&p.ID, &p.Name, &p.Protocol, &p.BaseURL, &p.DocsURL, &p.TosURL, &p.TosStatus, &p.FreeTierNote, &p.Enabled)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.Provider{}, ErrNotFound
-	}
-	return p, err
+// ListProviders returns enabled providers.
+func (s *Store) ListProviders(ctx context.Context) ([]catalog.Provider, error) {
+	return s.queryProviders(ctx, `where enabled order by id`)
 }
 
-const modelSelect = `select m.id, m.provider_id, m.model_key, m.display_name, m.capabilities, coalesce(m.context_window, 0), m.is_free, m.quota, m.quirks, m.priority, m.enabled
+// ListAllProviders returns every provider including disabled ones (admin view).
+func (s *Store) ListAllProviders(ctx context.Context) ([]catalog.Provider, error) {
+	return s.queryProviders(ctx, `order by id`)
+}
+
+// GetProvider returns one enabled provider.
+func (s *Store) GetProvider(ctx context.Context, id string) (catalog.Provider, error) {
+	return scanProvider(s.pool.QueryRow(ctx, `select `+providerColumns+` from providers where id = $1 and enabled`, id))
+}
+
+// GetProviderAny returns one provider regardless of its enabled flag.
+func (s *Store) GetProviderAny(ctx context.Context, id string) (catalog.Provider, error) {
+	return scanProvider(s.pool.QueryRow(ctx, `select `+providerColumns+` from providers where id = $1`, id))
+}
+
+// CreateProvider inserts an administrator-created provider.
+func (s *Store) CreateProvider(ctx context.Context, p catalog.Provider) (catalog.Provider, error) {
+	row := s.pool.QueryRow(ctx, `insert into providers (id, name, protocol, base_url, docs_url, tos_url, tos_status, free_tier_note, enabled, origin, admin_locked)
+		values ($1, $2, $3, $4, nullif($5, ''), nullif($6, ''), $7, $8, $9, 'admin', true)
+		returning `+providerColumns,
+		p.ID, p.Name, p.Protocol, p.BaseURL, p.DocsURL, p.TosURL, p.TosStatus, p.FreeTierNote, p.Enabled)
+	out, err := scanProvider(row)
+	if isUniqueViolation(err) {
+		return catalog.Provider{}, ErrConflict
+	}
+	return out, err
+}
+
+// UpdateProvider updates an administrator-editable provider and locks it so the
+// boot seed stops overwriting it. The placeholder "custom" provider cannot be
+// edited through this path.
+func (s *Store) UpdateProvider(ctx context.Context, p catalog.Provider) (catalog.Provider, error) {
+	row := s.pool.QueryRow(ctx, `update providers set
+			name = $2, protocol = $3, base_url = $4, docs_url = nullif($5, ''), tos_url = nullif($6, ''),
+			tos_status = $7, free_tier_note = $8, enabled = $9, admin_locked = true, updated_at = now()
+		where id = $1 and id <> 'custom'
+		returning `+providerColumns,
+		p.ID, p.Name, p.Protocol, p.BaseURL, p.DocsURL, p.TosURL, p.TosStatus, p.FreeTierNote, p.Enabled)
+	return scanProvider(row)
+}
+
+const modelSelect = `select m.id, m.provider_id, m.model_key, m.display_name, m.capabilities, coalesce(m.context_window, 0), m.is_free, m.quota, m.quirks, m.priority, m.enabled, m.origin, m.admin_locked
 	from models m join providers p on p.id = m.provider_id`
 
 func scanModel(row pgx.Row) (catalog.Model, error) {
 	var m catalog.Model
 	var caps, quota, quirks []byte
-	err := row.Scan(&m.ID, &m.ProviderID, &m.ModelKey, &m.DisplayName, &caps, &m.ContextWindow, &m.IsFree, &quota, &quirks, &m.Priority, &m.Enabled)
+	err := row.Scan(&m.ID, &m.ProviderID, &m.ModelKey, &m.DisplayName, &caps, &m.ContextWindow, &m.IsFree, &quota, &quirks, &m.Priority, &m.Enabled, &m.Origin, &m.AdminLocked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Model{}, ErrNotFound
 	}
@@ -284,9 +329,117 @@ func (s *Store) ListModels(ctx context.Context) ([]catalog.Model, error) {
 	return out, rows.Err()
 }
 
+// ListAllModels returns every model including disabled ones and models of
+// disabled providers (admin view).
+func (s *Store) ListAllModels(ctx context.Context) ([]catalog.Model, error) {
+	rows, err := s.pool.Query(ctx, modelSelect+` order by m.provider_id asc, m.priority asc, m.model_key asc`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []catalog.Model
+	for rows.Next() {
+		m, err := scanModel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ListModelsByProvider returns every model of one provider including disabled
+// ones (admin view).
+func (s *Store) ListModelsByProvider(ctx context.Context, providerID string) ([]catalog.Model, error) {
+	rows, err := s.pool.Query(ctx, modelSelect+` where m.provider_id = $1 order by m.priority asc, m.model_key asc`, providerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []catalog.Model
+	for rows.Next() {
+		m, err := scanModel(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // GetModel returns one enabled model by provider and key.
 func (s *Store) GetModel(ctx context.Context, providerID, modelKey string) (catalog.Model, error) {
 	return scanModel(s.pool.QueryRow(ctx, modelSelect+` where m.provider_id = $1 and m.model_key = $2 and m.enabled and p.enabled`, providerID, modelKey))
+}
+
+// GetModelByID returns one model regardless of enabled flags (admin view).
+func (s *Store) GetModelByID(ctx context.Context, id int64) (catalog.Model, error) {
+	return scanModel(s.pool.QueryRow(ctx, modelSelect+` where m.id = $1`, id))
+}
+
+func marshalModelJSON(m catalog.Model) (caps, quota, quirks string, err error) {
+	capsRaw, err := json.Marshal(m.Capabilities)
+	if err != nil {
+		return "", "", "", err
+	}
+	quotaRaw, err := json.Marshal(m.Quota)
+	if err != nil {
+		return "", "", "", err
+	}
+	q := m.Quirks
+	if q == nil {
+		q = map[string]any{}
+	}
+	quirksRaw, err := json.Marshal(q)
+	if err != nil {
+		return "", "", "", err
+	}
+	return string(capsRaw), string(quotaRaw), string(quirksRaw), nil
+}
+
+// CreateModel inserts an administrator-created model.
+func (s *Store) CreateModel(ctx context.Context, m catalog.Model) (catalog.Model, error) {
+	caps, quota, quirks, err := marshalModelJSON(m)
+	if err != nil {
+		return catalog.Model{}, err
+	}
+	var id int64
+	err = s.pool.QueryRow(ctx, `insert into models (provider_id, model_key, display_name, capabilities, context_window, is_free, quota, quirks, priority, enabled, origin, admin_locked)
+		values ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8::jsonb, $9, $10, 'admin', true)
+		returning id`,
+		m.ProviderID, m.ModelKey, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled).Scan(&id)
+	if isUniqueViolation(err) {
+		return catalog.Model{}, ErrConflict
+	}
+	if err != nil {
+		return catalog.Model{}, err
+	}
+	m.ID = id
+	m.Origin = "admin"
+	m.AdminLocked = true
+	return m, nil
+}
+
+// UpdateModel updates an administrator-editable model and locks it so the boot
+// seed stops overwriting it. Provider and model_key are immutable.
+func (s *Store) UpdateModel(ctx context.Context, m catalog.Model) (catalog.Model, error) {
+	caps, quota, quirks, err := marshalModelJSON(m)
+	if err != nil {
+		return catalog.Model{}, err
+	}
+	row := s.pool.QueryRow(ctx, `update models set
+			display_name = $2, capabilities = $3::jsonb, context_window = $4, is_free = $5,
+			quota = $6::jsonb, quirks = $7::jsonb, priority = $8, enabled = $9, admin_locked = true
+		where id = $1
+		returning id, provider_id, model_key, display_name, capabilities, coalesce(context_window, 0), is_free, quota, quirks, priority, enabled, origin, admin_locked`,
+		m.ID, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled)
+	out, err := scanModel(row)
+	if err != nil {
+		return catalog.Model{}, err
+	}
+	out.ProviderID = m.ProviderID
+	out.ModelKey = m.ModelKey
+	return out, nil
 }
 
 // FindModelsByKey returns enabled models matching model_key across providers.

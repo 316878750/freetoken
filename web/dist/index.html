@@ -121,6 +121,16 @@
     box-shadow: 0 8px 24px rgba(0,0,0,.4); max-width: 360px; z-index: 10;
   }
   .toast.err { border-color: rgba(248, 113, 113, .45); }
+  .nav-label { padding: 14px 10px 4px; font-size: 10px; letter-spacing: 1.2px; color: var(--muted); text-transform: uppercase; }
+  .checks { display: flex; gap: 14px; flex-wrap: wrap; }
+  .checks label { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--text); font-size: 13px; }
+  .checks input { width: auto; }
+  .inline-ok { color: #6ee7b7; }
+  .inline-bad { color: var(--danger); }
+  .tag-list { display: flex; gap: 6px; flex-wrap: wrap; }
+  .form-grid { display: grid; gap: 10px 12px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+  .form-grid .field label { margin-top: 0; }
+  .divider { height: 1px; background: var(--border); margin: 14px 0; }
   @media (max-width: 760px) {
     .shell { grid-template-columns: 1fr; }
     .side { flex-direction: row; flex-wrap: wrap; align-items: center; border-right: 0; border-bottom: 1px solid var(--border); }
@@ -137,7 +147,9 @@
 (function () {
   "use strict";
 
-  var state = { user: null, summary: null, catalog: null, creds: [], tokens: [], usage: null, endpoints: [], section: "overview", newToken: null };
+  var state = { user: null, summary: null, catalog: null, creds: [], tokens: [], usage: null, endpoints: [], section: "overview", newToken: null,
+    admin: { providers: [], models: [], audit: [], stats: null }, adminEdit: { provider: null, model: null }, discover: null,
+    adminModelFilter: "", adminModelQuery: "" };
 
   // ------------------------------------------------------------ helpers
   function el(tag, attrs) {
@@ -288,6 +300,10 @@
       navButton("credentials", "Provider keys"),
       navButton("tokens", "API tokens"),
       navButton("usage", "Usage"),
+      state.user.role === "admin" ? el("div", { class: "nav-label", text: "Admin" }) : null,
+      state.user.role === "admin" ? navButton("admin-channels", "渠道管理 Channels") : null,
+      state.user.role === "admin" ? navButton("admin-models", "模型管理 Models") : null,
+      state.user.role === "admin" ? navButton("admin-audit", "审计日志 Audit") : null,
       el("div", { class: "spacer" }),
       el("div", { class: "who" },
         el("strong", { text: state.user.display_name || state.user.email }),
@@ -310,6 +326,9 @@
     if (state.section === "overview") renderOverview(main);
     else if (state.section === "credentials") renderCredentials(main);
     else if (state.section === "tokens") renderTokens(main);
+    else if (state.section === "admin-channels") renderAdminChannels(main);
+    else if (state.section === "admin-models") renderAdminModels(main);
+    else if (state.section === "admin-audit") renderAdminAudit(main);
     else renderUsage(main);
   }
 
@@ -328,6 +347,18 @@
     state.tokens = results[3].tokens || [];
     state.usage = results[4];
     state.endpoints = results[5].endpoints || [];
+    if (state.user && state.user.role === "admin") {
+      var adminResults = await Promise.all([
+        api("/api/admin/providers"),
+        api("/api/admin/models"),
+        api("/api/admin/overview"),
+        api("/api/admin/audit?limit=100")
+      ]);
+      state.admin.providers = adminResults[0].providers || [];
+      state.admin.models = adminResults[1].models || [];
+      state.admin.stats = adminResults[2].stats || null;
+      state.admin.audit = adminResults[3].entries || [];
+    }
   }
 
   // ------------------------------------------------------------ overview
@@ -677,6 +708,352 @@
         )),
         el("tbody", null, rows)
       )) : el("div", { class: "empty", text: "No requests recorded yet." })
+    ));
+  }
+
+  // ------------------------------------------------------------ admin: shared helpers
+  function fieldWrap(labelText, input) {
+    return el("div", { class: "field" }, el("label", { text: labelText }), input);
+  }
+  function checkWrap(labelText, checked) {
+    var input = el("input", { type: "checkbox", checked: !!checked });
+    return { wrap: el("label", null, input, labelText), input: input };
+  }
+  function providerOptions(selected, includeCustom) {
+    var opts = state.admin.providers.filter(function (p) { return includeCustom || p.id !== "custom"; });
+    return opts.map(function (p) {
+      return el("option", { value: p.id, text: p.name + " (" + p.id + ")" + (p.enabled ? "" : " [disabled]"), selected: p.id === selected ? "selected" : null });
+    });
+  }
+  function capsText(c) {
+    if (!c) return "—";
+    var parts = [];
+    if (c.chat) parts.push("chat");
+    if (c.tools) parts.push("tools");
+    if (c.vision) parts.push("vision");
+    if (c.embedding) parts.push("embedding");
+    return parts.join(", ") || "—";
+  }
+  function quotaText(q) {
+    if (!q) return "—";
+    var parts = [];
+    if (q.rpm) parts.push("RPM " + q.rpm);
+    if (q.rpd) parts.push("RPD " + q.rpd);
+    if (q.tpm) parts.push("TPM " + q.tpm);
+    if (q.tpd) parts.push("TPD " + q.tpd);
+    return parts.join(" · ") || "unlimited";
+  }
+
+  // ------------------------------------------------------------ admin: channels
+  function renderAdminChannels(main) {
+    var editing = state.adminEdit.provider;
+    var st = state.admin.stats;
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "渠道管理 Channels" }), el("span", { class: "hint", text: "Upstream providers: protocol, base URL, ToS status and platform keys" })));
+    if (st) {
+      main.appendChild(el("div", { class: "grid stats" },
+        stat("Providers", st.enabled_providers + " / " + st.providers, "enabled / total"),
+        stat("Models", st.enabled_models + " / " + st.models, "enabled / total"),
+        stat("Users", st.active_users + " / " + st.users, "active / total")
+      ));
+    }
+
+    var idIn = el("input", { type: "text", placeholder: "e.g. deepinfra", maxlength: "32", disabled: !!editing, value: editing ? editing.id : "" });
+    var nameIn = el("input", { type: "text", placeholder: "Display name", maxlength: "80", value: editing ? editing.name : "" });
+    var protoIn = el("select", null, ["openai", "anthropic", "gemini"].map(function (p) {
+      return el("option", { value: p, text: p, selected: editing && editing.protocol === p ? "selected" : null });
+    }));
+    var baseIn = el("input", { type: "url", placeholder: "https://api.example.com/v1", spellcheck: "false", value: editing ? editing.base_url : "" });
+    var docsIn = el("input", { type: "url", placeholder: "https://docs.example.com", spellcheck: "false", value: editing ? (editing.docs_url || "") : "" });
+    var tosUrlIn = el("input", { type: "url", placeholder: "https://example.com/terms", spellcheck: "false", value: editing ? (editing.tos_url || "") : "" });
+    var tosIn = el("select", null, ["allowed", "caution", "forbidden"].map(function (t) {
+      return el("option", { value: t, text: t, selected: editing && editing.tos_status === t ? "selected" : null });
+    }));
+    var noteIn = el("input", { type: "text", placeholder: "Free tier note", maxlength: "500", value: editing ? (editing.free_tier_note || "") : "" });
+    var enabledCb = checkWrap("Enabled", editing ? editing.enabled : true);
+    var saveBtn = el("button", { class: "btn primary", type: "submit", text: editing ? "Save changes" : "Add provider" });
+    var cancelBtn = editing ? el("button", { class: "btn", type: "button", text: "Cancel", onclick: function () { state.adminEdit.provider = null; renderShell(); } }) : null;
+
+    var form = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        saveBtn.disabled = true;
+        try {
+          var body = {
+            name: nameIn.value.trim(), protocol: protoIn.value, base_url: baseIn.value.trim(),
+            docs_url: docsIn.value.trim(), tos_url: tosUrlIn.value.trim(), tos_status: tosIn.value,
+            free_tier_note: noteIn.value.trim(), enabled: enabledCb.input.checked
+          };
+          if (editing) {
+            await api("/api/admin/providers/" + encodeURIComponent(editing.id), { method: "PATCH", body: body });
+            toast("Provider updated");
+          } else {
+            body.id = idIn.value.trim();
+            await api("/api/admin/providers", { method: "POST", body: body });
+            toast("Provider created");
+          }
+          state.adminEdit.provider = null;
+          await refresh();
+          renderShell();
+        } catch (err) { toast(err.message, true); } finally { saveBtn.disabled = false; }
+      }
+    },
+      el("div", { class: "form-grid" },
+        fieldWrap("Provider ID", idIn),
+        fieldWrap("Name", nameIn),
+        fieldWrap("Protocol", protoIn),
+        fieldWrap("Base URL (HTTPS)", baseIn),
+        fieldWrap("Docs URL", docsIn),
+        fieldWrap("ToS URL", tosUrlIn),
+        fieldWrap("ToS status", tosIn),
+        fieldWrap("Free tier note", noteIn)
+      ),
+      el("div", { class: "row", style: "margin-top:12px;align-items:center" },
+        el("div", { class: "checks" }, enabledCb.wrap),
+        el("div", { style: "flex:1" }),
+        cancelBtn,
+        saveBtn
+      )
+    );
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: editing ? "Edit provider · " + editing.id : "Add provider" }),
+      form,
+      el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Base URL must be HTTPS (plain HTTP only in development with private egress). Private, loopback and metadata IPs are blocked at dial time; redirects are not followed." })
+    ));
+
+    var rows = state.admin.providers.map(function (p) {
+      var tosKind = p.tos_status === "allowed" ? "ok" : (p.tos_status === "caution" ? "warn" : "bad");
+      var editBtn = el("button", { class: "btn small", text: "Edit", onclick: function () { state.adminEdit.provider = p; state.section = "admin-channels"; renderShell(); } });
+      var modelsBtn = el("button", { class: "btn small", text: "Models (" + p.model_count + ")", onclick: function () { state.adminModelFilter = p.id; state.section = "admin-models"; renderShell(); } });
+      var toggleBtn = el("button", {
+        class: "btn small", text: p.enabled ? "Disable" : "Enable",
+        onclick: async function () {
+          try {
+            await api("/api/admin/providers/" + encodeURIComponent(p.id), { method: "PATCH", body: { enabled: !p.enabled } });
+            toast(p.enabled ? "Provider disabled" : "Provider enabled");
+            await refresh(); renderShell();
+          } catch (err) { toast(err.message, true); }
+        }
+      });
+      return el("tr", null,
+        el("td", null, el("div", null, p.name, " ", p.id === "custom" ? badge("placeholder", "warn") : null), el("div", { class: "muted mono", style: "font-size:11px", text: p.id })),
+        el("td", { class: "mono", text: p.protocol }),
+        el("td", { class: "mono", style: "font-size:11px;word-break:break-all;max-width:260px", text: p.base_url }),
+        el("td", null, badge(p.tos_status, tosKind)),
+        el("td", null, p.enabled ? badge("enabled", "ok") : badge("disabled", "warn")),
+        el("td", { class: "mono", text: String(p.model_count) }),
+        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap" }, p.id === "custom" ? null : editBtn, modelsBtn, p.id === "custom" ? null : toggleBtn))
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Providers (" + state.admin.providers.length + ")" }),
+      el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "Protocol" }), el("th", { text: "Base URL" }), el("th", { text: "ToS" }), el("th", { text: "Status" }), el("th", { text: "Models" }), el("th", null))),
+        el("tbody", null, rows)
+      ))
+    ));
+
+    renderAdminDiscover(main);
+  }
+
+  function renderAdminDiscover(main) {
+    var provSel = el("select", null, providerOptions(state.discover && state.discover.providerId, false));
+    var keyIn = el("input", { type: "password", placeholder: "Temporary API key for /models", autocomplete: "off", spellcheck: "false" });
+    var fetchBtn = el("button", { class: "btn", type: "button", text: "Fetch models" });
+    var resultBox = el("div", { style: "margin-top:12px" });
+    function drawResults() {
+      clear(resultBox);
+      if (!state.discover || !state.discover.models) return;
+      var existing = {};
+      state.admin.models.forEach(function (m) { existing[m.provider_id + "|" + m.model_key] = true; });
+      var list = state.discover.models;
+      resultBox.appendChild(el("p", { class: "muted", style: "margin:0 0 8px;font-size:12px", text: "Discovered " + list.length + " models from " + state.discover.providerId + ":" }));
+      var rows = list.map(function (mk) {
+        var exists = !!existing[state.discover.providerId + "|" + mk];
+        var addBtn = el("button", {
+          class: "btn small" + (exists ? "" : " primary"), text: exists ? "Added" : "Add", disabled: exists,
+          onclick: async function () {
+            addBtn.disabled = true;
+            try {
+              await api("/api/admin/models", { method: "POST", body: { provider_id: state.discover.providerId, model_key: mk, display_name: mk, capabilities: { chat: true, tools: true, vision: true }, is_free: true, priority: 200 } });
+              toast("Model added: " + mk);
+              await refresh();
+              drawResults();
+            } catch (err) { toast(err.message, true); addBtn.disabled = false; }
+          }
+        });
+        return el("tr", null, el("td", { class: "mono", text: mk }), el("td", null, addBtn));
+      });
+      resultBox.appendChild(el("div", { class: "table-wrap", style: "max-height:260px;overflow:auto" }, el("table", null, el("tbody", null, rows))));
+    }
+    fetchBtn.addEventListener("click", async function () {
+      fetchBtn.disabled = true;
+      try {
+        var res = await api("/api/admin/providers/" + encodeURIComponent(provSel.value) + "/discover", { method: "POST", body: { api_key: keyIn.value.trim() } });
+        state.discover = { providerId: provSel.value, models: res.models || [] };
+        drawResults();
+      } catch (err) { toast(err.message, true); } finally { fetchBtn.disabled = false; }
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Fetch models from upstream" }),
+      el("div", { class: "row" },
+        el("div", { class: "field" }, el("label", { text: "Provider" }), provSel),
+        el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "API key (used once, not stored)" }), keyIn),
+        fetchBtn
+      ),
+      resultBox
+    ));
+    drawResults();
+  }
+
+  // ------------------------------------------------------------ admin: models
+  function renderAdminModels(main) {
+    var editing = state.adminEdit.model;
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "模型管理 Models" }), el("span", { class: "hint", text: "Source of the model square: capabilities, priority, quota and availability" })));
+
+    var provSel = el("select", { disabled: !!editing }, providerOptions(editing ? editing.provider_id : state.adminModelFilter, false));
+    var keyIn = el("input", { type: "text", placeholder: "model_key", maxlength: "200", disabled: !!editing, value: editing ? editing.model_key : "" });
+    var nameIn = el("input", { type: "text", placeholder: "Display name", maxlength: "120", value: editing ? editing.display_name : "" });
+    var ctxIn = el("input", { type: "number", min: "0", max: "10000000", value: editing && editing.context_window ? String(editing.context_window) : "" });
+    var prioIn = el("input", { type: "number", value: editing ? String(editing.priority) : "100" });
+    var rpmIn = el("input", { type: "number", min: "0", value: editing && editing.quota && editing.quota.rpm ? String(editing.quota.rpm) : "" });
+    var rpdIn = el("input", { type: "number", min: "0", value: editing && editing.quota && editing.quota.rpd ? String(editing.quota.rpd) : "" });
+    var tpmIn = el("input", { type: "number", min: "0", value: editing && editing.quota && editing.quota.tpm ? String(editing.quota.tpm) : "" });
+    var tpdIn = el("input", { type: "number", min: "0", value: editing && editing.quota && editing.quota.tpd ? String(editing.quota.tpd) : "" });
+    var caps = editing && editing.capabilities ? editing.capabilities : { chat: true, tools: false, vision: false, embedding: false };
+    var chatCb = checkWrap("chat", caps.chat);
+    var toolsCb = checkWrap("tools", caps.tools);
+    var visionCb = checkWrap("vision", caps.vision);
+    var embedCb = checkWrap("embedding", caps.embedding);
+    var freeCb = checkWrap("Free tier model", editing ? editing.is_free : true);
+    var enabledCb = checkWrap("Enabled", editing ? editing.enabled : true);
+    var saveBtn = el("button", { class: "btn primary", type: "submit", text: editing ? "Save changes" : "Add model" });
+    var cancelBtn = editing ? el("button", { class: "btn", type: "button", text: "Cancel", onclick: function () { state.adminEdit.model = null; renderShell(); } }) : null;
+
+    function num(v) { var n = parseInt(v, 10); return isNaN(n) ? 0 : n; }
+
+    var form = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        saveBtn.disabled = true;
+        try {
+          var body = {
+            display_name: nameIn.value.trim(),
+            capabilities: { chat: chatCb.input.checked, tools: toolsCb.input.checked, vision: visionCb.input.checked, embedding: embedCb.input.checked },
+            context_window: num(ctxIn.value),
+            is_free: freeCb.input.checked,
+            priority: num(prioIn.value),
+            quota: { rpm: num(rpmIn.value), rpd: num(rpdIn.value), tpm: num(tpmIn.value), tpd: num(tpdIn.value) },
+            enabled: enabledCb.input.checked
+          };
+          if (editing) {
+            await api("/api/admin/models/" + editing.id, { method: "PATCH", body: body });
+            toast("Model updated");
+          } else {
+            body.provider_id = provSel.value;
+            body.model_key = keyIn.value.trim();
+            await api("/api/admin/models", { method: "POST", body: body });
+            toast("Model created");
+          }
+          state.adminEdit.model = null;
+          await refresh();
+          renderShell();
+        } catch (err) { toast(err.message, true); } finally { saveBtn.disabled = false; }
+      }
+    },
+      el("div", { class: "form-grid" },
+        fieldWrap("Provider", provSel),
+        fieldWrap("Model key", keyIn),
+        fieldWrap("Display name", nameIn),
+        fieldWrap("Context window", ctxIn),
+        fieldWrap("Priority (lower first)", prioIn)
+      ),
+      el("div", { class: "form-grid", style: "margin-top:10px" },
+        fieldWrap("Quota RPM", rpmIn),
+        fieldWrap("Quota RPD", rpdIn),
+        fieldWrap("Quota TPM", tpmIn),
+        fieldWrap("Quota TPD", tpdIn)
+      ),
+      el("div", { class: "row", style: "margin-top:12px;align-items:center" },
+        el("div", { class: "checks" }, chatCb.wrap, toolsCb.wrap, visionCb.wrap, embedCb.wrap, freeCb.wrap, enabledCb.wrap),
+        el("div", { style: "flex:1" }),
+        cancelBtn, saveBtn
+      )
+    );
+    main.appendChild(el("div", { class: "card" }, el("h2", { text: editing ? "Edit model · " + editing.provider_id + "/" + editing.model_key : "Add model" }), form));
+
+    var filterProv = el("select", null, el("option", { value: "", text: "All providers" }), providerOptions(state.adminModelFilter || "", true));
+    filterProv.addEventListener("change", function () { state.adminModelFilter = filterProv.value; renderShell(); });
+    var filterQ = el("input", { type: "text", placeholder: "Filter by model key / name", value: state.adminModelQuery || "" });
+    filterQ.addEventListener("change", function () { state.adminModelQuery = filterQ.value.trim(); renderShell(); });
+    main.appendChild(el("div", { class: "card" },
+      el("div", { class: "row" },
+        el("div", { class: "field" }, el("label", { text: "Provider filter" }), filterProv),
+        el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "Search" }), filterQ)
+      )
+    ));
+
+    var q = (state.adminModelQuery || "").toLowerCase();
+    var list = state.admin.models.filter(function (m) {
+      if (state.adminModelFilter && m.provider_id !== state.adminModelFilter) return false;
+      if (q && m.model_key.toLowerCase().indexOf(q) < 0 && (m.display_name || "").toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+    var rows = list.map(function (m) {
+      var editBtn = el("button", { class: "btn small", text: "Edit", onclick: function () { state.adminEdit.model = m; state.section = "admin-models"; renderShell(); } });
+      var toggleBtn = el("button", {
+        class: "btn small", text: m.enabled ? "Disable" : "Enable",
+        onclick: async function () {
+          try {
+            await api("/api/admin/models/" + m.id, { method: "PATCH", body: { enabled: !m.enabled } });
+            toast(m.enabled ? "Model disabled" : "Model enabled");
+            await refresh(); renderShell();
+          } catch (err) { toast(err.message, true); }
+        }
+      });
+      return el("tr", null,
+        el("td", { class: "mono", text: m.provider_id }),
+        el("td", null, el("div", { class: "mono", style: "font-size:12px", text: m.model_key }), el("div", { class: "muted", style: "font-size:11px", text: m.display_name })),
+        el("td", { class: "muted", style: "font-size:12px", text: capsText(m.capabilities) }),
+        el("td", { class: "mono", text: m.context_window ? (m.context_window / 1024).toFixed(0) + "k" : "—" }),
+        el("td", { class: "mono", text: String(m.priority) }),
+        el("td", { class: "muted", style: "font-size:11px", text: quotaText(m.quota) }),
+        el("td", null, m.enabled ? badge("enabled", "ok") : badge("disabled", "warn")),
+        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, editBtn, toggleBtn))
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Models (" + list.length + ")" }),
+      list.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Capabilities" }), el("th", { text: "Context" }), el("th", { text: "Priority" }), el("th", { text: "Upstream quota" }), el("th", { text: "Status" }), el("th", null))),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No models match the filter." })
+    ));
+  }
+
+  // ------------------------------------------------------------ admin: audit
+  function renderAdminAudit(main) {
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "审计日志 Audit log" }), el("span", { class: "hint", text: "Recent administrator actions" })));
+    var entries = state.admin.audit || [];
+    var rows = entries.map(function (a) {
+      var meta = "";
+      if (a.metadata) {
+        try { meta = JSON.stringify(a.metadata); } catch (e) { meta = ""; }
+      }
+      return el("tr", null,
+        el("td", { class: "muted", text: fmtTime(a.created_at) }),
+        el("td", { class: "mono", text: a.actor_user_id ? String(a.actor_user_id) : "—" }),
+        el("td", { class: "mono", style: "font-size:12px", text: a.action }),
+        el("td", { class: "mono", style: "font-size:11px", text: (a.target_type || "") + (a.target_id ? ":" + a.target_id : "") }),
+        el("td", { class: "mono", style: "font-size:11px", text: a.ip || "—" }),
+        el("td", { class: "muted mono", style: "font-size:11px;max-width:260px;white-space:normal;word-break:break-all", text: meta || "—" })
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Recent actions (" + entries.length + ")" }),
+      entries.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Actor" }), el("th", { text: "Action" }), el("th", { text: "Target" }), el("th", { text: "IP" }), el("th", { text: "Metadata" }))),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No audit entries yet." })
     ));
   }
 

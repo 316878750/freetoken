@@ -637,6 +637,27 @@ func (g *Gateway) ValidateCustomBaseURL(raw string) (string, error) {
 	return base, err
 }
 
+// ValidateProviderBaseURL validates an administrator-supplied provider base
+// URL with the same HTTPS/no-credentials/no-query rules as custom endpoints.
+func (g *Gateway) ValidateProviderBaseURL(raw string) (string, error) {
+	return g.ValidateCustomBaseURL(raw)
+}
+
+// RefreshEgressAllowlist rebuilds the outbound hostname allowlist from the
+// currently enabled catalog providers. Call it after an administrator creates,
+// edits, enables or disables a provider.
+func (g *Gateway) RefreshEgressAllowlist(ctx context.Context) error {
+	providers, err := g.store.ListProviders(ctx)
+	if err != nil {
+		return err
+	}
+	urls := make([]string, 0, len(providers))
+	for _, p := range providers {
+		urls = append(urls, p.BaseURL)
+	}
+	return g.egress.SetAllowedBaseURLs(urls)
+}
+
 // DiscoverModels calls GET {baseURL}/models with the given key and returns the
 // model ids advertised by an OpenAI-compatible endpoint. It uses the guarded
 // egress client: HTTPS only (plain HTTP only in development allow-private
