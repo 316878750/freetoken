@@ -39,7 +39,11 @@ type Config struct {
 	SeedCatalog          bool
 	AllowPrivateEgress   bool
 	AllowCustomProviders bool
-	PlatformPoolEnabled  bool
+	// AllowBYOK lets users store their own provider API keys. Off by default:
+	// platform users can only use platform-generated ft_... tokens backed by
+	// the platform key pool.
+	AllowBYOK           bool
+	PlatformPoolEnabled bool
 	// SignupBonusMicro is credited to a new user's wallet on registration
 	// (micro-CNY). Zero disables the bonus.
 	SignupBonusMicro int64
@@ -157,6 +161,11 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 	}
 
 	cfg.AllowCustomProviders = parseBool(getenv("FREETOKEN_ALLOW_CUSTOM_PROVIDERS"), false)
+
+	// BYOK (users bringing their own provider keys) is disabled by default:
+	// platform users create platform tokens and consume platform-pool models.
+	// Operators who want self-hosted/BYOK behaviour can opt in.
+	cfg.AllowBYOK = parseBool(getenv("FREETOKEN_ALLOW_BYOK"), false)
 
 	// The platform key pool is on by default: with an empty pool it has no
 	// effect, and operators can turn it off to hide platform-backed models.

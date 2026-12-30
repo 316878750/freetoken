@@ -75,9 +75,11 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	byok := make(map[string]bool)
-	for _, c := range creds {
-		if c.Enabled && c.Status != "invalid" && c.Status != "revoked" && c.EndpointID == nil {
-			byok[c.ProviderID] = true
+	if s.gateway.BYOKEnabled() {
+		for _, c := range creds {
+			if c.Enabled && c.Status != "invalid" && c.Status != "revoked" && c.EndpointID == nil {
+				byok[c.ProviderID] = true
+			}
 		}
 	}
 	platformProviders := make(map[string]bool)
@@ -133,7 +135,7 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 		if byok[m.ProviderID] {
 			sources = append(sources, "byok")
 		}
-		canPlatform := s.gateway.PlatformPoolEnabled() && plans.For(u.Plan).PlatformAllowed() && m.IsFree && platformProviders[m.ProviderID] && m.Enabled
+		canPlatform := s.gateway.PlatformPoolEnabled() && plans.For(u.Plan).PlatformAllowed() && m.PlatformServable && platformProviders[m.ProviderID] && m.Enabled
 		if canPlatform {
 			sources = append(sources, "platform")
 		}

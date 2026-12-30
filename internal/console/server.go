@@ -395,6 +395,9 @@ func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
+	if !s.requireBYOK(w) {
+		return
+	}
 	var req struct {
 		ProviderID string `json:"provider_id"`
 		APIKey     string `json:"api_key"`
@@ -431,6 +434,11 @@ func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) 
 	}
 	if provider.TosStatus == "forbidden" {
 		httpx.WriteError(w, http.StatusForbidden, "provider_not_allowed", "this provider is not available on the platform")
+		return
+	}
+	if !s.gateway.BYOKEnabled() {
+		httpx.WriteError(w, http.StatusForbidden, "byok_disabled",
+			"user-owned provider keys are disabled on this server; create an API token and use the platform key pool instead")
 		return
 	}
 
@@ -738,7 +746,18 @@ func (s *Server) customFeatures() map[string]bool {
 	return map[string]bool{
 		"custom_providers": s.cfg.AllowCustomProviders,
 		"platform_pool":    s.cfg.PlatformPoolEnabled,
+		"byok":             s.cfg.AllowBYOK,
 	}
+}
+
+// requireBYOK rejects user-owned provider key management when BYOK is off.
+func (s *Server) requireBYOK(w http.ResponseWriter) bool {
+	if !s.cfg.AllowBYOK {
+		httpx.WriteError(w, http.StatusForbidden, "byok_disabled",
+			"user-owned provider keys are disabled on this server; create an API token and use the platform key pool instead")
+		return false
+	}
+	return true
 }
 
 func (s *Server) requireCustomProviders(w http.ResponseWriter) bool {
@@ -789,12 +808,15 @@ func (s *Server) handleListEndpoints(w http.ResponseWriter, r *http.Request) {
 		}
 		views = append(views, v)
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"endpoints": views, "enabled": s.cfg.AllowCustomProviders})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"endpoints": views, "enabled": s.cfg.AllowCustomProviders && s.cfg.AllowBYOK})
 }
 
 func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	if !s.requireCustomProviders(w) {
+		return
+	}
+	if !s.requireBYOK(w) {
 		return
 	}
 	if !s.discoverLimiter.Allow(strconv.FormatInt(u.ID, 10)) {
@@ -827,6 +849,9 @@ func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	if !s.requireCustomProviders(w) {
+		return
+	}
+	if !s.requireBYOK(w) {
 		return
 	}
 	var req struct {
@@ -867,6 +892,15 @@ func (s *Server) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 		models = discovered
 	}
 
+	// BYOK (bring your own provider key) is off by default: platform users
+	// cannot add provider keys; they create platform API tokens and consume
+	// platform-pool models (free or wallet-billed).
+	if !s.gateway.BYOKEnabled() {
+		httpx.WriteError(w, http.StatusForbidden, "byok_disabled",
+			"user-owned provider keys are disabled on this server; create an API token and use the platform key pool instead")
+		return
+	}
+
 	limits := plans.For(u.Plan)
 	count, err := s.store.CountActiveCredentials(r.Context(), u.ID)
 	if err != nil {
@@ -885,7 +919,6 @@ func (s *Server) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-
 	epID := uuid.New()
 	credID := uuid.New()
 	nonce, ciphertext, err := s.vault.EncryptCredential(dek, u.ID, credID.String(), "custom", apiKey)
@@ -942,6 +975,9 @@ func (s *Server) handleDeleteEndpoint(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTestEndpoint(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	if !s.requireCustomProviders(w) {
+		return
+	}
+	if !s.requireBYOK(w) {
 		return
 	}
 	id, err := uuid.Parse(chi.URLParam(r, "id"))

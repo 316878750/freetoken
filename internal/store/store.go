@@ -300,13 +300,13 @@ func (s *Store) UpdateProvider(ctx context.Context, p catalog.Provider) (catalog
 	return scanProvider(row)
 }
 
-const modelSelect = `select m.id, m.provider_id, m.model_key, m.display_name, m.capabilities, coalesce(m.context_window, 0), m.is_free, m.quota, m.quirks, m.priority, m.enabled, m.group_id, m.price_input_micro, m.price_output_micro, m.price_cache_read_micro, m.price_cache_write_micro, m.discount_bps, m.origin, m.admin_locked
+const modelSelect = `select m.id, m.provider_id, m.model_key, m.display_name, m.capabilities, coalesce(m.context_window, 0), m.is_free, m.platform_servable, m.quota, m.quirks, m.priority, m.enabled, m.group_id, m.price_input_micro, m.price_output_micro, m.price_cache_read_micro, m.price_cache_write_micro, m.discount_bps, m.origin, m.admin_locked
 	from models m join providers p on p.id = m.provider_id`
 
 func scanModel(row pgx.Row) (catalog.Model, error) {
 	var m catalog.Model
 	var caps, quota, quirks []byte
-	err := row.Scan(&m.ID, &m.ProviderID, &m.ModelKey, &m.DisplayName, &caps, &m.ContextWindow, &m.IsFree, &quota, &quirks, &m.Priority, &m.Enabled, &m.GroupID, &m.PriceInputMicro, &m.PriceOutputMicro, &m.PriceCacheReadMicro, &m.PriceCacheWriteMicro, &m.DiscountBps, &m.Origin, &m.AdminLocked)
+	err := row.Scan(&m.ID, &m.ProviderID, &m.ModelKey, &m.DisplayName, &caps, &m.ContextWindow, &m.IsFree, &m.PlatformServable, &quota, &quirks, &m.Priority, &m.Enabled, &m.GroupID, &m.PriceInputMicro, &m.PriceOutputMicro, &m.PriceCacheReadMicro, &m.PriceCacheWriteMicro, &m.DiscountBps, &m.Origin, &m.AdminLocked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Model{}, ErrNotFound
 	}
@@ -433,10 +433,10 @@ func (s *Store) CreateModel(ctx context.Context, m catalog.Model) (catalog.Model
 		return catalog.Model{}, err
 	}
 	var id int64
-	err = s.pool.QueryRow(ctx, `insert into models (provider_id, model_key, display_name, capabilities, context_window, is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked)
-		values ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8::jsonb, $9, $10, $11, $12, $13, $14, $15, $16, 'admin', true)
+	err = s.pool.QueryRow(ctx, `insert into models (provider_id, model_key, display_name, capabilities, context_window, is_free, platform_servable, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked)
+		values ($1, $2, $3, $4::jsonb, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12, $13, $14, $15, $16, $17, 'admin', true)
 		returning id`,
-		m.ProviderID, m.ModelKey, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps).Scan(&id)
+		m.ProviderID, m.ModelKey, m.DisplayName, caps, m.ContextWindow, m.IsFree, m.PlatformServable, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps).Scan(&id)
 	if isUniqueViolation(err) {
 		return catalog.Model{}, ErrConflict
 	}
@@ -476,10 +476,11 @@ func (s *Store) UpdateModel(ctx context.Context, m catalog.Model) (catalog.Model
 			quota = $6::jsonb, quirks = $7::jsonb, priority = $8, enabled = $9,
 			group_id = $10, price_input_micro = $11, price_output_micro = $12,
 			price_cache_read_micro = $13, price_cache_write_micro = $14, discount_bps = $15,
+			platform_servable = $16,
 			admin_locked = true
 		where id = $1
-		returning id, provider_id, model_key, display_name, capabilities, coalesce(context_window, 0), is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked`,
-		m.ID, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps)
+		returning id, provider_id, model_key, display_name, capabilities, coalesce(context_window, 0), is_free, platform_servable, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked`,
+		m.ID, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps, m.PlatformServable)
 	out, err := scanModel(row)
 	if err != nil {
 		return catalog.Model{}, err

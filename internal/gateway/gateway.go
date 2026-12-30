@@ -85,6 +85,7 @@ type Gateway struct {
 	now             func() time.Time
 	allowCustom     bool
 	platformPool    bool
+	allowBYOK       bool
 }
 
 // New constructs a Gateway.
@@ -115,6 +116,15 @@ func (g *Gateway) SetPlatformPoolEnabled(enabled bool) { g.platformPool = enable
 
 // PlatformPoolEnabled reports whether the platform key pool is enabled.
 func (g *Gateway) PlatformPoolEnabled() bool { return g.platformPool }
+
+// SetBYOKEnabled toggles user-owned provider keys (FREETOKEN_ALLOW_BYOK).
+// When disabled, users cannot bring their own provider keys: BYOK credentials
+// are neither listed nor routed, and only the platform key pool serves
+// requests. Custom endpoints are gated separately by allowCustom.
+func (g *Gateway) SetBYOKEnabled(enabled bool) { g.allowBYOK = enabled }
+
+// BYOKEnabled reports whether user-owned provider keys are enabled.
+func (g *Gateway) BYOKEnabled() bool { return g.allowBYOK }
 
 const customProviderPrefix = "custom:"
 
@@ -188,6 +198,9 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 			}
 			continue
 		}
+		if !g.allowBYOK {
+			continue
+		}
 		credsByProvider[c.ProviderID] = append(credsByProvider[c.ProviderID], credCand{cred: c, source: "byok"})
 	}
 	if g.allowCustom {
@@ -240,8 +253,10 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 			out = append(out, Candidate{Provider: p, Model: m, Credential: cc.cred, Source: cc.source})
 		}
 		// Platform pool candidates come after the user's own credentials for the
-		// same model, and only serve upstream-free models.
-		if platformAllowed && m.IsFree && len(platformKeys[m.ProviderID]) > 0 {
+		// same model. Eligibility is controlled by platform_servable (decoupled
+		// from is_free): free models cost nothing, priced models are held and
+		// settled against the user's wallet in Execute/Finish.
+		if platformAllowed && m.PlatformServable && len(platformKeys[m.ProviderID]) > 0 {
 			pricing, err := g.store.ResolvePricing(ctx, user.ID, m.ID)
 			if err != nil {
 				return nil, err

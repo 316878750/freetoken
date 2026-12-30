@@ -452,10 +452,12 @@ type modelPatch struct {
 	Capabilities  *catalog.Capabilities `json:"capabilities"`
 	ContextWindow *int                  `json:"context_window"`
 	IsFree        *bool                 `json:"is_free"`
-	Quota         *catalog.Quota        `json:"quota"`
-	Priority      *int                  `json:"priority"`
-	Enabled       *bool                 `json:"enabled"`
-	GroupID       *int64                `json:"group_id"`
+	// PlatformServable toggles platform-pool routing/selling for this model.
+	PlatformServable *bool          `json:"platform_servable"`
+	Quota            *catalog.Quota `json:"quota"`
+	Priority         *int           `json:"priority"`
+	Enabled          *bool          `json:"enabled"`
+	GroupID          *int64         `json:"group_id"`
 	// Price fields are micro-CNY per million tokens.
 	PriceInputMicro      *int64 `json:"price_input_micro"`
 	PriceOutputMicro     *int64 `json:"price_output_micro"`
@@ -514,6 +516,7 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 		Capabilities         *catalog.Capabilities `json:"capabilities"`
 		ContextWindow        *int                  `json:"context_window"`
 		IsFree               *bool                 `json:"is_free"`
+		PlatformServable     *bool                 `json:"platform_servable"`
 		Quota                *catalog.Quota        `json:"quota"`
 		Priority             *int                  `json:"priority"`
 		Enabled              *bool                 `json:"enabled"`
@@ -543,13 +546,16 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	m := catalog.Model{
-		ProviderID:   providerID,
-		ModelKey:     strings.TrimSpace(req.ModelKey),
-		DisplayName:  req.DisplayName,
-		IsFree:       true,
-		Priority:     100,
-		Enabled:      true,
-		Capabilities: catalog.Capabilities{Chat: true},
+		ProviderID:  providerID,
+		ModelKey:    strings.TrimSpace(req.ModelKey),
+		DisplayName: req.DisplayName,
+		IsFree:      true,
+		// Platform pool eligibility is decoupled from is_free; new models are
+		// servable by default unless the administrator opts out.
+		PlatformServable: true,
+		Priority:         100,
+		Enabled:          true,
+		Capabilities:     catalog.Capabilities{Chat: true},
 	}
 	if req.Capabilities != nil {
 		m.Capabilities = *req.Capabilities
@@ -559,6 +565,9 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.IsFree != nil {
 		m.IsFree = *req.IsFree
+	}
+	if req.PlatformServable != nil {
+		m.PlatformServable = *req.PlatformServable
 	}
 	if req.Quota != nil {
 		m.Quota = *req.Quota
@@ -656,6 +665,9 @@ func (s *Server) handleAdminUpdateModel(w http.ResponseWriter, r *http.Request) 
 	}
 	if patch.IsFree != nil {
 		existing.IsFree = *patch.IsFree
+	}
+	if patch.PlatformServable != nil {
+		existing.PlatformServable = *patch.PlatformServable
 	}
 	if patch.Quota != nil {
 		existing.Quota = *patch.Quota

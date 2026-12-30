@@ -28,7 +28,7 @@
     font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   }
   a { color: var(--accent); }
-  button, input, select { font: inherit; color: inherit; }
+  button, input, select, textarea { font: inherit; color: inherit; }
   .hidden { display: none !important; }
 
   /* auth */
@@ -46,7 +46,11 @@
     width: 100%; padding: 9px 11px; background: var(--panel-2); border: 1px solid var(--border);
     border-radius: 8px; outline: none;
   }
-  input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(45, 212, 167, .12); }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(45, 212, 167, .12); }
+  textarea {
+    width: 100%; padding: 9px 11px; background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 8px; outline: none; font-family: var(--mono); font-size: 12px; resize: vertical;
+  }
   .btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     padding: 9px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-2);
@@ -131,6 +135,16 @@
   .form-grid { display: grid; gap: 10px 12px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
   .form-grid .field label { margin-top: 0; }
   .divider { height: 1px; background: var(--border); margin: 14px 0; }
+  .steps { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  .step-chip { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 999px; font-size: 12px; color: var(--muted); background: var(--panel-2); }
+  .step-chip.active { color: var(--text); border-color: var(--accent); box-shadow: 0 0 0 3px rgba(45, 212, 167, .12); }
+  .step-chip.done { color: #6ee7b7; border-color: rgba(45, 212, 167, .35); }
+  .step-chip .num { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--border); font-size: 11px; color: var(--text); }
+  .step-chip.active .num { background: var(--accent); color: var(--accent-ink); }
+  .step-chip.done .num { background: rgba(45, 212, 167, .25); color: #6ee7b7; }
+  .model-check-list { max-height: 280px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; }
+  .model-check-list label { display: flex; align-items: center; gap: 8px; margin: 0; padding: 4px 0; color: var(--text); font-size: 12px; }
+  .model-check-list input { width: auto; }
   @media (max-width: 760px) {
     .shell { grid-template-columns: 1fr; }
     .side { flex-direction: row; flex-wrap: wrap; align-items: center; border-right: 0; border-bottom: 1px solid var(--border); }
@@ -154,7 +168,8 @@
     discover: null,
     adminKeys: { providerId: null, keys: [] },
     adminModelFilter: "", adminModelQuery: "", adminModelGroup: "",
-    adminUserQuery: "", adminUserStatus: "", adminUserPlan: "" };
+    adminUserQuery: "", adminUserStatus: "", adminUserPlan: "",
+    wizard: null };
 
   // ------------------------------------------------------------ helpers
   function el(tag, attrs) {
@@ -343,7 +358,7 @@
     app.appendChild(el("div", { class: "auth-wrap" },
       el("div", { class: "auth-card" },
         el("div", { class: "brand" }, el("span", { class: "dot" }), "freetoken"),
-        el("p", { class: "sub", text: "Bring your own provider keys. One OpenAI-compatible endpoint, automatic fallback across free-tier models." }),
+        el("p", { class: "sub", text: "One OpenAI-compatible endpoint for free and paid models, with automatic fallback across providers." }),
         tabs, form,
         el("p", { class: "muted", style: "margin:16px 0 0;font-size:12px" },
           "AGPL-3.0 · ",
@@ -363,14 +378,19 @@
     });
   }
 
+  function byokEnabled() {
+    return !!(state.summary && state.summary.features && state.summary.features.byok);
+  }
+
   function renderShell() {
     var app = clear(document.getElementById("app"));
     var main = el("main", { class: "main" });
+    var byok = byokEnabled();
     var side = el("aside", { class: "side" },
       el("div", { class: "brand" }, el("span", { class: "dot" }), "freetoken"),
       navButton("overview", "Overview"),
       navButton("square", "模型广场 Models"),
-      navButton("credentials", "Provider keys"),
+      byok ? navButton("credentials", "Provider keys") : null,
       navButton("tokens", "API tokens"),
       navButton("usage", "Usage"),
       navButton("billing", "账单 Billing"),
@@ -402,7 +422,7 @@
     app.appendChild(el("div", { class: "shell" }, side, main));
     if (state.section === "overview") renderOverview(main);
     else if (state.section === "square") renderSquare(main);
-    else if (state.section === "credentials") renderCredentials(main);
+    else if (state.section === "credentials" && byok) renderCredentials(main);
     else if (state.section === "tokens") renderTokens(main);
     else if (state.section === "usage") renderUsage(main);
     else if (state.section === "billing") renderBilling(main);
@@ -434,6 +454,7 @@
     state.endpoints = results[5].endpoints || [];
     state.square = results[6];
     state.wallet = results[7];
+    if (state.section === "credentials" && !byokEnabled()) state.section = "overview";
     if (state.user && state.user.role === "admin") {
       var adminResults = await Promise.all([
         api("/api/admin/providers"),
@@ -464,8 +485,9 @@
     var usage = sm.usage_last_7d || { requests: 0, input_tokens: 0, output_tokens: 0, errors: 0 };
     main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Overview" }), el("span", { class: "hint", text: "Region: " + state.user.region })));
 
+    var byok = byokEnabled();
     main.appendChild(el("div", { class: "grid stats" },
-      stat("Provider keys", sm.credentials + " / " + sm.limits.credentials, "Active keys on your account"),
+      byok ? stat("Provider keys", sm.credentials + " / " + sm.limits.credentials, "Active keys on your account") : null,
       stat("API tokens", sm.tokens + " / " + sm.limits.tokens, "Platform tokens for /v1"),
       stat("Requests (7d)", usage.requests, "Across all providers"),
       stat("Tokens (7d)", (usage.input_tokens + usage.output_tokens).toLocaleString(), usage.input_tokens.toLocaleString() + " in · " + usage.output_tokens.toLocaleString() + " out"),
@@ -475,7 +497,7 @@
     var wl = sm.wallet || { balance_micro: 0, total_recharged_micro: 0, total_spent_micro: 0, today_spent_micro: 0 };
     main.appendChild(el("div", { class: "card", style: "margin-top:16px" },
       el("h2", { text: "Wallet (platform billing)" }),
-      el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Prepaid balance for paid platform-pool models. Free models, BYOK traffic and custom endpoints are never billed. Top-ups are handled by an administrator for now." }),
+      el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Prepaid balance for paid platform-pool models. Free models" + (byok ? ", BYOK traffic and custom endpoints" : " and custom endpoints (when enabled)") + " are never billed. Top-ups are handled by an administrator for now." }),
       el("div", { class: "grid stats" },
         stat("Balance", fmtYuan(wl.balance_micro), fmtYuan(wl.balance_micro) + " available"),
         stat("Spent today", fmtYuan(wl.today_spent_micro), "UTC day"),
@@ -489,7 +511,7 @@
       var pl = pu.limits || {};
       main.appendChild(el("div", { class: "card" },
         el("h2", { text: "Platform pool (today, UTC)" }),
-        el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Shared platform keys are used when you have no personal key for a provider (free models only). Counts against your plan's platform quota, separate from your own keys." }),
+        el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Shared platform keys serve models marked as platform-servable. Free models cost nothing; priced models are billed to your wallet. Counts against your plan's platform quota" + (byok ? ", separate from your own keys." : ".") }),
         el("div", { class: "grid stats" },
           stat("Requests", pu.requests || 0, "RPD " + (pl.rpd || 0) + " · RPM " + (pl.rpm || 0)),
           stat("Input tokens", (pu.input_tokens || 0).toLocaleString(), "TPM " + (pl.tpm || 0).toLocaleString()),
@@ -502,7 +524,7 @@
     var snippet = "curl " + base + "/v1/chat/completions \\\n  -H \"Authorization: Bearer ft_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"auto\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'";
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Quick start" }),
-      el("p", { class: "muted", style: "margin:0 0 10px", text: "Add at least one provider key, create an API token, then call the public data plane. Use model \"auto\" for automatic routing with fallback, or \"provider/model\" to pin one." }),
+      el("p", { class: "muted", style: "margin:0 0 10px", text: (byok ? "Add at least one provider key, create an API token, then call the public data plane." : "Create an API token, then call the public data plane.") + " Use model \"auto\" for automatic routing with fallback, or \"provider/model\" to pin one." }),
       el("pre", { class: "code", text: snippet })
     ));
 
@@ -540,7 +562,7 @@
     ));
 
     if (!models.length) {
-      main.appendChild(el("div", { class: "card" }, el("div", { class: "empty", text: "No models are available to your account yet. Add a provider key (BYOK) or wait for the platform pool to expose free models." })));
+      main.appendChild(el("div", { class: "card" }, el("div", { class: "empty", text: "No models are available to your account yet. " + (byokEnabled() ? "Add a provider key (BYOK) or wait" : "Wait") + " for the platform pool to expose platform-servable models." })));
       return;
     }
 
@@ -619,7 +641,7 @@
         el("td", null, priceCell(m)),
         el("td", null, sourcesCell(m)),
         el("td", null, balanceCell(m)),
-        isByokOnly ? el("td", { class: "muted", style: "font-size:11px", text: "Add your " + m.provider_id + " key to use" })
+        isByokOnly ? el("td", { class: "muted", style: "font-size:11px", text: byokEnabled() ? "Add your " + m.provider_id + " key to use" : "Not in the platform pool" })
           : (insufficient ? el("td", { class: "muted", style: "font-size:11px" }, el("a", { href: "#", onclick: function (ev) { ev.preventDefault(); state.section = "billing"; renderShell(); }, text: "Top up →" }))
             : el("td", { class: "muted", style: "font-size:11px", text: "auto route" }))
       );
@@ -657,7 +679,7 @@
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "How billing works" }),
       el("ul", { class: "muted", style: "margin:0;padding-left:18px;font-size:13px" },
-        el("li", { text: "Free models, your own provider keys (BYOK) and custom endpoints are never charged." }),
+        el("li", { text: byokEnabled() ? "Free models, your own provider keys (BYOK) and custom endpoints are never charged." : "Free models (zero price) and custom endpoints (when enabled) are never charged." }),
         el("li", { text: "Paid platform-pool models pre-authorise an estimated amount before the call and settle at the actual token cost (rounded up to 1 micro-CNY per call)." }),
         el("li", { text: "If a request fails upstream or you disconnect before any usage is recorded, the hold is released in full." }),
         el("li", { text: "Requests on paid models require enough balance for the hold; top up via an administrator or pick a free model." })
@@ -699,7 +721,7 @@
 
     if (sm.features && sm.features.platform_pool) {
       main.appendChild(el("div", { class: "card", style: "border-left:3px solid var(--ok,#2a9d5c)" },
-        el("p", { class: "muted", style: "margin:0;font-size:12px", text: "Platform pool is available: for free-tier models, requests fall back to shared platform keys when you have no personal key for that provider (or when your personal key hits its limit). Platform-pool traffic counts against your plan's separate platform quota. Prefer adding your own key first — BYOK always wins." })
+        el("p", { class: "muted", style: "margin:0;font-size:12px", text: "Platform pool is available: for platform-servable models, requests fall back to shared platform keys when you have no personal key for that provider (or when your personal key hits its limit). Free models cost nothing; priced models are billed to your wallet. Platform-pool traffic counts against your plan's separate platform quota. Prefer adding your own key first — BYOK always wins." })
       ));
     }
 
@@ -1033,6 +1055,231 @@
   }
 
   // ------------------------------------------------------------ admin: channels
+  function wizardState() {
+    if (!state.wizard) state.wizard = { step: 1, providerId: null, models: [], discovered: null, lastKey: "" };
+    return state.wizard;
+  }
+
+  function wizardSteps(active) {
+    var names = ["渠道信息 + API 地址", "录入平台 key", "拉取 / 填写模型"];
+    return el("div", { class: "steps" }, names.map(function (name, i) {
+      var n = i + 1;
+      var cls = n === active ? "step-chip active" : (n < active ? "step-chip done" : "step-chip");
+      return el("div", { class: cls }, el("span", { class: "num", text: n < active ? "✓" : String(n) }), name);
+    }));
+  }
+
+  function wizardProvider(id) {
+    return state.admin.providers.filter(function (p) { return p.id === id; })[0] || null;
+  }
+
+  function renderChannelWizard(main) {
+    var wiz = wizardState();
+    var step = wiz.step;
+    var prov = wiz.providerId ? wizardProvider(wiz.providerId) : null;
+    var card = el("div", { class: "card", style: "border-color:rgba(45,212,167,.35)" });
+    card.appendChild(el("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px" },
+      el("h2", { style: "margin:0", text: "Add channel wizard · 新建渠道向导" }),
+      el("button", { class: "btn small", type: "button", text: "Reset", onclick: function () { state.wizard = null; renderShell(); } })
+    ));
+    card.appendChild(wizardSteps(step));
+
+    if (step === 1) {
+      var idIn = el("input", { type: "text", placeholder: "e.g. deepinfra", maxlength: "32" });
+      var nameIn = el("input", { type: "text", placeholder: "Display name", maxlength: "80" });
+      var protoIn = el("select", null, ["openai", "anthropic", "gemini"].map(function (p) { return el("option", { value: p, text: p }); }));
+      var baseIn = el("input", { type: "url", placeholder: "https://api.example.com/v1", spellcheck: "false" });
+      var docsIn = el("input", { type: "url", placeholder: "https://docs.example.com (optional)", spellcheck: "false" });
+      var tosUrlIn = el("input", { type: "url", placeholder: "https://example.com/terms (optional)", spellcheck: "false" });
+      var tosIn = el("select", null, ["allowed", "caution", "forbidden"].map(function (t) { return el("option", { value: t, text: t, selected: t === "caution" ? "selected" : null }); }));
+      var noteIn = el("input", { type: "text", placeholder: "Free tier note (optional)", maxlength: "500" });
+      var enabledCb = checkWrap("Enabled", true);
+      var nextBtn = el("button", { class: "btn primary", type: "submit", text: "Create channel & continue →" });
+      var form = el("form", {
+        onsubmit: async function (ev) {
+          ev.preventDefault();
+          nextBtn.disabled = true;
+          try {
+            var body = {
+              id: idIn.value.trim(), name: nameIn.value.trim(), protocol: protoIn.value, base_url: baseIn.value.trim(),
+              docs_url: docsIn.value.trim(), tos_url: tosUrlIn.value.trim(), tos_status: tosIn.value,
+              free_tier_note: noteIn.value.trim(), enabled: enabledCb.input.checked
+            };
+            var res = await api("/api/admin/providers", { method: "POST", body: body });
+            toast("Channel created — now add its platform key");
+            state.wizard = { step: 2, providerId: res.provider.id, models: [], discovered: null, lastKey: "" };
+            await refresh();
+            renderShell();
+          } catch (err) { toast(err.message, true); } finally { nextBtn.disabled = false; }
+        }
+      },
+        el("div", { class: "form-grid" },
+          fieldWrap("Channel ID (provider id)", idIn),
+          fieldWrap("Name", nameIn),
+          fieldWrap("Protocol", protoIn),
+          fieldWrap("API Base URL (HTTPS)", baseIn),
+          fieldWrap("Docs URL", docsIn),
+          fieldWrap("ToS URL", tosUrlIn),
+          fieldWrap("ToS status", tosIn),
+          fieldWrap("Free tier note", noteIn)
+        ),
+        el("div", { class: "row", style: "margin-top:12px;align-items:center" },
+          el("div", { class: "checks" }, enabledCb.wrap),
+          el("div", { style: "flex:1" }),
+          nextBtn
+        )
+      );
+      card.appendChild(form);
+      card.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Step 1 of 3: create the channel (provider) and its API address. The platform key and models are added in the next two steps. Base URL must be HTTPS (plain HTTP only in development with private egress); private/loopback/metadata IPs are blocked at dial time and redirects are not followed." }));
+    } else if (step === 2) {
+      if (!prov) {
+        wiz.step = 1; wiz.providerId = null; renderShell(); return;
+      }
+      var keyIn = el("input", { type: "password", autocomplete: "off", placeholder: "Paste upstream API key", spellcheck: "false", value: wiz.lastKey || "" });
+      var labelIn = el("input", { type: "text", placeholder: "e.g. deepinfra-1", maxlength: "60" });
+      var addBtn = el("button", { class: "btn primary", type: "submit", text: "Save key & continue →" });
+      var skipBtn = el("button", { class: "btn", type: "button", text: "Skip for now", onclick: function () { wiz.step = 3; wiz.lastKey = keyIn.value.trim(); renderShell(); } });
+      var backBtn = el("button", { class: "btn", type: "button", text: "← Back", onclick: function () { wiz.step = 1; wiz.providerId = null; renderShell(); } });
+      var keyForm = el("form", {
+        onsubmit: async function (ev) {
+          ev.preventDefault();
+          addBtn.disabled = true;
+          try {
+            await api("/api/admin/providers/" + encodeURIComponent(prov.id) + "/keys", { method: "POST", body: { api_key: keyIn.value.trim(), label: labelIn.value.trim() } });
+            toast("Platform key added");
+            wiz.step = 3; wiz.lastKey = keyIn.value.trim();
+            await refresh();
+            renderShell();
+          } catch (err) { toast(err.message, true); } finally { addBtn.disabled = false; }
+        }
+      },
+        el("div", { class: "row" },
+          el("div", { class: "field", style: "flex:1 1 220px" }, el("label", { text: "Channel" }), el("div", { class: "mono", style: "padding:9px 0", text: prov.name + " (" + prov.id + ") · " + prov.base_url })),
+          el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "Upstream API key (encrypted, platform-owned)" }), keyIn),
+          el("div", { class: "field" }, el("label", { text: "Label" }), labelIn),
+          addBtn
+        ),
+        el("div", { class: "row", style: "margin-top:12px;align-items:center" },
+          el("span", { class: "muted", style: "font-size:12px;flex:1", text: prov.tos_status === "forbidden" ? "This channel is marked ToS forbidden — platform keys will be rejected." : "The key is stored encrypted and used by the platform pool for this channel." }),
+          backBtn, skipBtn
+        )
+      );
+      card.appendChild(keyForm);
+      card.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Step 2 of 3: paste the upstream API key for this channel. It becomes part of the platform key pool. You can add more keys or rotate them later in the channel's Keys panel below." }));
+    } else {
+      if (!prov) {
+        wiz.step = 1; wiz.providerId = null; renderShell(); return;
+      }
+      var fetchBtn = el("button", { class: "btn", type: "button", text: "Fetch models from /models" });
+      var discovered = wiz.discovered || [];
+      var manualIn = el("textarea", { rows: "3", placeholder: "One model id per line, or comma separated — e.g.\nmeta-llama/Llama-3.3-70B-Instruct\ndeepseek-ai/DeepSeek-V3" });
+      var freeCb = checkWrap("Mark models as free tier (is_free)", true);
+      var servableCb = checkWrap("Platform-pool servable (platform_servable)", true);
+      var priorityIn = el("input", { type: "number", value: "200" });
+      var pinIn = el("input", { type: "text", placeholder: "e.g. 2.00 (0 = free)" });
+      var poutIn = el("input", { type: "text", placeholder: "e.g. 4.00 (0 = free)" });
+      var createBtn = el("button", { class: "btn primary", type: "submit", text: "Create selected models →" });
+      var backBtn = el("button", { class: "btn", type: "button", text: "← Back to key", onclick: function () { wiz.step = 2; renderShell(); } });
+      var doneBtn = el("button", { class: "btn", type: "button", text: "Done", onclick: function () { state.wizard = null; state.section = "admin-channels"; renderShell(); } });
+
+      var checkList = el("div", { class: "model-check-list" });
+      function existingKeys() {
+        var set = {};
+        state.admin.models.forEach(function (m) { if (m.provider_id === prov.id) set[m.model_key] = true; });
+        return set;
+      }
+      function drawDiscovered() {
+        clear(checkList);
+        if (!wiz.discovered) {
+          checkList.appendChild(el("div", { class: "muted", style: "padding:8px 0;font-size:12px", text: "No models fetched yet. Click \"Fetch models from /models\" (uses the saved platform key), or enter model ids manually below." }));
+          return;
+        }
+        if (!wiz.discovered.length) {
+          checkList.appendChild(el("div", { class: "muted", style: "padding:8px 0;font-size:12px", text: "Upstream returned no models. Enter model ids manually below." }));
+          return;
+        }
+        var existing = existingKeys();
+        wiz.discovered.forEach(function (mk) {
+          var exists = !!existing[mk];
+          var cb = el("input", { type: "checkbox", checked: !exists && wiz.models.indexOf(mk) >= 0 });
+          cb.addEventListener("change", function () {
+            if (cb.checked) { if (wiz.models.indexOf(mk) < 0) wiz.models.push(mk); }
+            else { wiz.models = wiz.models.filter(function (x) { return x !== mk; }); }
+          });
+          checkList.appendChild(el("label", null, cb, el("span", { class: "mono", text: mk }), exists ? badge("already added", "warn") : null));
+        });
+      }
+      fetchBtn.addEventListener("click", async function () {
+        fetchBtn.disabled = true;
+        try {
+          var res = await api("/api/admin/providers/" + encodeURIComponent(prov.id) + "/discover", { method: "POST", body: {} });
+          wiz.discovered = res.models || [];
+          wiz.models = wiz.discovered.filter(function (mk) { return existingKeys()[mk] !== true; });
+          drawDiscovered();
+          toast("Found " + wiz.discovered.length + " models");
+        } catch (err) { toast(err.message, true); } finally { fetchBtn.disabled = false; }
+      });
+
+      var createForm = el("form", {
+        onsubmit: async function (ev) {
+          ev.preventDefault();
+          var manual = manualIn.value.split(/[\n,]/).map(function (s) { return s.trim(); }).filter(Boolean);
+          var seen = {};
+          var list = [];
+          wiz.models.concat(manual).forEach(function (mk) { if (!seen[mk]) { seen[mk] = true; list.push(mk); } });
+          if (!list.length) { toast("Select at least one fetched model or enter a model id manually", true); return; }
+          var pin = parseYuanToMicro(pinIn.value), pout = parseYuanToMicro(poutIn.value);
+          if (pin === null || pout === null) { toast("Price must be a non-negative number with up to 6 decimals (CNY per 1M tokens)", true); return; }
+          var prio = parseInt(priorityIn.value, 10); if (isNaN(prio)) prio = 200;
+          createBtn.disabled = true;
+          var ok = 0, fail = 0, lastErr = "";
+          var existing = existingKeys();
+          for (var i = 0; i < list.length; i++) {
+            var mk = list[i];
+            if (existing[mk]) { fail++; lastErr = mk + ": already exists"; continue; }
+            try {
+              await api("/api/admin/models", { method: "POST", body: {
+                provider_id: prov.id, model_key: mk, display_name: mk,
+                capabilities: { chat: true, tools: true, vision: true },
+                is_free: freeCb.input.checked, platform_servable: servableCb.input.checked,
+                priority: prio, price_input_micro: pin, price_output_micro: pout
+              } });
+              ok++;
+            } catch (err) { fail++; lastErr = mk + ": " + err.message; }
+          }
+          createBtn.disabled = false;
+          if (ok > 0) toast("Created " + ok + " model(s)" + (fail ? " · " + fail + " failed" : ""));
+          else toast("No models created: " + lastErr, true);
+          await refresh();
+          if (ok > 0 && !fail) { state.wizard = null; state.section = "admin-channels"; renderShell(); }
+          else renderShell();
+        }
+      },
+        el("div", { class: "row", style: "margin-bottom:10px" },
+          el("div", { class: "field", style: "flex:2 1 260px" }, el("label", { text: "Channel" }), el("div", { class: "mono", style: "padding:9px 0", text: prov.name + " (" + prov.id + ")" })),
+          fetchBtn
+        ),
+        checkList,
+        el("label", { text: "Manual model ids (optional — always available even if discovery fails)" }),
+        manualIn,
+        el("div", { class: "form-grid", style: "margin-top:10px" },
+          fieldWrap("Priority (lower first)", priorityIn),
+          fieldWrap("Price input (CNY / 1M tokens)", pinIn),
+          fieldWrap("Price output (CNY / 1M tokens)", poutIn)
+        ),
+        el("div", { class: "row", style: "margin-top:12px;align-items:center" },
+          el("div", { class: "checks" }, freeCb.wrap, servableCb.wrap),
+          el("div", { style: "flex:1" }),
+          backBtn, doneBtn, createBtn
+        )
+      );
+      card.appendChild(createForm);
+      drawDiscovered();
+      card.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Step 3 of 3: fetch model ids from the upstream /models endpoint (using the saved platform key) and/or type them manually. Models are created with the chosen pricing and flags; platform_servable lets the platform key pool route and sell them (free at zero price, otherwise billed to the user's wallet)." }));
+    }
+    main.appendChild(card);
+  }
+
   function renderAdminChannels(main) {
     var editing = state.adminEdit.provider;
     var st = state.admin.stats;
@@ -1044,6 +1291,8 @@
         stat("Users", st.active_users + " / " + st.users, "active / total")
       ));
     }
+
+    if (!editing) renderChannelWizard(main);
 
     var idIn = el("input", { type: "text", placeholder: "e.g. deepinfra", maxlength: "32", disabled: !!editing, value: editing ? editing.id : "" });
     var nameIn = el("input", { type: "text", placeholder: "Display name", maxlength: "80", value: editing ? editing.name : "" });
@@ -1102,8 +1351,8 @@
         saveBtn
       )
     );
-    main.appendChild(el("div", { class: "card" },
-      el("h2", { text: editing ? "Edit provider · " + editing.id : "Add provider" }),
+    if (editing) main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Edit provider · " + editing.id }),
       form,
       el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Base URL must be HTTPS (plain HTTP only in development with private egress). Private, loopback and metadata IPs are blocked at dial time; redirects are not followed." })
     ));
@@ -1267,7 +1516,7 @@
 
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Platform keys（平台 key 池）" }),
-      el("p", { class: "muted", style: "margin:0 0 12px;font-size:12px", text: "Shared upstream keys used by free-tier models when a user has no personal key for the provider. Rotated least-recently-used; per-key and per-user platform quotas apply. Providers marked ToS forbidden reject pool keys." }),
+      el("p", { class: "muted", style: "margin:0 0 12px;font-size:12px", text: "Shared upstream keys used by platform-servable models (free at zero price, otherwise billed to the user's wallet). Rotated least-recently-used; per-key and per-user platform quotas apply. Providers marked ToS forbidden reject pool keys." }),
       form,
       listWrap
     ));
@@ -1292,7 +1541,7 @@
           onclick: async function () {
             addBtn.disabled = true;
             try {
-              await api("/api/admin/models", { method: "POST", body: { provider_id: state.discover.providerId, model_key: mk, display_name: mk, capabilities: { chat: true, tools: true, vision: true }, is_free: true, priority: 200 } });
+              await api("/api/admin/models", { method: "POST", body: { provider_id: state.discover.providerId, model_key: mk, display_name: mk, capabilities: { chat: true, tools: true, vision: true }, is_free: true, platform_servable: true, priority: 200 } });
               toast("Model added: " + mk);
               await refresh();
               drawResults();
@@ -1357,6 +1606,7 @@
     var visionCb = checkWrap("vision", caps.vision);
     var embedCb = checkWrap("embedding", caps.embedding);
     var freeCb = checkWrap("Free tier model", editing ? editing.is_free : true);
+    var servableCb = checkWrap("Platform-pool servable", editing ? editing.platform_servable : true);
     var enabledCb = checkWrap("Enabled", editing ? editing.enabled : true);
     var saveBtn = el("button", { class: "btn primary", type: "submit", text: editing ? "Save changes" : "Add model" });
     var cancelBtn = editing ? el("button", { class: "btn", type: "button", text: "Cancel", onclick: function () { state.adminEdit.model = null; renderShell(); } }) : null;
@@ -1380,6 +1630,7 @@
             capabilities: { chat: chatCb.input.checked, tools: toolsCb.input.checked, vision: visionCb.input.checked, embedding: embedCb.input.checked },
             context_window: num(ctxIn.value),
             is_free: freeCb.input.checked,
+            platform_servable: servableCb.input.checked,
             priority: num(prioIn.value),
             quota: { rpm: num(rpmIn.value), rpd: num(rpdIn.value), tpm: num(tpmIn.value), tpd: num(tpdIn.value) },
             enabled: enabledCb.input.checked,
@@ -1428,9 +1679,9 @@
         fieldWrap("Discount (1 = list, 0.80 = 8折)", rateIn),
         fieldWrap("Model group", groupSel)
       ),
-      el("p", { class: "muted", style: "margin:8px 0 0;font-size:12px", text: "Set all prices to 0 for an unbilled model. Cache prices: 0 means no separate cache price — cached tokens fall back to the input price (e.g. a prompt-cache read costs the same as a fresh input token). Discount applies to the whole subtotal. Effective discount priority: special discount > group discount (if enabled) > model discount > list price. Group and special discounts override the model-level value without multiplying." }),
+      el("p", { class: "muted", style: "margin:8px 0 0;font-size:12px", text: "Platform-pool servable controls whether the platform key pool may route and sell this model: free when all prices are 0, otherwise billed to the user's wallet. It is independent of \"Free tier model\" (a display/pricing hint). Set all prices to 0 for an unbilled model. Cache prices: 0 means no separate cache price — cached tokens fall back to the input price (e.g. a prompt-cache read costs the same as a fresh input token). Discount applies to the whole subtotal. Effective discount priority: special discount > group discount (if enabled) > model discount > list price. Group and special discounts override the model-level value without multiplying." }),
       el("div", { class: "row", style: "margin-top:12px;align-items:center" },
-        el("div", { class: "checks" }, chatCb.wrap, toolsCb.wrap, visionCb.wrap, embedCb.wrap, freeCb.wrap, enabledCb.wrap),
+        el("div", { class: "checks" }, chatCb.wrap, toolsCb.wrap, visionCb.wrap, embedCb.wrap, freeCb.wrap, servableCb.wrap, enabledCb.wrap),
         el("div", { style: "flex:1" }),
         cancelBtn, saveBtn
       )
@@ -1491,9 +1742,14 @@
         : el("span", { class: "muted", text: "Free / 0" });
       var rateCell = bps === 10000 ? el("span", { class: "muted", text: "1 (list)" }) : el("span", { class: "mono", text: bpsToRate(bps) });
       var groupCell = m.group_id ? el("span", {}, groupNameById[m.group_id] || ("#" + m.group_id)) : el("span", { class: "muted", text: "—" });
+      var tagsCell = el("div", { class: "tag-list" },
+        m.is_free ? badge("free", "ok") : badge("paid", ""),
+        m.platform_servable ? badge("pool", "warn") : badge("no pool", "bad")
+      );
       return el("tr", null,
         el("td", { class: "mono", text: m.provider_id }),
         el("td", null, el("div", { class: "mono", style: "font-size:12px", text: m.model_key }), el("div", { class: "muted", style: "font-size:11px", text: m.display_name })),
+        el("td", null, tagsCell),
         el("td", { class: "muted", style: "font-size:12px", text: capsText(m.capabilities) }),
         el("td", { class: "mono", text: m.context_window ? (m.context_window / 1024).toFixed(0) + "k" : "—" }),
         el("td", null, priceCell),
@@ -1509,7 +1765,7 @@
       el("h2", { text: "Models (" + list.length + ")" }),
       list.length ? el("div", { class: "table-wrap" }, el("table", null,
         el("thead", null, el("tr", null,
-          el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Capabilities" }), el("th", { text: "Context" }),
+          el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Tags" }), el("th", { text: "Capabilities" }), el("th", { text: "Context" }),
           el("th", { text: "List price / 1M" }), el("th", { text: "Discount" }), el("th", { text: "Group" }), el("th", { text: "Priority" }),
           el("th", { text: "Upstream quota" }), el("th", { text: "Status" }), el("th", null)
         )),

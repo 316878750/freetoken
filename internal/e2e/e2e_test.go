@@ -215,12 +215,13 @@ func setup(t *testing.T) *env {
 	gw := gateway.New(st, v, eg, upstream.NewRegistry(), 10*time.Second)
 	gw.SetCustomProvidersEnabled(true)
 	gw.SetPlatformPoolEnabled(true)
+	gw.SetBYOKEnabled(true)
 
 	cfg := &config.Config{
 		Env: "development", Addr: "127.0.0.1:0", ConsoleAddr: "127.0.0.1:0", Region: "global",
 		SessionTTL: time.Hour, SeedCatalog: true, AllowPrivateEgress: true, AllowCustomProviders: true,
-		PlatformPoolEnabled: true,
-		UpstreamTimeout:     10 * time.Second, MaxBodyBytes: 1 << 20, LogLevel: "error",
+		AllowBYOK: true, PlatformPoolEnabled: true,
+		UpstreamTimeout: 10 * time.Second, MaxBodyBytes: 1 << 20, LogLevel: "error",
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	consoleSrv := httptest.NewServer(console.New(st, v, gw, cfg, logger, nil).Router())

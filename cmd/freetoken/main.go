@@ -157,6 +157,10 @@ func runServe() {
 	if cfg.AllowCustomProviders {
 		logger.Info("custom OpenAI-compatible endpoints are enabled")
 	}
+	gw.SetBYOKEnabled(cfg.AllowBYOK)
+	if !cfg.AllowBYOK {
+		logger.Info("user-owned provider keys (BYOK) are disabled; users rely on the platform key pool")
+	}
 	gw.SetPlatformPoolEnabled(cfg.PlatformPoolEnabled)
 	if !cfg.PlatformPoolEnabled {
 		logger.Info("platform key pool is disabled")

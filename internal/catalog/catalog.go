@@ -43,17 +43,22 @@ type Quota struct {
 
 // Model is a provider/model pair exposed through the gateway.
 type Model struct {
-	ID            int64          `json:"id"`
-	ProviderID    string         `json:"provider_id"`
-	ModelKey      string         `json:"model_key"`
-	DisplayName   string         `json:"display_name"`
-	Capabilities  Capabilities   `json:"capabilities"`
-	ContextWindow int            `json:"context_window,omitempty"`
-	IsFree        bool           `json:"is_free"`
-	Quota         Quota          `json:"quota"`
-	Quirks        map[string]any `json:"-"`
-	Priority      int            `json:"priority"`
-	Enabled       bool           `json:"enabled"`
+	ID            int64        `json:"id"`
+	ProviderID    string       `json:"provider_id"`
+	ModelKey      string       `json:"model_key"`
+	DisplayName   string       `json:"display_name"`
+	Capabilities  Capabilities `json:"capabilities"`
+	ContextWindow int          `json:"context_window,omitempty"`
+	IsFree        bool         `json:"is_free"`
+	// PlatformServable reports whether the platform key pool may route and sell
+	// this model (free when all prices are zero, otherwise billed to the
+	// user's wallet). It is independent of IsFree, which is only a display /
+	// pricing hint.
+	PlatformServable bool           `json:"platform_servable"`
+	Quota            Quota          `json:"quota"`
+	Quirks           map[string]any `json:"-"`
+	Priority         int            `json:"priority"`
+	Enabled          bool           `json:"enabled"`
 	// GroupID references model_groups (nil = ungrouped).
 	GroupID *int64 `json:"group_id,omitempty"`
 	// Pricing in micro-CNY per million tokens; zero price means the platform

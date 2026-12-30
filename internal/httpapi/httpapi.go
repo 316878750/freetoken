@@ -125,17 +125,23 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	}
 	usable := make(map[string]bool)
 	usableEndpoints := make(map[string]bool)
-	for _, c := range creds {
-		if c.Enabled && c.Status != "invalid" && c.Status != "revoked" {
-			if c.EndpointID != nil {
-				usableEndpoints[c.EndpointID.String()] = true
-			} else {
+	if s.gateway.BYOKEnabled() {
+		for _, c := range creds {
+			if c.Enabled && c.Status != "invalid" && c.Status != "revoked" && c.EndpointID == nil {
 				usable[c.ProviderID] = true
 			}
 		}
 	}
-	// Providers backed by the platform key pool make their free models visible
-	// even without a personal credential.
+	if s.gateway.CustomProvidersEnabled() && s.gateway.BYOKEnabled() {
+		for _, c := range creds {
+			if c.Enabled && c.Status != "invalid" && c.Status != "revoked" && c.EndpointID != nil {
+				usableEndpoints[c.EndpointID.String()] = true
+			}
+		}
+	}
+	// Providers backed by the platform key pool expose their platform-servable
+	// models even without a personal credential. Eligibility is platform_servable,
+	// not is_free: priced models are billed to the wallet.
 	platformProviders := make(map[string]bool)
 	if s.gateway.PlatformPoolEnabled() {
 		pids, err := s.store.ListPlatformProviderIDs(r.Context())
@@ -153,7 +159,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		source := ""
 		if usable[m.ProviderID] {
 			source = "byok"
-		} else if platformProviders[m.ProviderID] && m.IsFree {
+		} else if platformProviders[m.ProviderID] && m.PlatformServable {
 			source = "platform"
 		} else {
 			continue
@@ -167,7 +173,10 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			"x_freetoken_source": source,
 		})
 	}
-	if s.gateway.CustomProvidersEnabled() {
+	// Custom endpoints are BYOK as well: when BYOK is disabled on this server
+	// (FREETOKEN_ALLOW_BYOK=false, the default), stored endpoints must not show
+	// up in /v1/models even if FREETOKEN_ALLOW_CUSTOM_PROVIDERS=true.
+	if s.gateway.CustomProvidersEnabled() && s.gateway.BYOKEnabled() {
 		endpoints, err := s.store.ListUserEndpoints(r.Context(), cc.user.ID)
 		if err != nil {
 			s.logger.Error("list endpoints failed", "error", err)

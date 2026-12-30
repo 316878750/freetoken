@@ -1,13 +1,14 @@
 # freetoken
 
-BYOK（Bring Your Own Key）免费模型聚合网关：用户带上自己在 Groq、Cerebras、OpenRouter 等厂商的免费额度 Key，通过一个 OpenAI 兼容端点（`/v1/chat/completions`）统一调用；平台负责凭据加密托管、模型目录、自动降级、配额与用量记账。
+免费与付费模型聚合网关：平台管理员在后台接入上游渠道（品牌厂商或第三方中转）并录入平台 key 池，用户注册后用平台生成的 API token（`ft_...`）通过一个 OpenAI 兼容端点（`/v1/chat/completions`）统一调用；平台负责凭据加密托管、模型目录、自动降级、配额、计费与用量记账。
 
+- **默认模式（平台托管）**：普通用户**不能自带上游 key**（`FREETOKEN_ALLOW_BYOK` 默认 `false`），只能创建平台 API token 使用平台池中的模型——0 价免费模型不扣费，付费模型从钱包预扣/结算。自托管或想保留 BYOK 的场景可显式设置 `FREETOKEN_ALLOW_BYOK=true` 重新打开。
 - **数据面**：`:8080`，公开，`/v1/*`，用平台 token（`ft_...`）鉴权
-- **控制面**：`127.0.0.1:8081`，注册/登录、密钥库、token、用量 + 内嵌 Web 控制台
+- **控制面**：`127.0.0.1:8081`，注册/登录、平台 token、模型广场、钱包、用量 + 内嵌 Web 控制台（管理员另有渠道/模型/定价/用户管理）
 - **首发区域**：海外（`FREETOKEN_REGION=global`）
 - **许可证**：[AGPL-3.0](LICENSE)
 
-> 当前版本 `0.1.0` 是可运行的最小闭环：配置强校验、迁移、注册登录、信封加密密钥库、Top 10 厂商目录种子、`/v1/chat/completions` 流式/非流式、失败冷却与跨厂商降级、用量账本、可选的自定义 OpenAI 兼容端点（第三方/自建，默认关闭）、本地 docker-compose、真实上游冒烟脚本。
+> 当前版本 `0.1.0` 可运行：配置强校验、迁移、注册登录、信封加密密钥库、Top 10 厂商目录种子、`/v1/chat/completions` 流式/非流式、失败冷却与跨厂商降级、用量账本、平台 key 池与钱包计费（含缓存价）、模型广场、管理后台、可选的自定义 OpenAI 兼容端点（默认关闭）、本地 docker-compose、真实上游冒烟脚本。
 
 ## 架构
 
@@ -16,14 +17,14 @@ BYOK（Bring Your Own Key）免费模型聚合网关：用户带上自己在 Gro
                                       │
                                       ├─ 鉴权（token hash）→ 配额预占（RPM/RPD/TPM）
                                       ├─ 路由：auto / provider/model / model_key
-                                      ├─ 候选：BYOK 凭据优先 → 平台 key 池兜底（免费模型）
+                                      ├─ 候选：BYOK 凭据（仅 FREETOKEN_ALLOW_BYOK=true 时）→ 平台 key 池（platform_servable 模型：0 价免费 / 付费钱包计费）
                                       ├─ 解密凭据（KEK → 用户 DEK / 平台子密钥 → AES-256-GCM）
                                       ├─ 出站防护（域名 allowlist、DNS 校验、禁重定向）
                                       └─ 适配器（openai / gemini）→ 首字节前 429/5xx 冷却换候选
                                       
  浏览器 ── cookie ──▶ 127.0.0.1:8081  /api/* + 内嵌控制台
-                         注册登录 · 凭据 CRUD/探活 · 平台 token · 用量
-                         管理员：渠道 / 平台 key 池 / 模型 / 审计
+                         注册登录 · 平台 token · 模型广场 · 钱包/账单 · 用量（BYOK 开关打开时才有 Provider keys）
+                         管理员：渠道向导 / 平台 key 池 / 模型 / 分组 / 特殊折扣 / 用户 / 审计
                                       
                      PostgreSQL 17：users / sessions / user_deks / providers /
                      models / credentials / platform_keys / api_tokens /
@@ -94,10 +95,9 @@ freetoken version
 
 ## 使用流程
 
-1. 打开控制台 <http://127.0.0.1:8081>，注册账号（免费版 `free`：3 个凭据、1 个 token；更高档位见 `internal/plans`）。
-2. **Provider keys** → 添加你在 Groq / Cerebras / OpenRouter 等的 API Key。密钥入库前用 AES-256-GCM 加密，界面只显示末 4 位；可随时点 **Test** 探活。
-3. **API tokens** → 创建平台 token（`ft_` 开头，明文只显示一次，库里只存 SHA-256）。
-4. 用该 token 调用 `/v1`：
+1. 打开控制台 <http://127.0.0.1:8081>，注册账号（免费版 `free`：1 个 token；更高档位见 `internal/plans`）。
+2. 默认模式下直接进入 **API tokens** 创建平台 token（`ft_` 开头，明文只显示一次，库里只存 SHA-256），然后去 **模型广场 Models** 查看平台池当前提供的模型与折后价格。
+3. 用该 token 调用 `/v1`（可选模型来自平台池；免费模型 0 价，付费模型从钱包余额预扣/结算）：
 
 ```bash
 # 流式，auto 自动选路 + 失败降级
@@ -116,7 +116,9 @@ curl http://localhost:8080/v1/chat/completions \
 curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 ```
 
-响应头会带上 `X-Request-Id`、`X-Provider`、`X-Model`、`X-Fallback-Count`，便于排查实际命中的厂商与降级次数。
+> 自托管/开发场景如需允许用户自带厂商 key：设置 `FREETOKEN_ALLOW_BYOK=true`，控制台会重新出现 **Provider keys** 页面，BYOK 凭据优先于平台池；详见下文“用户 BYOK 开关”。
+
+响应头会带上 `X-Request-Id`、`X-Provider`、`X-Model`、`X-Fallback-Count`、`X-Route-Source`，便于排查实际命中的厂商、降级次数与路由来源。
 
 ## 真实上游冒烟（Groq / Cerebras / OpenRouter）
 
@@ -135,7 +137,7 @@ OPENROUTER_API_KEY=sk-or-... \
 
 ## 第三方 / 自建 OpenAI 兼容端点（默认关闭）
 
-设置 `FREETOKEN_ALLOW_CUSTOM_PROVIDERS=true` 后，用户可以在控制台 **Provider keys** 里选择 **Custom (OpenAI-compatible) — 第三方 / 自建**，填写名称、HTTPS base URL、API key 和模型列表（可点 **Fetch models** 自动请求 `GET {base_url}/models` 拉取，留空保存时也会自动拉取）：
+设置 `FREETOKEN_ALLOW_CUSTOM_PROVIDERS=true` **且** `FREETOKEN_ALLOW_BYOK=true` 后，用户可以在控制台 **Provider keys** 里选择 **Custom (OpenAI-compatible) — 第三方 / 自建**，填写名称、HTTPS base URL、API key 和模型列表（可点 **Fetch models** 自动请求 `GET {base_url}/models` 拉取，留空保存时也会自动拉取）：
 
 - 数据模型：每个端点一行 `user_endpoints`（`base_url`、`models` JSONB，按 `user_id` 隔离）；API key 仍是 `credentials` 表里的信封加密密文（`provider_id='custom'`，`endpoint_id` 外键指向端点，删除端点会级联删除凭据）。
 - 路由：模型 ID 为 `custom:<endpoint-id>/<model>`，`/v1/models` 只列出当前用户自己的端点模型；`auto` 会优先走官方免费厂商，官方不可用时才回退到自定义端点。
@@ -143,9 +145,20 @@ OPENROUTER_API_KEY=sk-or-... \
 - 关闭开关时：控制台不显示该选项，创建/发现/测试接口返回 403 `custom_providers_disabled`，已存在的自定义端点不再出现在 `/v1/models`，也不会被路由。
 - 风险提示：第三方中转或自建网关能看到明文 key 和全部请求/响应内容；免费层 ToS 通常禁止转手或代理。界面会明确标注“第三方/自建”，请只添加你信任的服务。
 
+## 用户 BYOK 开关（默认关闭）
+
+平台默认不允许普通用户自带厂商 key：`FREETOKEN_ALLOW_BYOK=false`（默认）时，用户只能创建平台 token（`POST /api/tokens` 生成 `ft_...`）并使用平台 key 池提供的 `platform_servable` 模型（0 价免费 / 付费钱包结算）。
+
+- 后端：`Gateway.SetBYOKEnabled` 关闭时忽略所有非自定义端点的用户凭据（即使库里已存在旧 BYOK 凭据也不参与路由），自定义端点也不参与路由；`/api/me`、`/api/summary` 的 `features.byok` 为 `false`；`POST /api/credentials`、`POST /api/endpoints`、`POST /api/endpoints/discover`、`POST /api/endpoints/{id}/test` 返回 403 `byok_disabled`；`/v1/models` 与 `/api/square` 不再输出 `byok` 来源，已存在的自定义端点也不在 `/v1/models` 列出（`GET /api/endpoints` 返回 `enabled:false`）。自定义端点还额外受 `FREETOKEN_ALLOW_CUSTOM_PROVIDERS` 控制。
+- 控制台：侧栏隐藏 **Provider keys** 导航，Overview/模型广场/账单文案改为平台模式，引导用户到 **API tokens** 生成 `ft_...`。
+- 自托管或需要保留 BYOK 的场景：设置 `FREETOKEN_ALLOW_BYOK=true` 即可恢复原有 BYOK 优先逻辑（e2e 测试环境也显式打开以覆盖该路径）。
+- 说明：`plans.Credentials` 仍保留为 BYOK 凭据上限，仅在开关打开时生效。
+
 ## 计费、钱包与模型广场（阶段 C）
 
-平台对 **平台 key 池（platform）中的付费模型** 计费；BYOK、自定义端点和 0 价免费模型完全不碰钱包。
+平台对 **平台 key 池（platform）中的 `platform_servable` 模型** 计费：四个价格全为 0 的免费模型不碰钱包；有任一非零价格的模型按实际用量从钱包预扣并结算。BYOK（仅 `FREETOKEN_ALLOW_BYOK=true` 时）与自定义端点完全不碰钱包。
+
+- **平台池资格解耦（迁移 0007）**：`models.platform_servable`（默认 `true`）单独控制模型能否走平台 key 池并被计费售卖，与 `is_free`（仅“免费层/展示”语义，用于模型广场标记）相互独立。管理员可在 **模型管理 Models** 的编辑表单里勾选/取消 **Platform-pool servable**，表格 **Tags** 列显示 `free`/`paid` 与 `pool`/`no pool`。因此第三方付费模型（`is_free=false` + `platform_servable=true` + 非零价格）可以通过平台池售卖并走钱包结算；也可把免费模型设为 `platform_servable=false` 使其不进平台池（`/v1/models`、`/api/square` 不出现，调用返回 400 `no_candidates`）。
 
 - **定价与折扣**：模型有四个原价字段：`price_input_micro` / `price_output_micro` / `price_cache_read_micro` / `price_cache_write_micro`（单位：微元 / 百万 tokens，1 元 = 1,000,000 微元；全为 0 表示不计费）。缓存价 `0` 表示“不单独设缓存价”，缓存 token 回退按输入价计费。折扣统一用倍率 `discount_bps`（1..10000，10000 = 1.0000 原价，8000 = 0.80）。解析优先级（命中即停，不叠乘）：**特殊折扣（用户 × 模型，未过期）> 分组折扣（分组启用）> 模型折扣 > 10000 原价**。实际费用 `cost = ceil((uncached×pin + cacheRead×pcacheRead + cacheWrite×pcacheWrite + out×pout) × bps / 10^10)` 微元，其中 `uncached = in − cacheRead − cacheWrite`（缓存 token 是输入 token 的子集，折扣作用于整个小计）。
 - **缓存 token 计量**：适配器把各协议的 prompt-cache 字段归一到 `upstream.Usage.CacheReadTokens` / `CacheWriteTokens`：OpenAI 兼容协议读 `usage.prompt_tokens_details.cached_tokens`（流式与一次性响应都解析；兼容 `prompt_cache_hit_tokens`），Gemini 读 `usageMetadata.cachedContentTokenCount` 并在转发的 OpenAI 形状 `usage` 里补回 `prompt_tokens_details.cached_tokens`；Anthropic 的 `cache_read_input_tokens` / `cache_creation_input_tokens` 待接入该协议适配器时沿用同一对字段。`usage_events` 记录 `cache_read_tokens` / `cache_write_tokens` 及价格快照 `cache_read_price_micro` / `cache_write_price_micro`。
@@ -175,8 +188,9 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 当前已实现（阶段 A + B + C）：
 
 - **渠道管理 Channels**：新建/编辑上游厂商（`id`、名称、协议 openai/anthropic/gemini、HTTPS base URL、docs/ToS 链接、ToS 状态、免费额度说明、启停）；保存后即时刷新出站域名白名单，新渠道立刻可被路由；禁用厂商立即从 `/v1/models` 与候选中移除。
+  - **新建渠道向导（3 步）**：① 填渠道信息与 API 地址 → `POST /api/admin/providers` 建渠道；② 录入平台 key（`POST /api/admin/providers/{id}/keys`，ToS forbidden 会被拒绝）；③ 点 **Fetch models from /models** 拉取上游模型（使用已保存的平台 key），勾选列表或直接在 **Manual model ids** 文本框手填（一行一个或逗号分隔），设置优先级/输入输出价/`is_free`/`platform_servable` 后批量创建模型。即使拉取失败也可只靠手工模型 id 完成接入。已有渠道仍可在下方 **Platform keys** 与 **Fetch models from upstream** 卡片中管理 key 与补拉模型。
 - **平台 key 池 Platform keys**：管理员为厂商录入平台持有的上游 key（独立加密域存储，界面只显示 `••••` 尾号）。用户没有某厂商的个人 key（或个人 key 触发限流）时，免费模型自动回落到平台池：`BYOK 永远优先 → 平台 key 轮询（最久未用优先）→ 失败冷却后切换`。平台流量同时受三层配额约束——key 自身按模型计的 RPM/RPD/TPM/TPD、用户套餐的平台配额（与个人 key 配额分开计）、以及 ToS 状态为 `forbidden` 的厂商拒绝入池。支持逐个 key 的探活（Test）、启停、改名与吊销；坏 key 会被自动标记 `invalid` 并剔除出轮询，池内剩余 key 继续服务。Overview 显示用户当日平台池用量；Usage 页每条请求标注 `byok` / `platform` 来源（响应头 `X-Route-Source`）。开关 `FREETOKEN_PLATFORM_POOL_ENABLED`（默认开启）可整体停用。
-- **模型管理 Models**：模型广场的数据源；按厂商/分组/关键词筛选，新增/编辑模型的显示名、能力（chat/tools/vision/embedding）、上下文、优先级、上游配额（RPM/RPD/TPM/TPD）、是否免费、启停、定价与折扣、所属分组（见上一节）；`Fetch models from upstream` 可用临时 key 或已登记的平台 key 拉取上游 `/models` 并逐个加入。
+- **模型管理 Models**：模型广场的数据源；按厂商/分组/关键词筛选，新增/编辑模型的显示名、能力（chat/tools/vision/embedding）、上下文、优先级、上游配额（RPM/RPD/TPM/TPD）、是否免费、**平台池可服务（Platform-pool servable）**、启停、定价与折扣、所属分组（见上一节）；`Fetch models from upstream` 可用临时 key 或已登记的平台 key 拉取上游 `/models` 并逐个加入。
 - **模型分组 Groups / 特殊折扣 Discounts / 用户管理 Users**：见上一节“计费、钱包与模型广场（阶段 C）”。
 - **审计日志 Audit**：最近 100 条管理员操作（`admin.provider.*` / `admin.model.*` / `admin.group.*` / `admin.discount.*` / `admin.user.*` 等）。
 - **种子不覆盖管理员编辑**：`providers` / `models` 新增 `origin` 与 `admin_locked`；管理员改过或新建的行在启动 seed 时保持原样，未改动的内置行仍随代码更新。
@@ -200,8 +214,9 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 | `FREETOKEN_MAX_BODY_BYTES` | `1048576` | `/v1` 请求体上限 |
 | `FREETOKEN_SEED_CATALOG` | `true` | 启动时 upsert 内置目录 |
 | `FREETOKEN_ALLOW_PRIVATE_EGRESS` | `false` | 仅开发环境可开启，生产环境开启会启动失败 |
-| `FREETOKEN_ALLOW_CUSTOM_PROVIDERS` | `false` | 是否允许用户添加自定义 OpenAI 兼容端点（第三方中转/自建网关），见下文 |
-| `FREETOKEN_PLATFORM_POOL_ENABLED` | `true` | 是否启用平台 key 池（免费模型在用户无个人 key 时回落平台 key），见"管理后台" |
+| `FREETOKEN_ALLOW_CUSTOM_PROVIDERS` | `false` | 是否允许用户添加自定义 OpenAI 兼容端点（第三方中转/自建网关），见下文；需要同时打开 `FREETOKEN_ALLOW_BYOK` |
+| `FREETOKEN_ALLOW_BYOK` | `false` | 是否允许用户自带上游厂商 key（BYOK）。默认关闭：普通用户不能添加 Provider keys / 自定义端点（`POST /api/credentials`、`/api/endpoints` 返回 403 `byok_disabled`，控制台隐藏 Provider keys 入口，`/v1/models`、`/api/square` 不出现 `byok` 来源），只能创建平台 token 使用平台池；设为 `true` 恢复 BYOK 优先路由 |
+| `FREETOKEN_PLATFORM_POOL_ENABLED` | `true` | 是否启用平台 key 池（`platform_servable` 模型由平台 key 提供服务），见"管理后台" |
 | `FREETOKEN_SIGNUP_BONUS_MICRO` | `0` | 新用户注册赠送的钱包金额（微元，1 元 = 1,000,000；范围 0–1,000,000,000,000，即最高 ¥1,000,000）；0 表示不赠送 |
 | `FREETOKEN_UPSTREAM_PROXY` | 空 | 上游调用走指定代理（`http://`、`https://`、`socks5://`、`socks5h://`）。用于本机或机房无法直连 Groq/Cerebras 等厂商的网络；设置后目标域名解析与 IP 校验由代理完成，厂商域名 allowlist、HTTPS 与禁重定向仍然生效 |
 | `FREETOKEN_TRUST_PROXY` | `false` | 是否信任 `X-Forwarded-For` |
@@ -249,7 +264,7 @@ go test ./... -timeout 8m
 ```
 
 - 纯单元测试：`config`、`vault`、`auth`、`upstream`、`egress`
-- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、凭据加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、凭据标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）。
+- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、凭据加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、凭据标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）、`TestPlatformServableDecoupled`（付费第三方模型 `is_free=false` + `platform_servable=true` 走平台池并被钱包结算、`platform_servable=false` 不可见/400 `no_candidates`、管理员 PATCH 切换持久化）、`TestBYOKDisabledByDefault`（BYOK 关闭时 403 `byok_disabled`、`features.byok=false`、旧 BYOK 凭据不参与路由、仅平台池可用）。
 - 首次运行 e2e 需要下载嵌入式 PostgreSQL 二进制，耗时约 1 分钟。
 
 ## 已知限制与路线图
