@@ -109,12 +109,18 @@ type UsageEvent struct {
 	ErrorCode     string     `json:"error_code,omitempty"`
 	RouteSource   string     `json:"route_source,omitempty"`
 	// Billing snapshot (platform-pool requests only; BYOK/custom cost zero).
-	ModelID          *int64    `json:"-"`
-	CostMicro        int64     `json:"cost_micro,omitempty"`
-	DiscountBps      int       `json:"discount_bps,omitempty"`
-	InputPriceMicro  int64     `json:"input_price_micro,omitempty"`
-	OutputPriceMicro int64     `json:"output_price_micro,omitempty"`
-	CreatedAt        time.Time `json:"created_at"`
+	ModelID          *int64 `json:"-"`
+	CostMicro        int64  `json:"cost_micro,omitempty"`
+	DiscountBps      int    `json:"discount_bps,omitempty"`
+	InputPriceMicro  int64  `json:"input_price_micro,omitempty"`
+	OutputPriceMicro int64  `json:"output_price_micro,omitempty"`
+	// Cache token accounting and price snapshot. CacheReadTokens is a subset
+	// of InputTokens; CacheWriteTokens is also counted inside InputTokens.
+	CacheReadTokens      int       `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens     int       `json:"cache_write_tokens,omitempty"`
+	CacheReadPriceMicro  int64     `json:"cache_read_price_micro,omitempty"`
+	CacheWritePriceMicro int64     `json:"cache_write_price_micro,omitempty"`
+	CreatedAt            time.Time `json:"created_at"`
 }
 
 // UsageSummary aggregates usage for a time window.
@@ -294,13 +300,13 @@ func (s *Store) UpdateProvider(ctx context.Context, p catalog.Provider) (catalog
 	return scanProvider(row)
 }
 
-const modelSelect = `select m.id, m.provider_id, m.model_key, m.display_name, m.capabilities, coalesce(m.context_window, 0), m.is_free, m.quota, m.quirks, m.priority, m.enabled, m.group_id, m.price_input_micro, m.price_output_micro, m.discount_bps, m.origin, m.admin_locked
+const modelSelect = `select m.id, m.provider_id, m.model_key, m.display_name, m.capabilities, coalesce(m.context_window, 0), m.is_free, m.quota, m.quirks, m.priority, m.enabled, m.group_id, m.price_input_micro, m.price_output_micro, m.price_cache_read_micro, m.price_cache_write_micro, m.discount_bps, m.origin, m.admin_locked
 	from models m join providers p on p.id = m.provider_id`
 
 func scanModel(row pgx.Row) (catalog.Model, error) {
 	var m catalog.Model
 	var caps, quota, quirks []byte
-	err := row.Scan(&m.ID, &m.ProviderID, &m.ModelKey, &m.DisplayName, &caps, &m.ContextWindow, &m.IsFree, &quota, &quirks, &m.Priority, &m.Enabled, &m.GroupID, &m.PriceInputMicro, &m.PriceOutputMicro, &m.DiscountBps, &m.Origin, &m.AdminLocked)
+	err := row.Scan(&m.ID, &m.ProviderID, &m.ModelKey, &m.DisplayName, &caps, &m.ContextWindow, &m.IsFree, &quota, &quirks, &m.Priority, &m.Enabled, &m.GroupID, &m.PriceInputMicro, &m.PriceOutputMicro, &m.PriceCacheReadMicro, &m.PriceCacheWriteMicro, &m.DiscountBps, &m.Origin, &m.AdminLocked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Model{}, ErrNotFound
 	}
@@ -416,15 +422,21 @@ func (s *Store) CreateModel(ctx context.Context, m catalog.Model) (catalog.Model
 	if m.PriceOutputMicro < 0 {
 		m.PriceOutputMicro = 0
 	}
+	if m.PriceCacheReadMicro < 0 {
+		m.PriceCacheReadMicro = 0
+	}
+	if m.PriceCacheWriteMicro < 0 {
+		m.PriceCacheWriteMicro = 0
+	}
 	caps, quota, quirks, err := marshalModelJSON(m)
 	if err != nil {
 		return catalog.Model{}, err
 	}
 	var id int64
-	err = s.pool.QueryRow(ctx, `insert into models (provider_id, model_key, display_name, capabilities, context_window, is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, discount_bps, origin, admin_locked)
-		values ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8::jsonb, $9, $10, $11, $12, $13, $14, 'admin', true)
+	err = s.pool.QueryRow(ctx, `insert into models (provider_id, model_key, display_name, capabilities, context_window, is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked)
+		values ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8::jsonb, $9, $10, $11, $12, $13, $14, $15, $16, 'admin', true)
 		returning id`,
-		m.ProviderID, m.ModelKey, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.DiscountBps).Scan(&id)
+		m.ProviderID, m.ModelKey, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps).Scan(&id)
 	if isUniqueViolation(err) {
 		return catalog.Model{}, ErrConflict
 	}
@@ -449,6 +461,12 @@ func (s *Store) UpdateModel(ctx context.Context, m catalog.Model) (catalog.Model
 	if m.PriceOutputMicro < 0 {
 		m.PriceOutputMicro = 0
 	}
+	if m.PriceCacheReadMicro < 0 {
+		m.PriceCacheReadMicro = 0
+	}
+	if m.PriceCacheWriteMicro < 0 {
+		m.PriceCacheWriteMicro = 0
+	}
 	caps, quota, quirks, err := marshalModelJSON(m)
 	if err != nil {
 		return catalog.Model{}, err
@@ -456,11 +474,12 @@ func (s *Store) UpdateModel(ctx context.Context, m catalog.Model) (catalog.Model
 	row := s.pool.QueryRow(ctx, `update models set
 			display_name = $2, capabilities = $3::jsonb, context_window = $4, is_free = $5,
 			quota = $6::jsonb, quirks = $7::jsonb, priority = $8, enabled = $9,
-			group_id = $10, price_input_micro = $11, price_output_micro = $12, discount_bps = $13,
+			group_id = $10, price_input_micro = $11, price_output_micro = $12,
+			price_cache_read_micro = $13, price_cache_write_micro = $14, discount_bps = $15,
 			admin_locked = true
 		where id = $1
-		returning id, provider_id, model_key, display_name, capabilities, coalesce(context_window, 0), is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, discount_bps, origin, admin_locked`,
-		m.ID, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.DiscountBps)
+		returning id, provider_id, model_key, display_name, capabilities, coalesce(context_window, 0), is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked`,
+		m.ID, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps)
 	out, err := scanModel(row)
 	if err != nil {
 		return catalog.Model{}, err
@@ -789,9 +808,9 @@ func (s *Store) AddOutputTokens(ctx context.Context, credentialID uuid.UUID, mod
 
 // InsertUsageEvent appends one usage record.
 func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) error {
-	_, err := s.pool.Exec(ctx, `insert into usage_events (user_id, api_token_id, credential_id, platform_key_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, error_code, route_source, model_id, cost_micro, discount_bps, input_price_micro, output_price_micro)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nullif($12, ''), nullif($13, ''), $14, $15, $16, $17, $18)`,
-		e.UserID, e.APITokenID, e.CredentialID, e.PlatformKeyID, e.ProviderID, e.ModelKey, e.RequestID, e.InputTokens, e.OutputTokens, e.LatencyMS, e.Status, e.ErrorCode, e.RouteSource, e.ModelID, e.CostMicro, e.DiscountBps, e.InputPriceMicro, e.OutputPriceMicro)
+	_, err := s.pool.Exec(ctx, `insert into usage_events (user_id, api_token_id, credential_id, platform_key_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, error_code, route_source, model_id, cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_tokens, cache_write_tokens, cache_read_price_micro, cache_write_price_micro)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nullif($12, ''), nullif($13, ''), $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
+		e.UserID, e.APITokenID, e.CredentialID, e.PlatformKeyID, e.ProviderID, e.ModelKey, e.RequestID, e.InputTokens, e.OutputTokens, e.LatencyMS, e.Status, e.ErrorCode, e.RouteSource, e.ModelID, e.CostMicro, e.DiscountBps, e.InputPriceMicro, e.OutputPriceMicro, e.CacheReadTokens, e.CacheWriteTokens, e.CacheReadPriceMicro, e.CacheWritePriceMicro)
 	return err
 }
 
@@ -801,7 +820,7 @@ func (s *Store) ListUsageEvents(ctx context.Context, userID int64, since time.Ti
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.pool.Query(ctx, `select id, user_id, api_token_id, credential_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, coalesce(error_code, ''), coalesce(route_source, ''), model_id, cost_micro, discount_bps, input_price_micro, output_price_micro, created_at
+	rows, err := s.pool.Query(ctx, `select id, user_id, api_token_id, credential_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, coalesce(error_code, ''), coalesce(route_source, ''), model_id, cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_tokens, cache_write_tokens, cache_read_price_micro, cache_write_price_micro, created_at
 		from usage_events where user_id = $1 and created_at >= $2 order by created_at desc limit $3`, userID, since, limit)
 	if err != nil {
 		return nil, err
@@ -810,7 +829,7 @@ func (s *Store) ListUsageEvents(ctx context.Context, userID int64, since time.Ti
 	var out []UsageEvent
 	for rows.Next() {
 		var e UsageEvent
-		if err := rows.Scan(&e.ID, &e.UserID, &e.APITokenID, &e.CredentialID, &e.ProviderID, &e.ModelKey, &e.RequestID, &e.InputTokens, &e.OutputTokens, &e.LatencyMS, &e.Status, &e.ErrorCode, &e.RouteSource, &e.ModelID, &e.CostMicro, &e.DiscountBps, &e.InputPriceMicro, &e.OutputPriceMicro, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.UserID, &e.APITokenID, &e.CredentialID, &e.ProviderID, &e.ModelKey, &e.RequestID, &e.InputTokens, &e.OutputTokens, &e.LatencyMS, &e.Status, &e.ErrorCode, &e.RouteSource, &e.ModelID, &e.CostMicro, &e.DiscountBps, &e.InputPriceMicro, &e.OutputPriceMicro, &e.CacheReadTokens, &e.CacheWriteTokens, &e.CacheReadPriceMicro, &e.CacheWritePriceMicro, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

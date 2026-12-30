@@ -30,13 +30,17 @@ type squareModel struct {
 }
 
 type squarePricing struct {
-	InputPriceMicro      int64  `json:"input_price_micro"`
-	OutputPriceMicro     int64  `json:"output_price_micro"`
-	EffectiveInputMicro  int64  `json:"effective_input_micro"`
-	EffectiveOutputMicro int64  `json:"effective_output_micro"`
-	DiscountBps          int    `json:"discount_bps"`
-	DiscountSource       string `json:"discount_source"`
-	Free                 bool   `json:"free"`
+	InputPriceMicro          int64  `json:"input_price_micro"`
+	OutputPriceMicro         int64  `json:"output_price_micro"`
+	CacheReadPriceMicro      int64  `json:"cache_read_price_micro"`
+	CacheWritePriceMicro     int64  `json:"cache_write_price_micro"`
+	EffectiveInputMicro      int64  `json:"effective_input_micro"`
+	EffectiveOutputMicro     int64  `json:"effective_output_micro"`
+	EffectiveCacheReadMicro  int64  `json:"effective_cache_read_micro"`
+	EffectiveCacheWriteMicro int64  `json:"effective_cache_write_micro"`
+	DiscountBps              int    `json:"discount_bps"`
+	DiscountSource           string `json:"discount_source"`
+	Free                     bool   `json:"free"`
 }
 
 // handleSquare returns the model square: every enabled model with the user's
@@ -155,13 +159,17 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 			GroupID:       m.GroupID,
 			Pricing:       pricing,
 			Effective: squarePricing{
-				InputPriceMicro:      pricing.InputPriceMicro,
-				OutputPriceMicro:     pricing.OutputPriceMicro,
-				EffectiveInputMicro:  pricing.EffectiveInputMicro(),
-				EffectiveOutputMicro: pricing.EffectiveOutputMicro(),
-				DiscountBps:          pricing.DiscountBps,
-				DiscountSource:       pricing.DiscountSource,
-				Free:                 pricing.Free(),
+				InputPriceMicro:          pricing.InputPriceMicro,
+				OutputPriceMicro:         pricing.OutputPriceMicro,
+				CacheReadPriceMicro:      pricing.CacheReadPriceMicro,
+				CacheWritePriceMicro:     pricing.CacheWritePriceMicro,
+				EffectiveInputMicro:      pricing.EffectiveInputMicro(),
+				EffectiveOutputMicro:     pricing.EffectiveOutputMicro(),
+				EffectiveCacheReadMicro:  pricing.EffectiveCacheReadMicro(),
+				EffectiveCacheWriteMicro: pricing.EffectiveCacheWriteMicro(),
+				DiscountBps:              pricing.DiscountBps,
+				DiscountSource:           pricing.DiscountSource,
+				Free:                     pricing.Free(),
 			},
 			Sources: sources,
 			Balance: balanceState,

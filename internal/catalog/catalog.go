@@ -60,6 +60,11 @@ type Model struct {
 	// pool serves this model free of charge.
 	PriceInputMicro  int64 `json:"price_input_micro,omitempty"`
 	PriceOutputMicro int64 `json:"price_output_micro,omitempty"`
+	// Cache prices (micro-CNY per million tokens) for prompt-cache reads and
+	// cache writes. Zero means "no separate cache price": cached tokens are
+	// billed at the input price.
+	PriceCacheReadMicro  int64 `json:"price_cache_read_micro,omitempty"`
+	PriceCacheWriteMicro int64 `json:"price_cache_write_micro,omitempty"`
 	// DiscountBps is the model-level discount: 10000 = 1.0000 (list price).
 	DiscountBps int `json:"discount_bps,omitempty"`
 	// Origin/AdminLocked mirror Provider: seeded rows are not overwritten once

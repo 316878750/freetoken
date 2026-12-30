@@ -113,6 +113,7 @@ func TestAdminBilling(t *testing.T) {
 	}
 	status, body = e.do(http.MethodPatch, e.console.URL+"/api/admin/models/"+itoa64(modelID), map[string]any{
 		"group_id": groupID, "price_input_micro": 2_000_000, "price_output_micro": 4_000_000,
+		"price_cache_read_micro": 500_000, "price_cache_write_micro": 2_500_000,
 	}, csrfHeader)
 	if status != http.StatusOK {
 		t.Fatalf("patch model pricing: %d %s", status, body)
@@ -121,9 +122,14 @@ func TestAdminBilling(t *testing.T) {
 	if int64(mm["price_input_micro"].(float64)) != 2_000_000 || int64(mm["group_id"].(float64)) != groupID {
 		t.Fatalf("model pricing not persisted: %v", mm)
 	}
+	if int64(mm["price_cache_read_micro"].(float64)) != 500_000 || int64(mm["price_cache_write_micro"].(float64)) != 2_500_000 {
+		t.Fatalf("cache pricing not persisted: %v", mm)
+	}
 	// Bad price / discount are rejected.
 	for _, bad := range []map[string]any{
 		{"price_input_micro": -1},
+		{"price_cache_read_micro": -1},
+		{"price_cache_write_micro": 100_000_000_000 + 1},
 		{"discount_bps": 0},
 		{"group_id": 999999},
 	} {

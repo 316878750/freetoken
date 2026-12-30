@@ -28,7 +28,7 @@ func TestOpenAIAdapterStreamPassThroughAndUsage(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n")
 		_, _ = io.WriteString(w, "data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n")
-		_, _ = io.WriteString(w, "data: {\"id\":\"x\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"id\":\"x\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n")
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	}))
 	defer srv.Close()
@@ -62,13 +62,16 @@ func TestOpenAIAdapterStreamPassThroughAndUsage(t *testing.T) {
 	if resp.Usage.PromptTokens != 5 || resp.Usage.CompletionTokens != 2 || resp.Usage.TotalTokens != 7 {
 		t.Fatalf("usage not captured: %+v", resp.Usage)
 	}
+	if resp.Usage.CacheReadTokens != 3 {
+		t.Fatalf("cache read tokens not captured: %+v", resp.Usage)
+	}
 }
 
 func TestOpenAIAdapterNonStreamAndHTTPError(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ok/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","model":"llama-test","choices":[{"index":0,"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`)
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","model":"llama-test","choices":[{"index":0,"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4,"prompt_tokens_details":{"cached_tokens":2}}}`)
 	})
 	mux.HandleFunc("/bad/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":{"message":"rate limited"}}`, http.StatusTooManyRequests)
@@ -93,6 +96,9 @@ func TestOpenAIAdapterNonStreamAndHTTPError(t *testing.T) {
 	}
 	if resp.Usage.TotalTokens != 4 || resp.UpstreamModel != "llama-test" {
 		t.Fatalf("unexpected response meta: %+v", resp)
+	}
+	if resp.Usage.CacheReadTokens != 2 {
+		t.Fatalf("cache read tokens not captured (non-stream): %+v", resp.Usage)
 	}
 
 	_, err = adapter.Chat(context.Background(), srv.Client(), Request{
@@ -120,7 +126,7 @@ func TestGeminiAdapterStreamConversion(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hel\"}],\"role\":\"model\"}}],\"modelVersion\":\"gemini-2.5-flash\"}\n\n")
-		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2,\"totalTokenCount\":6}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"lo\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2,\"totalTokenCount\":6,\"cachedContentTokenCount\":3}}\n\n")
 	}))
 	defer srv.Close()
 
@@ -168,6 +174,12 @@ func TestGeminiAdapterStreamConversion(t *testing.T) {
 	}
 	if resp.Usage.PromptTokens != 4 || resp.Usage.CompletionTokens != 2 || resp.Usage.TotalTokens != 6 {
 		t.Fatalf("usage not captured: %+v", resp.Usage)
+	}
+	if resp.Usage.CacheReadTokens != 3 {
+		t.Fatalf("gemini cache read tokens not captured: %+v", resp.Usage)
+	}
+	if !strings.Contains(out, `"prompt_tokens_details":{"cached_tokens":3}`) {
+		t.Fatalf("gemini stream usage missing cache details: %s", out)
 	}
 }
 

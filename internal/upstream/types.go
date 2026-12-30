@@ -18,17 +18,55 @@ import (
 var ErrUnsupported = errors.New("upstream: unsupported request feature")
 
 // Usage is token accounting extracted from an upstream response.
+//
+// PromptTokens is the total prompt token count and includes CacheReadTokens and
+// CacheWriteTokens (callers normalize provider payloads into this shape before
+// filling Usage). CacheReadTokens are prompt tokens served from the provider's
+// prompt cache; CacheWriteTokens are prompt tokens written into the cache.
 type Usage struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
 	TotalTokens      int `json:"total_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
 }
 
-// UsagePayload is the OpenAI wire shape.
+// PromptTokensDetails is the OpenAI nested prompt-cache breakdown.
+type PromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+}
+
+// UsagePayload is the OpenAI wire shape. CachedTokens is a subset of
+// PromptTokens; DeepSeek-compatible gateways report the same number as
+// prompt_cache_hit_tokens.
 type UsagePayload struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens        int                  `json:"prompt_tokens"`
+	CompletionTokens    int                  `json:"completion_tokens"`
+	TotalTokens         int                  `json:"total_tokens"`
+	PromptTokensDetails *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	PromptCacheHit      int                  `json:"prompt_cache_hit_tokens,omitempty"`
+}
+
+// cacheRead returns the number of prompt tokens served from the prompt cache.
+func (u *UsagePayload) cacheRead() int {
+	if u == nil {
+		return 0
+	}
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens > 0 {
+		return u.PromptTokensDetails.CachedTokens
+	}
+	return u.PromptCacheHit
+}
+
+// applyUsagePayload copies an OpenAI-shaped usage payload into Usage.
+func applyUsagePayload(u *Usage, p *UsagePayload) {
+	if u == nil || p == nil {
+		return
+	}
+	u.PromptTokens = p.PromptTokens
+	u.CompletionTokens = p.CompletionTokens
+	u.TotalTokens = p.TotalTokens
+	u.CacheReadTokens = p.cacheRead()
 }
 
 // HTTPError is a non-2xx response from an upstream provider.

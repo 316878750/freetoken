@@ -457,8 +457,10 @@ type modelPatch struct {
 	Enabled       *bool                 `json:"enabled"`
 	GroupID       *int64                `json:"group_id"`
 	// Price fields are micro-CNY per million tokens.
-	PriceInputMicro  *int64 `json:"price_input_micro"`
-	PriceOutputMicro *int64 `json:"price_output_micro"`
+	PriceInputMicro      *int64 `json:"price_input_micro"`
+	PriceOutputMicro     *int64 `json:"price_output_micro"`
+	PriceCacheReadMicro  *int64 `json:"price_cache_read_micro"`
+	PriceCacheWriteMicro *int64 `json:"price_cache_write_micro"`
 	// DiscountBps is the model-level discount (10000 = list price).
 	DiscountBps *int `json:"discount_bps"`
 }
@@ -468,7 +470,10 @@ const maxPriceMicro int64 = 100_000 * 1_000_000
 
 // validatePricing checks model price and discount bounds.
 func validatePricing(m catalog.Model) (code, msg string) {
-	if m.PriceInputMicro < 0 || m.PriceInputMicro > maxPriceMicro || m.PriceOutputMicro < 0 || m.PriceOutputMicro > maxPriceMicro {
+	if m.PriceInputMicro < 0 || m.PriceInputMicro > maxPriceMicro ||
+		m.PriceOutputMicro < 0 || m.PriceOutputMicro > maxPriceMicro ||
+		m.PriceCacheReadMicro < 0 || m.PriceCacheReadMicro > maxPriceMicro ||
+		m.PriceCacheWriteMicro < 0 || m.PriceCacheWriteMicro > maxPriceMicro {
 		return "invalid_price", "price per million tokens must be between 0 and 100000000000 micro-CNY (¥100,000)"
 	}
 	if m.DiscountBps < 1 || m.DiscountBps > 10000 {
@@ -503,19 +508,21 @@ func normalizeModel(m *catalog.Model) (code, msg string) {
 
 func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ProviderID       string                `json:"provider_id"`
-		ModelKey         string                `json:"model_key"`
-		DisplayName      string                `json:"display_name"`
-		Capabilities     *catalog.Capabilities `json:"capabilities"`
-		ContextWindow    *int                  `json:"context_window"`
-		IsFree           *bool                 `json:"is_free"`
-		Quota            *catalog.Quota        `json:"quota"`
-		Priority         *int                  `json:"priority"`
-		Enabled          *bool                 `json:"enabled"`
-		GroupID          *int64                `json:"group_id"`
-		PriceInputMicro  *int64                `json:"price_input_micro"`
-		PriceOutputMicro *int64                `json:"price_output_micro"`
-		DiscountBps      *int                  `json:"discount_bps"`
+		ProviderID           string                `json:"provider_id"`
+		ModelKey             string                `json:"model_key"`
+		DisplayName          string                `json:"display_name"`
+		Capabilities         *catalog.Capabilities `json:"capabilities"`
+		ContextWindow        *int                  `json:"context_window"`
+		IsFree               *bool                 `json:"is_free"`
+		Quota                *catalog.Quota        `json:"quota"`
+		Priority             *int                  `json:"priority"`
+		Enabled              *bool                 `json:"enabled"`
+		GroupID              *int64                `json:"group_id"`
+		PriceInputMicro      *int64                `json:"price_input_micro"`
+		PriceOutputMicro     *int64                `json:"price_output_micro"`
+		PriceCacheReadMicro  *int64                `json:"price_cache_read_micro"`
+		PriceCacheWriteMicro *int64                `json:"price_cache_write_micro"`
+		DiscountBps          *int                  `json:"discount_bps"`
 	}
 	if status, msg, err := httpx.DecodeJSON(w, r, &req, 16<<10); err != nil {
 		httpx.WriteError(w, status, "invalid_request", msg)
@@ -567,6 +574,12 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.PriceOutputMicro != nil {
 		m.PriceOutputMicro = *req.PriceOutputMicro
+	}
+	if req.PriceCacheReadMicro != nil {
+		m.PriceCacheReadMicro = *req.PriceCacheReadMicro
+	}
+	if req.PriceCacheWriteMicro != nil {
+		m.PriceCacheWriteMicro = *req.PriceCacheWriteMicro
 	}
 	m.DiscountBps = 10000
 	if req.DiscountBps != nil {
@@ -658,6 +671,12 @@ func (s *Server) handleAdminUpdateModel(w http.ResponseWriter, r *http.Request) 
 	}
 	if patch.PriceOutputMicro != nil {
 		existing.PriceOutputMicro = *patch.PriceOutputMicro
+	}
+	if patch.PriceCacheReadMicro != nil {
+		existing.PriceCacheReadMicro = *patch.PriceCacheReadMicro
+	}
+	if patch.PriceCacheWriteMicro != nil {
+		existing.PriceCacheWriteMicro = *patch.PriceCacheWriteMicro
 	}
 	if patch.DiscountBps != nil {
 		if *patch.DiscountBps < 1 || *patch.DiscountBps > 10000 {

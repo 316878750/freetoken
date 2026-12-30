@@ -79,7 +79,8 @@ func TestBillingPlatformModel(t *testing.T) {
 	}
 
 	// --- pricing: groq llama-3.3-70b priced at ¥2 in / ¥4 out per 1M ---------
-	res, err := e.pool.Exec(ctx, `update models set price_input_micro = 2000000, price_output_micro = 4000000
+	res, err := e.pool.Exec(ctx, `update models set price_input_micro = 2000000, price_output_micro = 4000000,
+		price_cache_read_micro = 500000, price_cache_write_micro = 0
 		where provider_id = 'groq' and model_key = 'llama-3.3-70b-versatile'`)
 	if err != nil || res.RowsAffected() != 1 {
 		t.Fatalf("set price: %v rows=%d", err, res.RowsAffected())
@@ -152,27 +153,33 @@ func TestBillingPlatformModel(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("billed chat: %d %s", status, body)
 	}
-	// mock usage: prompt 11, completion 4; price in=2e6, out=4e6, bps 8000
-	// cost = ceil((11*2e6 + 4*4e6) * 8000 / 1e10) = ceil(38e6*0.8/1e6)=ceil(30.4)=31
+	// mock usage: prompt 11 (6 served from the prompt cache), completion 4;
+	// price in=2e6, cacheRead=5e5, out=4e6, bps 8000.
+	// uncached = 11-6 = 5 → 5*2e6 = 10e6; cacheRead 6*5e5 = 3e6;
+	// out 4*4e6 = 16e6; subtotal 29e6 × 0.8 = 23.2e6 → ceil /1e6 = 24 micro.
 	var cost int64
 	var discount int
-	var inPrice, outPrice int64
-	if err := e.pool.QueryRow(ctx, `select cost_micro, discount_bps, input_price_micro, output_price_micro
+	var inPrice, outPrice, cacheReadPrice int64
+	var cacheReadTokens, cacheWriteTokens int
+	if err := e.pool.QueryRow(ctx, `select cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_price_micro, cache_read_tokens, cache_write_tokens
 		from usage_events where user_id = $1 and route_source = 'platform' and status = 'ok' order by created_at desc limit 1`, davUser.ID).
-		Scan(&cost, &discount, &inPrice, &outPrice); err != nil {
+		Scan(&cost, &discount, &inPrice, &outPrice, &cacheReadPrice, &cacheReadTokens, &cacheWriteTokens); err != nil {
 		t.Fatalf("load usage event: %v", err)
 	}
-	if cost != 31 {
-		t.Fatalf("cost_micro = %d, want 31", cost)
+	if cost != 24 {
+		t.Fatalf("cost_micro = %d, want 24", cost)
 	}
-	if discount != 8000 || inPrice != 2_000_000 || outPrice != 4_000_000 {
-		t.Fatalf("pricing snapshot = %d/%d/%d", discount, inPrice, outPrice)
+	if discount != 8000 || inPrice != 2_000_000 || outPrice != 4_000_000 || cacheReadPrice != 500_000 {
+		t.Fatalf("pricing snapshot = %d/%d/%d/%d", discount, inPrice, outPrice, cacheReadPrice)
+	}
+	if cacheReadTokens != 6 || cacheWriteTokens != 0 {
+		t.Fatalf("cache tokens = %d/%d, want 6/0", cacheReadTokens, cacheWriteTokens)
 	}
 	w, err := e.st.GetWallet(ctx, davUser.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w.BalanceMicro != 5_000_000-31 || w.TotalSpentMicro != 31 {
+	if w.BalanceMicro != 5_000_000-24 || w.TotalSpentMicro != 24 {
 		t.Fatalf("wallet after billed call = %+v", w)
 	}
 	ledger, err := e.st.ListWalletLedger(ctx, davUser.ID, 5)
@@ -181,7 +188,7 @@ func TestBillingPlatformModel(t *testing.T) {
 	}
 	foundConsume := false
 	for _, l := range ledger {
-		if l.Kind == "consume" && l.AmountMicro == -31 {
+		if l.Kind == "consume" && l.AmountMicro == -24 {
 			foundConsume = true
 		}
 	}
@@ -229,7 +236,7 @@ func TestBillingPlatformModel(t *testing.T) {
 		t.Fatalf("free model with zero balance: %d %s", status, body)
 	}
 	w, _ = e.st.GetWallet(ctx, davUser.ID)
-	if w.BalanceMicro != 0 || w.TotalSpentMicro != 31 {
+	if w.BalanceMicro != 0 || w.TotalSpentMicro != 24 {
 		t.Fatalf("free model changed wallet: %+v", w)
 	}
 
@@ -272,7 +279,7 @@ func TestBillingPlatformModel(t *testing.T) {
 	if !ok {
 		t.Fatalf("summary missing wallet block: %s", body)
 	}
-	if walletBlock["total_spent_micro"].(float64) != 31 {
-		t.Fatalf("summary wallet total_spent = %v, want 31", walletBlock["total_spent_micro"])
+	if walletBlock["total_spent_micro"].(float64) != 24 {
+		t.Fatalf("summary wallet total_spent = %v, want 24", walletBlock["total_spent_micro"])
 	}
 }

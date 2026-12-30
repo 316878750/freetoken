@@ -15,21 +15,54 @@ import (
 // effective discount after applying the priority chain: special discount
 // (user × model, unexpired) > group discount (enabled group) > model
 // discount > 10000 (list price).
+//
+// CacheReadPriceMicro / CacheWritePriceMicro price prompt-cache reads and
+// cache writes. Zero means "no separate cache price": those tokens are billed
+// at InputPriceMicro instead.
 type Pricing struct {
-	InputPriceMicro  int64  `json:"input_price_micro"`
-	OutputPriceMicro int64  `json:"output_price_micro"`
-	DiscountBps      int    `json:"discount_bps"`
-	DiscountSource   string `json:"discount_source"` // none | model | group | special
+	InputPriceMicro      int64  `json:"input_price_micro"`
+	OutputPriceMicro     int64  `json:"output_price_micro"`
+	CacheReadPriceMicro  int64  `json:"cache_read_price_micro"`
+	CacheWritePriceMicro int64  `json:"cache_write_price_micro"`
+	DiscountBps          int    `json:"discount_bps"`
+	DiscountSource       string `json:"discount_source"` // none | model | group | special
 }
 
 // DiscountSource is "none" when the list price applies.
-// Free reports whether both list prices are zero (no billing at all).
-func (p Pricing) Free() bool { return p.InputPriceMicro <= 0 && p.OutputPriceMicro <= 0 }
+// Free reports whether every list price is zero (no billing at all).
+func (p Pricing) Free() bool {
+	return p.InputPriceMicro <= 0 && p.OutputPriceMicro <= 0 && p.CacheReadPriceMicro <= 0 && p.CacheWritePriceMicro <= 0
+}
 
 // EffectiveInputMicro / EffectiveOutputMicro return the discounted per-million
 // price (rounded up to one micro-CNY), useful for display.
 func (p Pricing) EffectiveInputMicro() int64  { return applyBps(p.InputPriceMicro, p.DiscountBps) }
 func (p Pricing) EffectiveOutputMicro() int64 { return applyBps(p.OutputPriceMicro, p.DiscountBps) }
+
+// EffectiveCacheReadMicro / EffectiveCacheWriteMicro return the discounted
+// cache prices. When no separate cache price is configured they fall back to
+// the (discounted) input price, matching the billing formula.
+func (p Pricing) EffectiveCacheReadMicro() int64 {
+	return applyBps(p.cacheReadBase(), p.DiscountBps)
+}
+func (p Pricing) EffectiveCacheWriteMicro() int64 {
+	return applyBps(p.cacheWriteBase(), p.DiscountBps)
+}
+
+// cacheReadBase / cacheWriteBase resolve the undiscounted base price used for
+// cache tokens: the dedicated cache price when set, otherwise the input price.
+func (p Pricing) cacheReadBase() int64 {
+	if p.CacheReadPriceMicro > 0 {
+		return p.CacheReadPriceMicro
+	}
+	return p.InputPriceMicro
+}
+func (p Pricing) cacheWriteBase() int64 {
+	if p.CacheWritePriceMicro > 0 {
+		return p.CacheWritePriceMicro
+	}
+	return p.InputPriceMicro
+}
 
 func applyBps(priceMicro int64, bps int) int64 {
 	if priceMicro <= 0 {
@@ -68,10 +101,52 @@ func (p Pricing) HoldMicro(promptEstimate int64, maxTokens int) int64 {
 // cost = ceil((in*pin + out*pout) * bps / 10000 / 1e6). Big-number arithmetic
 // avoids int64 overflow for extreme inputs.
 func (p Pricing) CostMicro(inputTokens, outputTokens int64) int64 {
-	if p.InputPriceMicro <= 0 && p.OutputPriceMicro <= 0 {
+	return p.CostMicroWithCache(inputTokens, 0, 0, outputTokens)
+}
+
+// CostMicroWithCache prices a request that reports prompt-cache tokens.
+//
+// inputTokens is the total prompt token count and includes cacheReadTokens and
+// cacheWriteTokens (callers normalize usage to this shape). The uncached
+// remainder is billed at InputPriceMicro, cache reads at CacheReadPriceMicro
+// and cache writes at CacheWritePriceMicro; a zero cache price falls back to
+// InputPriceMicro. The whole subtotal is then multiplied by DiscountBps:
+//
+// cost = ceil((uncached*pin + cacheRead*pcacheRead + cacheWrite*pcacheWrite
+//   - out*pout) * bps / 10000 / 1e6)
+func (p Pricing) CostMicroWithCache(inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens int64) int64 {
+	if p.Free() {
 		return 0
 	}
-	num := new(big.Int).Mul(big.NewInt(inputTokens), big.NewInt(p.InputPriceMicro))
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
+	if cacheReadTokens < 0 {
+		cacheReadTokens = 0
+	}
+	if cacheWriteTokens < 0 {
+		cacheWriteTokens = 0
+	}
+	// Cache tokens are a subset of the prompt: clamp so they can never be
+	// billed twice or exceed the reported prompt size.
+	if cacheReadTokens > inputTokens {
+		cacheReadTokens = inputTokens
+	}
+	if cacheReadTokens+cacheWriteTokens > inputTokens {
+		cacheWriteTokens = inputTokens - cacheReadTokens
+	}
+	uncached := inputTokens - cacheReadTokens - cacheWriteTokens
+
+	num := new(big.Int).Mul(big.NewInt(uncached), big.NewInt(p.InputPriceMicro))
+	if cacheReadTokens > 0 {
+		num.Add(num, new(big.Int).Mul(big.NewInt(cacheReadTokens), big.NewInt(p.cacheReadBase())))
+	}
+	if cacheWriteTokens > 0 {
+		num.Add(num, new(big.Int).Mul(big.NewInt(cacheWriteTokens), big.NewInt(p.cacheWriteBase())))
+	}
 	outPart := new(big.Int).Mul(big.NewInt(outputTokens), big.NewInt(p.OutputPriceMicro))
 	num.Add(num, outPart)
 	num.Mul(num, big.NewInt(int64(p.DiscountBps)))
@@ -168,14 +243,15 @@ func (s *Store) DeleteUserModelDiscount(ctx context.Context, userID, modelID int
 // ResolvePricing computes the effective price for one user × one model using
 // the discount priority chain (§1.2 of the plan): special > group > model.
 func (s *Store) ResolvePricing(ctx context.Context, userID int64, modelID int64) (Pricing, error) {
-	var in, out int64
+	var in, out, cacheRead, cacheWrite int64
 	var modelBps, groupBps *int
 	var groupEnabled *bool
-	err := s.pool.QueryRow(ctx, `select m.price_input_micro, m.price_output_micro, m.discount_bps, m.group_id,
+	err := s.pool.QueryRow(ctx, `select m.price_input_micro, m.price_output_micro,
+			m.price_cache_read_micro, m.price_cache_write_micro, m.discount_bps, m.group_id,
 			g.discount_bps, g.enabled
 		from models m left join model_groups g on g.id = m.group_id
 		where m.id = $1`, modelID).
-		Scan(&in, &out, &modelBps, new(*int64), &groupBps, &groupEnabled)
+		Scan(&in, &out, &cacheRead, &cacheWrite, &modelBps, new(*int64), &groupBps, &groupEnabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Pricing{}, ErrNotFound
 	}
@@ -183,7 +259,14 @@ func (s *Store) ResolvePricing(ctx context.Context, userID int64, modelID int64)
 		return Pricing{}, err
 	}
 
-	p := Pricing{InputPriceMicro: in, OutputPriceMicro: out, DiscountBps: 10000, DiscountSource: "none"}
+	p := Pricing{
+		InputPriceMicro:      in,
+		OutputPriceMicro:     out,
+		CacheReadPriceMicro:  cacheRead,
+		CacheWritePriceMicro: cacheWrite,
+		DiscountBps:          10000,
+		DiscountSource:       "none",
+	}
 	// Override chain (§1.2): later rules replace earlier ones. A rule counts as
 	// set only when its bps differs from the neutral 10000.
 	if modelBps != nil && *modelBps != 10000 {

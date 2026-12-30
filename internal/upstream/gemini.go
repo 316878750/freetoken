@@ -207,9 +207,10 @@ func contentText(raw json.RawMessage) (string, error) {
 }
 
 type geminiUsage struct {
-	PromptTokenCount     int `json:"promptTokenCount"`
-	CandidatesTokenCount int `json:"candidatesTokenCount"`
-	TotalTokenCount      int `json:"totalTokenCount"`
+	PromptTokenCount        int `json:"promptTokenCount"`
+	CandidatesTokenCount    int `json:"candidatesTokenCount"`
+	TotalTokenCount         int `json:"totalTokenCount"`
+	CachedContentTokenCount int `json:"cachedContentTokenCount"`
 }
 
 type geminiResponse struct {
@@ -233,9 +234,24 @@ func applyGeminiUsage(u *Usage, m *geminiUsage) {
 	u.PromptTokens = m.PromptTokenCount
 	u.CompletionTokens = m.CandidatesTokenCount
 	u.TotalTokens = m.TotalTokenCount
+	u.CacheReadTokens = m.CachedContentTokenCount
 	if u.TotalTokens == 0 {
 		u.TotalTokens = u.PromptTokens + u.CompletionTokens
 	}
+}
+
+// openAIUsageMap renders Usage in the OpenAI wire shape, including the
+// prompt_tokens_details.cached_tokens breakdown when cache reads were reported.
+func openAIUsageMap(u *Usage) map[string]any {
+	m := map[string]any{
+		"prompt_tokens":     u.PromptTokens,
+		"completion_tokens": u.CompletionTokens,
+		"total_tokens":      u.TotalTokens,
+	}
+	if u.CacheReadTokens > 0 {
+		m["prompt_tokens_details"] = map[string]any{"cached_tokens": u.CacheReadTokens}
+	}
+	return m
 }
 
 func mapFinishReason(r string) string {
@@ -272,11 +288,7 @@ func geminiToOpenAICompletion(gr *geminiResponse, modelKey string, usage *Usage)
 			"message":       map[string]any{"role": "assistant", "content": text.String()},
 			"finish_reason": finish,
 		}},
-		"usage": map[string]any{
-			"prompt_tokens":     usage.PromptTokens,
-			"completion_tokens": usage.CompletionTokens,
-			"total_tokens":      usage.TotalTokens,
-		},
+		"usage": openAIUsageMap(usage),
 	}
 	return json.Marshal(out)
 }
@@ -380,11 +392,7 @@ func (s *geminiStream) appendChunk(gr *geminiResponse) {
 		"choices": []any{choice},
 	}
 	if gr.UsageMetadata != nil {
-		chunk["usage"] = map[string]any{
-			"prompt_tokens":     s.usage.PromptTokens,
-			"completion_tokens": s.usage.CompletionTokens,
-			"total_tokens":      s.usage.TotalTokens,
-		}
+		chunk["usage"] = openAIUsageMap(s.usage)
 	}
 	raw, err := json.Marshal(chunk)
 	if err != nil {

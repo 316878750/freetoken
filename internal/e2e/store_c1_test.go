@@ -52,6 +52,8 @@ func TestStorePricingBilling(t *testing.T) {
 	groqModel.GroupID = &[]int64{g1.ID}[0]
 	groqModel.PriceInputMicro = 1000 // ¥0.001 / 1M input tokens
 	groqModel.PriceOutputMicro = 2000
+	groqModel.PriceCacheReadMicro = 100
+	groqModel.PriceCacheWriteMicro = 500
 	groqModel.DiscountBps = 5000 // model-level 0.50
 	groqModel.AdminLocked = true
 	if _, err := e.st.UpdateModel(ctx, groqModel); err != nil {
@@ -122,6 +124,43 @@ func TestStorePricingBilling(t *testing.T) {
 	}
 	if got := pricing.CostMicro(0, 0); got != 0 {
 		t.Fatalf("CostMicro(0,0) = %d", got)
+	}
+	// --- cache pricing --------------------------------------------------------------
+	// pricing: in=1000, out=2000, cacheRead=100, cacheWrite=500, bps=3000 (special).
+	// Input 1_000_000 prompt tokens with 400_000 cache reads and 100_000 cache
+	// writes → uncached 500_000 × 1000 + cacheRead 400_000 × 100 + cacheWrite
+	// 100_000 × 500 + out 500_000 × 2000 = 500e6 + 40e6 + 50e6 + 1000e6 = 1590e6
+	// raw; × 0.3 = 477e6 → /1e6 = 477 micro.
+	if got := pricing.CostMicroWithCache(1_000_000, 400_000, 100_000, 500_000); got != 477 {
+		t.Fatalf("CostMicroWithCache = %d, want 477", got)
+	}
+	// Zero cache prices fall back to the input price: with no separate cache
+	// price the cost equals CostMicro(input, output).
+	fallback := store.Pricing{InputPriceMicro: 1000, OutputPriceMicro: 2000, DiscountBps: 10000}
+	if got, want := fallback.CostMicroWithCache(1_000_000, 400_000, 100_000, 500_000), fallback.CostMicro(1_000_000, 500_000); got != want || got != 2000 {
+		t.Fatalf("cache fallback = %d, want %d (CostMicro=%d)", got, want, fallback.CostMicro(1_000_000, 500_000))
+	}
+	// Cache tokens can never exceed the prompt: clamping keeps the cost equal
+	// to pricing the whole prompt as uncached.
+	clamped := pricing.CostMicroWithCache(1_000_000, 2_000_000, 2_000_000, 0)
+	if clamped <= 0 || clamped > pricing.CostMicroWithCache(1_000_000, 1_000_000, 0, 0) {
+		t.Fatalf("clamped cache cost = %d", clamped)
+	}
+	// Effective cache prices follow the same discount and fallback rules.
+	if pricing.EffectiveCacheReadMicro() != 30 || pricing.EffectiveCacheWriteMicro() != 150 {
+		t.Fatalf("effective cache = %d/%d, want 30/150", pricing.EffectiveCacheReadMicro(), pricing.EffectiveCacheWriteMicro())
+	}
+	if pricingEve.EffectiveCacheReadMicro() != 80 || pricingEve.EffectiveCacheWriteMicro() != 400 {
+		t.Fatalf("eve effective cache = %d/%d, want 80/400", pricingEve.EffectiveCacheReadMicro(), pricingEve.EffectiveCacheWriteMicro())
+	}
+	// A model with cache-only prices is not free.
+	cacheOnly := store.Pricing{CacheReadPriceMicro: 100, DiscountBps: 10000}
+	if cacheOnly.Free() {
+		t.Fatal("cache-only pricing must not be reported as free")
+	}
+	// ResolvePricing surfaces the persisted cache prices.
+	if pricing.CacheReadPriceMicro != 100 || pricing.CacheWritePriceMicro != 500 {
+		t.Fatalf("resolved cache prices = %+v", pricing)
 	}
 
 	// --- wallet: recharge / hold / settle ------------------------------------------

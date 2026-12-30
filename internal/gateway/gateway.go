@@ -644,6 +644,20 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 	if usage.TotalTokens == 0 {
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
+	// Cache tokens are a subset of the prompt; clamp defensively so the ledger
+	// never records more cache tokens than prompt tokens.
+	if usage.CacheReadTokens < 0 {
+		usage.CacheReadTokens = 0
+	}
+	if usage.CacheWriteTokens < 0 {
+		usage.CacheWriteTokens = 0
+	}
+	if usage.CacheReadTokens > usage.PromptTokens {
+		usage.CacheReadTokens = usage.PromptTokens
+	}
+	if usage.CacheReadTokens+usage.CacheWriteTokens > usage.PromptTokens {
+		usage.CacheWriteTokens = usage.PromptTokens - usage.CacheReadTokens
+	}
 	bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -667,15 +681,18 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 	var costMicro int64
 	discountBps := 10000
 	var modelIDPtr *int64
-	var inPrice, outPrice int64
+	var inPrice, outPrice, cacheReadPrice, cacheWritePrice int64
 	if o.PlatformKeyID != nil {
 		modelID := o.Candidate.Model.ID
 		modelIDPtr = &modelID
 		discountBps = o.Pricing.DiscountBps
 		inPrice = o.Pricing.InputPriceMicro
 		outPrice = o.Pricing.OutputPriceMicro
+		cacheReadPrice = o.Pricing.CacheReadPriceMicro
+		cacheWritePrice = o.Pricing.CacheWritePriceMicro
 		if !o.Pricing.Free() {
-			costMicro = o.Pricing.CostMicro(int64(usage.PromptTokens), int64(usage.CompletionTokens))
+			costMicro = o.Pricing.CostMicroWithCache(
+				int64(usage.PromptTokens), int64(usage.CacheReadTokens), int64(usage.CacheWriteTokens), int64(usage.CompletionTokens))
 			if o.WalletHeld {
 				if status != "ok" && !hadUsage {
 					// Upstream failed or the client went away before any usage
@@ -693,24 +710,28 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 
 	tokenID := token.ID
 	_ = g.store.InsertUsageEvent(bg, store.UsageEvent{
-		UserID:           user.ID,
-		APITokenID:       &tokenID,
-		CredentialID:     credIDPtr,
-		PlatformKeyID:    o.PlatformKeyID,
-		ProviderID:       o.Candidate.Provider.ID,
-		ModelKey:         modelKey,
-		RequestID:        o.RequestID,
-		InputTokens:      usage.PromptTokens,
-		OutputTokens:     usage.CompletionTokens,
-		LatencyMS:        int(g.now().Sub(o.Started).Milliseconds()),
-		Status:           status,
-		ErrorCode:        errCode,
-		RouteSource:      o.Source,
-		ModelID:          modelIDPtr,
-		CostMicro:        costMicro,
-		DiscountBps:      discountBps,
-		InputPriceMicro:  inPrice,
-		OutputPriceMicro: outPrice,
+		UserID:               user.ID,
+		APITokenID:           &tokenID,
+		CredentialID:         credIDPtr,
+		PlatformKeyID:        o.PlatformKeyID,
+		ProviderID:           o.Candidate.Provider.ID,
+		ModelKey:             modelKey,
+		RequestID:            o.RequestID,
+		InputTokens:          usage.PromptTokens,
+		OutputTokens:         usage.CompletionTokens,
+		LatencyMS:            int(g.now().Sub(o.Started).Milliseconds()),
+		Status:               status,
+		ErrorCode:            errCode,
+		RouteSource:          o.Source,
+		ModelID:              modelIDPtr,
+		CostMicro:            costMicro,
+		DiscountBps:          discountBps,
+		InputPriceMicro:      inPrice,
+		OutputPriceMicro:     outPrice,
+		CacheReadTokens:      usage.CacheReadTokens,
+		CacheWriteTokens:     usage.CacheWriteTokens,
+		CacheReadPriceMicro:  cacheReadPrice,
+		CacheWritePriceMicro: cacheWritePrice,
 	})
 }
 

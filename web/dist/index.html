@@ -585,8 +585,13 @@
       var eff = m.effective || {};
       if (eff.free) return el("span", { class: "inline-ok", text: "Free" });
       var src = discountSourceBadge(eff.discount_source);
+      var hasCache = (eff.cache_read_price_micro || 0) > 0 || (eff.cache_write_price_micro || 0) > 0;
+      var cacheLine = hasCache
+        ? el("div", { class: "muted mono", style: "font-size:11px", text: "cache " + fmtPrice(eff.effective_cache_read_micro) + " R · " + fmtPrice(eff.effective_cache_write_micro) + " W" })
+        : el("div", { class: "muted mono", style: "font-size:11px", text: "cache = input" });
       return el("div", null,
         el("div", { class: "mono", text: fmtPrice(eff.effective_input_micro) + " in · " + fmtPrice(eff.effective_output_micro) + " out" }),
+        cacheLine,
         el("div", { class: "muted mono", style: "font-size:11px", text: "list " + fmtPrice(eff.input_price_micro) + " / " + fmtPrice(eff.output_price_micro) }),
         el("div", { style: "margin-top:2px" }, src, el("span", { class: "muted mono", style: "font-size:11px", text: " " + bpsToRate(eff.discount_bps) + (eff.discount_source && eff.discount_source !== "none" ? " ×" : "") }))
       );
@@ -987,7 +992,7 @@
       events.length ? el("div", { class: "table-wrap" }, el("table", null,
         el("thead", null, el("tr", null,
           el("th", { text: "Time" }), el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Status" }), el("th", { text: "Route" }),
-          el("th", { text: "In" }), el("th", { text: "Out" }), el("th", { text: "Latency" }), el("th", { text: "Cost" })
+          el("th", { text: "In" }), el("th", { text: "Cache hit" }), el("th", { text: "Out" }), el("th", { text: "Latency" }), el("th", { text: "Cost" })
         )),
         el("tbody", null, rows)
       )) : el("div", { class: "empty", text: "No requests recorded yet." })
@@ -1342,6 +1347,8 @@
     // Pricing: shown and entered in CNY per million tokens; stored as micro-CNY.
     var priceIn = el("input", { type: "text", placeholder: "e.g. 2.00", value: editing ? fmtPriceInput(editing.price_input_micro) : "", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
     var priceOut = el("input", { type: "text", placeholder: "e.g. 4.00", value: editing ? fmtPriceInput(editing.price_output_micro) : "", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
+    var priceCacheRead = el("input", { type: "text", placeholder: "e.g. 0.50 (0 = input price)", value: editing ? fmtPriceInput(editing.price_cache_read_micro) : "", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
+    var priceCacheWrite = el("input", { type: "text", placeholder: "e.g. 2.50 (0 = input price)", value: editing ? fmtPriceInput(editing.price_cache_write_micro) : "", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
     var rateIn = el("input", { type: "text", placeholder: "1.0000 = list, 0.80 = 8折", value: editing ? bpsToRate(editing.discount_bps) : "1", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
     var groupSel = el("select", null, adminGroupOptions(editing && editing.group_id ? editing.group_id : ""));
     var caps = editing && editing.capabilities ? editing.capabilities : { chat: true, tools: false, vision: false, embedding: false };
@@ -1361,7 +1368,9 @@
         ev.preventDefault();
         var pinMicro = parseYuanToMicro(priceIn.value);
         var poutMicro = parseYuanToMicro(priceOut.value);
-        if (pinMicro === null || poutMicro === null) { toast("Price must be a non-negative number with up to 6 decimals (CNY per 1M tokens)", true); return; }
+        var pcacheReadMicro = parseYuanToMicro(priceCacheRead.value);
+        var pcacheWriteMicro = parseYuanToMicro(priceCacheWrite.value);
+        if (pinMicro === null || poutMicro === null || pcacheReadMicro === null || pcacheWriteMicro === null) { toast("Price must be a non-negative number with up to 6 decimals (CNY per 1M tokens)", true); return; }
         var bps = parseRateToBps(rateIn.value);
         if (bps === null) { toast("Discount must be between 0.0001 and 1.0000 (e.g. 0.80), up to 4 decimals", true); return; }
         saveBtn.disabled = true;
@@ -1377,6 +1386,8 @@
             group_id: groupSel.value ? Number(groupSel.value) : 0,
             price_input_micro: pinMicro,
             price_output_micro: poutMicro,
+            price_cache_read_micro: pcacheReadMicro,
+            price_cache_write_micro: pcacheWriteMicro,
             discount_bps: bps
           };
           if (editing) {
@@ -1410,10 +1421,14 @@
       el("div", { class: "form-grid", style: "margin-top:10px" },
         fieldWrap("Price input (CNY / 1M tokens)", priceIn),
         fieldWrap("Price output (CNY / 1M tokens)", priceOut),
+        fieldWrap("Cache read price (CNY / 1M)", priceCacheRead),
+        fieldWrap("Cache write price (CNY / 1M)", priceCacheWrite)
+      ),
+      el("div", { class: "form-grid", style: "margin-top:10px" },
         fieldWrap("Discount (1 = list, 0.80 = 8折)", rateIn),
         fieldWrap("Model group", groupSel)
       ),
-      el("p", { class: "muted", style: "margin:8px 0 0;font-size:12px", text: "Set both prices to 0 for an unbilled model. Effective discount priority: special discount > group discount (if enabled) > model discount > list price. Group and special discounts override the model-level value without multiplying." }),
+      el("p", { class: "muted", style: "margin:8px 0 0;font-size:12px", text: "Set all prices to 0 for an unbilled model. Cache prices: 0 means no separate cache price — cached tokens fall back to the input price (e.g. a prompt-cache read costs the same as a fresh input token). Discount applies to the whole subtotal. Effective discount priority: special discount > group discount (if enabled) > model discount > list price. Group and special discounts override the model-level value without multiplying." }),
       el("div", { class: "row", style: "margin-top:12px;align-items:center" },
         el("div", { class: "checks" }, chatCb.wrap, toolsCb.wrap, visionCb.wrap, embedCb.wrap, freeCb.wrap, enabledCb.wrap),
         el("div", { style: "flex:1" }),
@@ -1463,10 +1478,15 @@
       });
       var bps = m.discount_bps || 10000;
       var pIn = m.price_input_micro || 0, pOut = m.price_output_micro || 0;
-      var priced = pIn > 0 || pOut > 0;
+      var pCR = m.price_cache_read_micro || 0, pCW = m.price_cache_write_micro || 0;
+      var priced = pIn > 0 || pOut > 0 || pCR > 0 || pCW > 0;
+      var cacheLine = (pCR > 0 || pCW > 0)
+        ? el("div", { class: "muted mono", style: "font-size:11px", text: "cache R " + fmtPrice(pCR) + " · W " + fmtPrice(pCW) })
+        : el("div", { class: "muted mono", style: "font-size:11px", text: "cache = input" });
       var priceCell = priced
         ? el("div", null,
             el("div", { class: "mono", style: "font-size:11px", text: fmtPrice(pIn) + " in · " + fmtPrice(pOut) + " out" }),
+            cacheLine,
             el("div", { class: "muted mono", style: "font-size:11px", text: "list price" }))
         : el("span", { class: "muted", text: "Free / 0" });
       var rateCell = bps === 10000 ? el("span", { class: "muted", text: "1 (list)" }) : el("span", { class: "mono", text: bpsToRate(bps) });
@@ -1886,6 +1906,7 @@
         el("td", null, badge(e.status, kind)),
         el("td", null, route),
         el("td", { class: "mono", text: String(e.input_tokens) }),
+        el("td", { class: "mono", text: e.cache_read_tokens ? String(e.cache_read_tokens) : "—" }),
         el("td", { class: "mono", text: String(e.output_tokens) }),
         el("td", { class: "mono", text: e.cost_micro ? fmtYuan(e.cost_micro) : "—" })
       );
@@ -1893,7 +1914,7 @@
     wrap.appendChild(el("div", { class: "divider" }));
     wrap.appendChild(el("h2", { text: "Recent usage events (" + events.length + ")" }));
     wrap.appendChild(events.length ? el("div", { class: "table-wrap" }, el("table", null,
-      el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Status" }), el("th", { text: "Route" }), el("th", { text: "In" }), el("th", { text: "Out" }), el("th", { text: "Cost" }))),
+      el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Status" }), el("th", { text: "Route" }), el("th", { text: "In" }), el("th", { text: "Cache hit" }), el("th", { text: "Out" }), el("th", { text: "Cost" }))),
       el("tbody", null, uRows)
     )) : el("div", { class: "empty", text: "No usage events in the last 30 days." }));
 

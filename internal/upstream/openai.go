@@ -86,11 +86,7 @@ func (a *OpenAIAdapter) Chat(ctx context.Context, client *http.Client, req Reque
 		Usage *UsagePayload `json:"usage"`
 	}
 	if err := json.Unmarshal(data, &parsed); err == nil {
-		if parsed.Usage != nil {
-			usage.PromptTokens = parsed.Usage.PromptTokens
-			usage.CompletionTokens = parsed.Usage.CompletionTokens
-			usage.TotalTokens = parsed.Usage.TotalTokens
-		}
+		applyUsagePayload(usage, parsed.Usage)
 	}
 	return &Response{
 		StatusCode:    resp.StatusCode,
@@ -171,9 +167,7 @@ func (s *openAIStream) observe(line []byte) {
 		return
 	}
 	if chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0) {
-		s.usage.PromptTokens = chunk.Usage.PromptTokens
-		s.usage.CompletionTokens = chunk.Usage.CompletionTokens
-		s.usage.TotalTokens = chunk.Usage.TotalTokens
+		applyUsagePayload(s.usage, chunk.Usage)
 	}
 	for _, c := range chunk.Choices {
 		s.runes += utf8.RuneCountInString(c.Delta.Content) + utf8.RuneCountInString(c.Delta.ReasoningContent)

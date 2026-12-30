@@ -158,7 +158,10 @@ func mockUpstream(t *testing.T) *httptest.Server {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id": "chatcmpl-mock", "object": "chat.completion", "created": 1, "model": model,
 				"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": content}, "finish_reason": "stop"}},
-				"usage":   map[string]any{"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15},
+				"usage": map[string]any{
+					"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15,
+					"prompt_tokens_details": map[string]any{"cached_tokens": 6},
+				},
 			})
 			return
 		}
@@ -166,7 +169,7 @@ func mockUpstream(t *testing.T) *httptest.Server {
 		flusher, _ := w.(http.Flusher)
 		chunks := []string{
 			fmt.Sprintf(`{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1,"model":%q,"choices":[{"index":0,"delta":{"role":"assistant","content":%q},"finish_reason":null}]}`, model, content),
-			fmt.Sprintf(`{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1,"model":%q,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}`, model),
+			fmt.Sprintf(`{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1,"model":%q,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":6}}}`, model),
 		}
 		for _, c := range chunks {
 			_, _ = io.WriteString(w, "data: "+c+"\n\n")

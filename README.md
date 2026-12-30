@@ -147,21 +147,22 @@ OPENROUTER_API_KEY=sk-or-... \
 
 平台对 **平台 key 池（platform）中的付费模型** 计费；BYOK、自定义端点和 0 价免费模型完全不碰钱包。
 
-- **定价与折扣**：模型有两个原价字段 `price_input_micro` / `price_output_micro`（单位：微元 / 百万 tokens，1 元 = 1,000,000 微元；两个都为 0 表示不计费）；折扣统一用倍率 `discount_bps`（1..10000，10000 = 1.0000 原价，8000 = 0.80）。解析优先级（命中即停，不叠乘）：**特殊折扣（用户 × 模型，未过期）> 分组折扣（分组启用）> 模型折扣 > 10000 原价**。实际费用 `cost = ceil((in×pin + out×pout) × bps / 10^10)` 微元。
+- **定价与折扣**：模型有四个原价字段：`price_input_micro` / `price_output_micro` / `price_cache_read_micro` / `price_cache_write_micro`（单位：微元 / 百万 tokens，1 元 = 1,000,000 微元；全为 0 表示不计费）。缓存价 `0` 表示“不单独设缓存价”，缓存 token 回退按输入价计费。折扣统一用倍率 `discount_bps`（1..10000，10000 = 1.0000 原价，8000 = 0.80）。解析优先级（命中即停，不叠乘）：**特殊折扣（用户 × 模型，未过期）> 分组折扣（分组启用）> 模型折扣 > 10000 原价**。实际费用 `cost = ceil((uncached×pin + cacheRead×pcacheRead + cacheWrite×pcacheWrite + out×pout) × bps / 10^10)` 微元，其中 `uncached = in − cacheRead − cacheWrite`（缓存 token 是输入 token 的子集，折扣作用于整个小计）。
+- **缓存 token 计量**：适配器把各协议的 prompt-cache 字段归一到 `upstream.Usage.CacheReadTokens` / `CacheWriteTokens`：OpenAI 兼容协议读 `usage.prompt_tokens_details.cached_tokens`（流式与一次性响应都解析；兼容 `prompt_cache_hit_tokens`），Gemini 读 `usageMetadata.cachedContentTokenCount` 并在转发的 OpenAI 形状 `usage` 里补回 `prompt_tokens_details.cached_tokens`；Anthropic 的 `cache_read_input_tokens` / `cache_creation_input_tokens` 待接入该协议适配器时沿用同一对字段。`usage_events` 记录 `cache_read_tokens` / `cache_write_tokens` 及价格快照 `cache_read_price_micro` / `cache_write_price_micro`。
 - **预扣与结算**：付费平台请求在转发前按“提示词估算 + max_tokens（默认 1024）”预扣一笔 `hold`（`HoldWallet` 条件扣减，余额不足返回 **402 `insufficient_balance`**）；请求结束后按实际 token 结算（`SettleWallet`，多退少补，余额可为负并写 `consume` 流水、累加 `total_spent_micro`）；上游失败或客户端断开且没有 usage 时全额退回（`ReleaseHold`）；进程崩溃遗留超过 15 分钟的 hold 在启动时回收。
 - **注册赠送**：`FREETOKEN_SIGNUP_BONUS_MICRO`（默认 0，允许 0–1,000,000,000,000 微元，即最高 ¥1,000,000）开启后，新注册用户自动建钱包并写入 `signup_bonus` 流水。
-- **用户侧 API**：`GET /api/square`（模型广场：启用模型 + 分组、原价、折后价、折扣来源、可用来源 `platform`/`byok`、余额状态 `ok`/`insufficient`/`free`、平台配额）；`GET /api/wallet`（钱包汇总 + 最近 100 条流水）；`GET /api/summary` 增加 `wallet` 块；`/api/usage` 事件含 `cost_micro`、折扣与价格快照。
+- **用户侧 API**：`GET /api/square`（模型广场：启用模型 + 分组、原价/折后价含缓存价、折扣来源、可用来源 `platform`/`byok`、余额状态 `ok`/`insufficient`/`free`、平台配额）；`GET /api/wallet`（钱包汇总 + 最近 100 条流水）；`GET /api/summary` 增加 `wallet` 块；`/api/usage` 事件含 `cost_micro`、折扣与价格快照、`cache_read_tokens` / `cache_write_tokens`。
 - **控制台页面**：
   - **OVERVIEW** 增加钱包卡片（余额 / 今日消费 / 累计消费 / 累计充值）。
-  - **模型广场 Models**：按分组标签与关键词筛选；显示每百万 tokens 折后价与划掉的原价、折扣倍率与来源、可用来源徽标；付费模型余额不足时提示 **insufficient balance** 并提供“Top up”跳转。
+  - **模型广场 Models**：按分组标签与关键词筛选；显示每百万 tokens 折后价与划掉的原价、缓存读取/写入折后价（未单独设价显示 `cache = input`）、折扣倍率与来源、可用来源徽标；付费模型余额不足时提示 **insufficient balance** 并提供“Top up”跳转。
   - **账单 Billing**：余额、今日消费、累计消费、累计充值四张卡片 + 钱包流水表（类型、金额、变动后余额、备注/模型/请求）。
-  - **Usage** 表格增加 **Cost** 列（`¥x.xxxxxx` 格式，微元精确展示）。
+  - **Usage** 表格增加 **Cache hit** 与 **Cost** 列（`¥x.xxxxxx` 格式，微元精确展示）。
 - **管理员页面（阶段 C 新增）**：
-  - **模型管理 Models**：表单与表格新增模型分组、输入/输出原价（按“元 / 百万 tokens”填写，前端换算为微元）、模型折扣（按倍率填写，如 `0.80`），并可按分组筛选。
+  - **模型管理 Models**：表单与表格新增模型分组、输入/输出原价与缓存读取/写入原价（按“元 / 百万 tokens”填写，前端换算为微元）、模型折扣（按倍率填写，如 `0.80`），并可按分组筛选；表格额外显示缓存价行（未设价显示 `cache = input`）。
   - **模型分组 Groups**：分组 CRUD（名称、描述、分组折扣倍率、排序、启停）；删除分组后其模型变为未分组并回退到模型级折扣。
   - **特殊折扣 Discounts**：为“用户 × 模型”设置覆盖折扣（倍率、备注、过期时间可选，重复保存同一组合即覆盖）；列表显示用户邮箱、模型、过期状态，可移除。
   - **用户管理 Users**：按邮箱/昵称、状态、套餐筛选；查看单个用户详情（钱包、流水最近 50 条、近 30 天用量与事件、凭据数）；修改套餐/状态/角色；钱包充值（`recharge`）或调整（`adjust`，可为负但余额不得低于 0）。内置守卫：不能封禁/降级自己（`self_guard`），至少保留一名 active 管理员（`last_admin`）。
-- 相关管理 API 均位于 `/api/admin/*` 并写审计（`admin.group.*`、`admin.discount.*`、`admin.user.*`）；金额上限 ±¥1,000,000、价格上限 ¥100,000 / 百万 tokens、`discount_bps` 1..10000。
+- 相关管理 API 均位于 `/api/admin/*` 并写审计（`admin.group.*`、`admin.discount.*`、`admin.user.*`）；金额上限 ±¥1,000,000、价格上限 ¥100,000 / 百万 tokens（四个价格字段同限）、`discount_bps` 1..10000。
 
 ## 管理后台（管理员）
 
@@ -248,7 +249,7 @@ go test ./... -timeout 8m
 ```
 
 - 纯单元测试：`config`、`vault`、`auth`、`upstream`、`egress`
-- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、凭据加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、凭据标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术/hold-settle-退款-过期回收/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、审计）。
+- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、凭据加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、凭据标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）。
 - 首次运行 e2e 需要下载嵌入式 PostgreSQL 二进制，耗时约 1 分钟。
 
 ## 已知限制与路线图
