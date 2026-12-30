@@ -16,7 +16,7 @@ func TestDistServesConsole(t *testing.T) {
 		t.Fatalf("read index.html: %v", err)
 	}
 	html := string(raw)
-	for _, marker := range []string{"freetoken console", "/api/summary", "/api/credentials", "/api/tokens", "X-Requested-With"} {
+	for _, marker := range []string{"freetoken console", "/api/summary", "/api/square", "/api/tokens", "X-Requested-With"} {
 		if !strings.Contains(html, marker) {
 			t.Fatalf("console page is missing marker %q", marker)
 		}

@@ -26,24 +26,18 @@ const (
 
 // Config is the fully validated runtime configuration.
 type Config struct {
-	Env                  string
-	Addr                 string
-	ConsoleAddr          string
-	ConsoleExpose        bool
-	DatabaseURL          string
-	MasterKey            []byte
-	CookieSecure         bool
-	AllowedOrigins       []string
-	Region               string
-	SessionTTL           time.Duration
-	SeedCatalog          bool
-	AllowPrivateEgress   bool
-	AllowCustomProviders bool
-	// AllowBYOK lets users store their own provider API keys. Off by default:
-	// platform users can only use platform-generated ft_... tokens backed by
-	// the platform key pool.
-	AllowBYOK           bool
-	PlatformPoolEnabled bool
+	Env                string
+	Addr               string
+	ConsoleAddr        string
+	ConsoleExpose      bool
+	DatabaseURL        string
+	MasterKey          []byte
+	CookieSecure       bool
+	AllowedOrigins     []string
+	Region             string
+	SessionTTL         time.Duration
+	SeedCatalog        bool
+	AllowPrivateEgress bool
 	// SignupBonusMicro is credited to a new user's wallet on registration
 	// (micro-CNY). Zero disables the bonus.
 	SignupBonusMicro int64
@@ -159,17 +153,6 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 	if production && cfg.AllowPrivateEgress {
 		return nil, errors.New("FREETOKEN_ALLOW_PRIVATE_EGRESS is only allowed in development")
 	}
-
-	cfg.AllowCustomProviders = parseBool(getenv("FREETOKEN_ALLOW_CUSTOM_PROVIDERS"), false)
-
-	// BYOK (users bringing their own provider keys) is disabled by default:
-	// platform users create platform tokens and consume platform-pool models.
-	// Operators who want self-hosted/BYOK behaviour can opt in.
-	cfg.AllowBYOK = parseBool(getenv("FREETOKEN_ALLOW_BYOK"), false)
-
-	// The platform key pool is on by default: with an empty pool it has no
-	// effect, and operators can turn it off to hide platform-backed models.
-	cfg.PlatformPoolEnabled = parseBool(getenv("FREETOKEN_PLATFORM_POOL_ENABLED"), true)
 
 	// Signup bonus in micro-CNY: 0 disables, 1_000_000 = ¥1.00.
 	cfg.SignupBonusMicro = 0

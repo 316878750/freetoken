@@ -69,7 +69,7 @@ func TestAdminCatalog(t *testing.T) {
 	// --- validation ---------------------------------------------------------
 	badProviders := []map[string]any{
 		{"id": "Bad ID!", "name": "x", "protocol": "openai", "base_url": e.mock.URL + "/custom/v1"},
-		{"id": "custom", "name": "x", "protocol": "openai", "base_url": e.mock.URL + "/custom/v1"},
+		{"id": "auto", "name": "x", "protocol": "openai", "base_url": e.mock.URL + "/custom/v1"},
 		{"id": "badproto", "name": "x", "protocol": "grpc", "base_url": e.mock.URL + "/custom/v1"},
 		{"id": "badurl", "name": "x", "protocol": "openai", "base_url": "ftp://example.com/v1"},
 		{"id": "baduserinfo", "name": "x", "protocol": "openai", "base_url": "https://user:pass@example.com/v1"},
@@ -142,11 +142,12 @@ func TestAdminCatalog(t *testing.T) {
 	}
 
 	// --- egress allowlist was refreshed: bob can route to the new provider --
-	status, body = bob.do(http.MethodPost, e.console.URL+"/api/credentials", map[string]any{
-		"provider_id": "mockrelay", "api_key": customKey, "label": "relay",
+	// The administrator wires the channel's upstream key into the platform pool.
+	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/providers/mockrelay/keys", map[string]any{
+		"api_key": customKey, "label": "relay",
 	}, csrfHeader)
 	if status != http.StatusCreated {
-		t.Fatalf("bob add mockrelay credential: %d %s", status, body)
+		t.Fatalf("admin add mockrelay platform key: %d %s", status, body)
 	}
 	status, body = bob.do(http.MethodPost, e.console.URL+"/api/tokens", map[string]any{"name": "bob"}, csrfHeader)
 	if status != http.StatusCreated {
@@ -267,11 +268,6 @@ func TestAdminCatalog(t *testing.T) {
 		}
 	}
 
-	// --- placeholder custom provider cannot be edited ------------------------
-	status, _ = e.do(http.MethodPatch, e.console.URL+"/api/admin/providers/custom", map[string]any{"name": "x"}, csrfHeader)
-	if status != http.StatusBadRequest {
-		t.Fatalf("editing custom placeholder: expected 400, got %d", status)
-	}
 }
 
 func itoa64(n int64) string {

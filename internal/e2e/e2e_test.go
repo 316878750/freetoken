@@ -1,7 +1,7 @@
 // Package e2e exercises the full stack against a real PostgreSQL instance
 // (embedded-postgres) and a mock OpenAI-compatible upstream: registration,
-// login, CSRF, credential vault, platform tokens, streaming chat, fallback,
-// quota accounting, usage ledger and tenant isolation.
+// login, CSRF, admin-managed platform keys, platform tokens, streaming chat,
+// fallback, quota accounting, usage ledger and tenant isolation.
 package e2e
 
 import (
@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -24,7 +23,6 @@ import (
 	"time"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/316878750/freetoken/internal/catalog"
@@ -203,24 +201,20 @@ func setup(t *testing.T) *env {
 	if _, err := rand.Read(masterKey); err != nil {
 		t.Fatal(err)
 	}
-	v, err := vault.New(masterKey, 1)
+	v, err := vault.New(masterKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	st := store.New(pool)
 	eg := egress.New(true, 10*time.Second)
-	if err := eg.SetAllowedBaseURLs([]string{mock.URL + "/groq/v1"}); err != nil {
+	if err := eg.SetAllowedBaseURLs([]string{mock.URL + "/groq/v1", mock.URL + "/cerebras/v1", mock.URL + "/openrouter/v1"}); err != nil {
 		t.Fatal(err)
 	}
 	gw := gateway.New(st, v, eg, upstream.NewRegistry(), 10*time.Second)
-	gw.SetCustomProvidersEnabled(true)
-	gw.SetPlatformPoolEnabled(true)
-	gw.SetBYOKEnabled(true)
 
 	cfg := &config.Config{
 		Env: "development", Addr: "127.0.0.1:0", ConsoleAddr: "127.0.0.1:0", Region: "global",
-		SessionTTL: time.Hour, SeedCatalog: true, AllowPrivateEgress: true, AllowCustomProviders: true,
-		AllowBYOK: true, PlatformPoolEnabled: true,
+		SessionTTL: time.Hour, SeedCatalog: true, AllowPrivateEgress: true,
 		UpstreamTimeout: 10 * time.Second, MaxBodyBytes: 1 << 20, LogLevel: "error",
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -282,7 +276,7 @@ func decodeMap(t *testing.T, data []byte) map[string]any {
 	return m
 }
 
-func TestEndToEndBYOKFlow(t *testing.T) {
+func TestEndToEndPlatformFlow(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
 
@@ -297,8 +291,7 @@ func TestEndToEndBYOKFlow(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(string(body), "alice@example.com") {
 		t.Fatalf("me: %d %s", status, body)
 	}
-	alice, err := e.st.GetUserByEmail(ctx, "alice@example.com")
-	if err != nil {
+	if _, err := e.st.GetUserByEmail(ctx, "alice@example.com"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -319,77 +312,58 @@ func TestEndToEndBYOKFlow(t *testing.T) {
 	}
 
 	// --- CSRF: mutation without the custom header is rejected --------------
-	status, _ = e.do(http.MethodPost, e.console.URL+"/api/credentials", map[string]any{
-		"provider_id": "groq", "api_key": groqKey,
+	status, _ = e.do(http.MethodPost, e.console.URL+"/api/tokens", map[string]any{
+		"name": "no-csrf",
 	}, nil)
 	if status != http.StatusForbidden {
 		t.Fatalf("csrf: expected 403, got %d", status)
 	}
 
-	// --- credentials -------------------------------------------------------
-	status, body = e.do(http.MethodPost, e.console.URL+"/api/credentials", map[string]any{
-		"provider_id": "groq", "api_key": groqKey, "label": "primary",
-	}, csrfHeader)
-	if status != http.StatusCreated {
-		t.Fatalf("create groq credential: %d %s", status, body)
-	}
-	credID := decodeMap(t, body)["credential"].(map[string]any)["id"].(string)
-
-	// Ciphertext must not contain plaintext and must decrypt back to the key.
-	credUUID, _ := uuid.Parse(credID)
-	cred, err := e.st.GetCredential(ctx, alice.ID, credUUID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(cred.KeyCiphertext, []byte(groqKey)) {
-		t.Fatal("ciphertext contains plaintext key")
-	}
-	wrapped, _, err := e.st.GetUserDEK(ctx, alice.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dek, err := e.v.UnwrapDEK(alice.ID, wrapped)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plain, err := e.v.DecryptCredential(dek, alice.ID, cred.ID.String(), cred.ProviderID, cred.KeyNonce, cred.KeyCiphertext)
-	if err != nil || plain != groqKey {
-		t.Fatalf("decrypt roundtrip failed: %q %v", plain, err)
-	}
-	// Another user's DEK must not decrypt it.
-	if _, err := e.v.DecryptCredential(make([]byte, 32), alice.ID, cred.ID.String(), cred.ProviderID, cred.KeyNonce, cred.KeyCiphertext); err == nil {
-		t.Fatal("decrypt with wrong DEK should fail")
-	}
-
-	// Duplicate key is rejected.
-	status, _ = e.do(http.MethodPost, e.console.URL+"/api/credentials", map[string]any{
-		"provider_id": "groq", "api_key": groqKey,
-	}, csrfHeader)
-	if status != http.StatusConflict {
-		t.Fatalf("duplicate credential: expected 409, got %d", status)
-	}
-	// Unknown provider.
-	status, _ = e.do(http.MethodPost, e.console.URL+"/api/credentials", map[string]any{
-		"provider_id": "nope", "api_key": "some-key-123456",
-	}, csrfHeader)
-	if status != http.StatusBadRequest {
-		t.Fatalf("unknown provider: expected 400, got %d", status)
-	}
-
-	// Add cerebras + openrouter, then hit the free plan limit (3).
-	for _, kv := range []struct{ provider, key string }{{"cerebras", cerebrasKey}, {"openrouter", openrouterKey}} {
-		status, body = e.do(http.MethodPost, e.console.URL+"/api/credentials", map[string]any{
-			"provider_id": kv.provider, "api_key": kv.key,
-		}, csrfHeader)
-		if status != http.StatusCreated {
-			t.Fatalf("create %s credential: %d %s", kv.provider, status, body)
-		}
-	}
-	status, _ = e.do(http.MethodPost, e.console.URL+"/api/credentials", map[string]any{
-		"provider_id": "mistral", "api_key": "mistral-extra-key-123456",
+	// --- platform keys are supplied by an administrator ----------------------
+	// Alice is a normal user: she cannot create platform keys and has no
+	// BYOK surface left to call.
+	status, _ = e.do(http.MethodPost, e.console.URL+"/api/admin/providers/groq/keys", map[string]any{
+		"api_key": groqKey,
 	}, csrfHeader)
 	if status != http.StatusForbidden {
-		t.Fatalf("plan limit: expected 403, got %d", status)
+		t.Fatalf("non-admin platform key create: expected 403, got %d", status)
+	}
+	for _, gone := range []string{"/api/credentials", "/api/endpoints"} {
+		status, _ = e.do(http.MethodGet, e.console.URL+gone, nil, nil)
+		if status != http.StatusNotFound {
+			t.Fatalf("removed route %s: expected 404, got %d", gone, status)
+		}
+	}
+
+	// Promote a throwaway operator account and let it wire groq, cerebras and
+	// openrouter into the platform key pool.
+	adminJar, _ := cookiejar.New(nil)
+	adminClient := &env{t: t, client: &http.Client{Jar: adminJar, Timeout: 30 * time.Second}}
+	status, body = adminClient.do(http.MethodPost, e.console.URL+"/api/auth/register", map[string]any{
+		"email": "root@example.com", "password": "root-long-passphrase-1",
+	}, nil)
+	if status != http.StatusCreated {
+		t.Fatalf("register admin: %d %s", status, body)
+	}
+	adminUser, err := e.st.GetUserByEmail(ctx, "root@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetUserRole(ctx, adminUser.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range []struct{ provider, key string }{
+		{"groq", groqKey}, {"cerebras", cerebrasKey}, {"openrouter", openrouterKey},
+	} {
+		status, body = adminClient.do(http.MethodPost, e.console.URL+"/api/admin/providers/"+kv.provider+"/keys", map[string]any{
+			"api_key": kv.key, "label": kv.provider + "-pool",
+		}, csrfHeader)
+		if status != http.StatusCreated {
+			t.Fatalf("create %s platform key: %d %s", kv.provider, status, body)
+		}
+		if strings.Contains(string(body), kv.key) {
+			t.Fatalf("%s platform key response leaked plaintext: %s", kv.provider, body)
+		}
 	}
 
 	// --- tokens ------------------------------------------------------------
@@ -408,7 +382,7 @@ func TestEndToEndBYOKFlow(t *testing.T) {
 		t.Fatalf("models without token: expected 401, got %d", status)
 	}
 
-	// --- /v1/models --------------------------------------------------------
+	// --- /v1/models lists the platform pool ---------------------------------
 	status, body = e.do(http.MethodGet, e.public.URL+"/v1/models", nil, map[string]string{"Authorization": "Bearer " + token})
 	if status != http.StatusOK {
 		t.Fatalf("models: %d %s", status, body)
@@ -419,7 +393,7 @@ func TestEndToEndBYOKFlow(t *testing.T) {
 		}
 	}
 	if strings.Contains(string(body), "mistral/") {
-		t.Fatalf("models should only list providers the user has credentials for: %s", body)
+		t.Fatalf("models should only list providers with a platform key: %s", body)
 	}
 
 	// --- non-streaming chat, explicit provider/model ------------------------
@@ -463,8 +437,8 @@ func TestEndToEndBYOKFlow(t *testing.T) {
 		t.Fatalf("fallback chat: %d %s", status, body)
 	}
 
-	// The groq credential for that model is now cooling down: a second call
-	// should skip it and go straight to cerebras with one recorded attempt.
+	// The groq platform key for that model is now cooling down: a second call
+	// should skip it and go straight to cerebras.
 	req, _ = http.NewRequest(http.MethodPost, e.public.URL+"/v1/chat/completions", strings.NewReader(`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"again"}]}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -486,36 +460,33 @@ func TestEndToEndBYOKFlow(t *testing.T) {
 		t.Fatalf("unknown model: expected 404, got %d %s", status, body)
 	}
 
-	// --- invalid upstream key marks credential invalid -----------------------
-	// Upgrade the plan so a fourth credential is allowed.
-	if _, err := e.pool.Exec(ctx, `update users set plan = 'plus' where id = $1`, alice.ID); err != nil {
-		t.Fatal(err)
-	}
-	status, body = e.do(http.MethodPost, e.console.URL+"/api/credentials", map[string]any{
-		"provider_id": "mistral", "api_key": "mistral-extra-key-123456",
-	}, csrfHeader)
-	if status != http.StatusCreated {
-		t.Fatalf("create mistral credential: %d %s", status, body)
-	}
-	mistralCredID := decodeMap(t, body)["credential"].(map[string]any)["id"].(string)
-	// Point mistral at the mock as well (unknown path => 404, not 401), then
-	// verify a real 401 path through a provider that echoes auth.
+	// --- invalid upstream key gets marked and the pool fails over ------------
+	// Point mistral at the mock (unknown auth => 401) and give it a bad key.
 	if _, err := e.pool.Exec(ctx, `update providers set base_url = $1 where id = 'mistral'`, e.mock.URL+"/groq/v1"); err != nil {
 		t.Fatal(err)
 	}
+	if err := e.gw.RefreshEgressAllowlist(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status, body = adminClient.do(http.MethodPost, e.console.URL+"/api/admin/providers/mistral/keys", map[string]any{
+		"api_key": "mistral-bad-key-123456", "label": "bad",
+	}, csrfHeader)
+	if status != http.StatusCreated {
+		t.Fatalf("create mistral platform key: %d %s", status, body)
+	}
+	badKeyID := decodeMap(t, body)["key"].(map[string]any)["id"].(string)
 	status, body = e.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
 		"model": "mistral/mistral-small-latest", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
 	}, map[string]string{"Authorization": "Bearer " + token})
-	if status != http.StatusTooManyRequests {
+	if status != http.StatusTooManyRequests || !strings.Contains(string(body), "all_candidates_exhausted") {
 		t.Fatalf("invalid key should exhaust candidates with 429, got %d %s", status, body)
 	}
-	mu, _ := uuid.Parse(mistralCredID)
-	mc, err := e.st.GetCredential(ctx, alice.ID, mu)
+	badKey, err := e.st.GetPlatformKey(ctx, mustUUID(t, badKeyID))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mc.Status != "invalid" {
-		t.Fatalf("mistral credential status = %q, want invalid", mc.Status)
+	if badKey.Status != "invalid" {
+		t.Fatalf("mistral platform key status = %q, want invalid", badKey.Status)
 	}
 
 	// --- usage ledger --------------------------------------------------------
@@ -552,13 +523,25 @@ func TestEndToEndBYOKFlow(t *testing.T) {
 	if status != http.StatusCreated {
 		t.Fatalf("bob register: %d %s", status, body)
 	}
-	status, body = bob.do(http.MethodGet, e.console.URL+"/api/credentials", nil, nil)
-	if status != http.StatusOK || strings.Contains(string(body), credID) {
-		t.Fatalf("bob sees alice's credentials: %d %s", status, body)
+	status, body = bob.do(http.MethodGet, e.console.URL+"/api/tokens", nil, nil)
+	if status != http.StatusOK || strings.Contains(string(body), "laptop") {
+		t.Fatalf("bob sees alice's tokens: %d %s", status, body)
 	}
-	status, _ = bob.do(http.MethodDelete, e.console.URL+"/api/credentials/"+credID, nil, csrfHeader)
-	if status != http.StatusNotFound {
-		t.Fatalf("bob deleting alice's credential: expected 404, got %d", status)
+	status, body = bob.do(http.MethodGet, e.console.URL+"/api/usage?days=7", nil, nil)
+	if status != http.StatusOK || strings.Contains(string(body), `"provider_id"`) {
+		t.Fatalf("bob sees alice's usage events: %d %s", status, body)
+	}
+	// Bob's token is his own; he can still route through the shared pool.
+	status, body = bob.do(http.MethodPost, e.console.URL+"/api/tokens", map[string]any{"name": "bob"}, csrfHeader)
+	if status != http.StatusCreated {
+		t.Fatalf("bob token: %d %s", status, body)
+	}
+	bobToken := decodeMap(t, body)["token"].(string)
+	status, body = bob.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
+		"model": "groq/llama-3.1-8b-instant", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, map[string]string{"Authorization": "Bearer " + bobToken})
+	if status != http.StatusOK || !strings.Contains(string(body), "Hello from groq") {
+		t.Fatalf("bob platform chat: %d %s", status, body)
 	}
 
 	// --- logout invalidates the session ---------------------------------------
@@ -602,11 +585,6 @@ func TestEndToEndBYOKFlow(t *testing.T) {
 
 	// --- cmd/smoke drives the same flow end to end -----------------------------
 	smokeCmd := exec.Command("go", "run", "../../cmd/smoke", "-console", e.console.URL, "-api", e.public.URL)
-	smokeCmd.Env = append(os.Environ(),
-		"GROQ_API_KEY="+groqKey,
-		"CEREBRAS_API_KEY="+cerebrasKey,
-		"OPENROUTER_API_KEY="+openrouterKey,
-	)
 	smokeOut, err := smokeCmd.CombinedOutput()
 	t.Logf("cmd/smoke output:\n%s", smokeOut)
 	if err != nil {
@@ -614,175 +592,5 @@ func TestEndToEndBYOKFlow(t *testing.T) {
 	}
 	if !strings.Contains(string(smokeOut), "all 4 streaming checks passed") {
 		t.Fatalf("cmd/smoke did not report 4 passing checks: %s", smokeOut)
-	}
-
-	// --- custom OpenAI-compatible endpoints (third-party / self-hosted) --------
-	status, body = e.do(http.MethodPost, e.console.URL+"/api/endpoints/discover", map[string]any{
-		"base_url": e.mock.URL + "/custom/v1",
-		"api_key":  customKey,
-	}, csrfHeader)
-	if status != http.StatusOK || !strings.Contains(string(body), "mock-model") || !strings.Contains(string(body), "mock-model-mini") {
-		t.Fatalf("discover models: %d %s", status, body)
-	}
-
-	// Non-https URLs (except plain http in development allow-private mode),
-	// embedded credentials and query strings are rejected.
-	for _, bad := range []string{"ftp://example.com/v1", "https://user:pass@example.com/v1", "https://example.com/v1?x=1"} {
-		status, _ = e.do(http.MethodPost, e.console.URL+"/api/endpoints", map[string]any{
-			"name": "bad", "base_url": bad, "api_key": customKey, "models": []string{"mock-model"},
-		}, csrfHeader)
-		if status != http.StatusBadRequest {
-			t.Fatalf("bad base url %q: expected 400, got %d", bad, status)
-		}
-	}
-
-	status, body = e.do(http.MethodPost, e.console.URL+"/api/endpoints", map[string]any{
-		"name":     "my relay",
-		"base_url": e.mock.URL + "/custom/v1/",
-		"api_key":  customKey,
-		"models":   []string{"mock-model", "mock-model", " "},
-	}, csrfHeader)
-	if status != http.StatusCreated {
-		t.Fatalf("create endpoint: %d %s", status, body)
-	}
-	if strings.Contains(string(body), customKey) {
-		t.Fatalf("create endpoint leaked the plaintext key: %s", body)
-	}
-	epMap := decodeMap(t, body)["endpoint"].(map[string]any)
-	epID := epMap["id"].(string)
-	if epMap["base_url"] != e.mock.URL+"/custom/v1" {
-		t.Fatalf("base url not normalized: %v", epMap["base_url"])
-	}
-	if got := epMap["models"].([]any); len(got) != 1 || got[0] != "mock-model" {
-		t.Fatalf("models not normalized/deduped: %v", got)
-	}
-	customModel := "custom:" + epID + "/mock-model"
-
-	// The custom credential is sealed with the same vault and linked to the endpoint.
-	var customCredID uuid.UUID
-	var storedProvider string
-	var ciphertext []byte
-	if err := e.pool.QueryRow(context.Background(), `select id, provider_id, key_ciphertext from credentials where endpoint_id = $1`, epID).Scan(&customCredID, &storedProvider, &ciphertext); err != nil {
-		t.Fatalf("load custom credential: %v", err)
-	}
-	if storedProvider != "custom" || bytes.Contains(ciphertext, []byte(customKey)) {
-		t.Fatalf("custom credential not encrypted correctly (provider=%s)", storedProvider)
-	}
-
-	status, body = e.do(http.MethodGet, e.console.URL+"/api/endpoints", nil, nil)
-	if status != http.StatusOK || !strings.Contains(string(body), epID) || strings.Contains(string(body), customKey) {
-		t.Fatalf("list endpoints: %d %s", status, body)
-	}
-
-	status, body = e.do(http.MethodPost, e.console.URL+"/api/endpoints/"+epID+"/test", nil, csrfHeader)
-	if status != http.StatusOK || !strings.Contains(string(body), `"status":"ok"`) {
-		t.Fatalf("test endpoint: %d %s", status, body)
-	}
-
-	// Mint a fresh platform token for alice (the earlier one was revoked).
-	status, body = e.do(http.MethodPost, e.console.URL+"/api/tokens", map[string]any{"name": "custom-test"}, csrfHeader)
-	if status != http.StatusCreated {
-		t.Fatalf("create token for custom test: %d %s", status, body)
-	}
-	customToken := decodeMap(t, body)["token"].(string)
-	authHeader := map[string]string{"Authorization": "Bearer " + customToken}
-
-	status, body = e.do(http.MethodGet, e.public.URL+"/v1/models", nil, authHeader)
-	if status != http.StatusOK || !strings.Contains(string(body), customModel) {
-		t.Fatalf("/v1/models missing custom endpoint model: %d %s", status, body)
-	}
-
-	status, body = e.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
-		"model":    customModel,
-		"messages": []map[string]any{{"role": "user", "content": "hi"}},
-	}, authHeader)
-	if status != http.StatusOK || !strings.Contains(string(body), "Hello from custom") {
-		t.Fatalf("custom chat: %d %s", status, body)
-	}
-
-	status, body = e.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
-		"model":    customModel,
-		"stream":   true,
-		"messages": []map[string]any{{"role": "user", "content": "hi"}},
-	}, authHeader)
-	if status != http.StatusOK || !strings.Contains(string(body), "Hello from custom") || !strings.Contains(string(body), "[DONE]") {
-		t.Fatalf("custom stream: %d %s", status, body)
-	}
-
-	// "auto" still prefers official providers over custom endpoints.
-	status, body = e.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
-		"model":    "auto",
-		"messages": []map[string]any{{"role": "user", "content": "hi"}},
-	}, authHeader)
-	if status != http.StatusOK || !strings.Contains(string(body), "Hello from groq") {
-		t.Fatalf("auto should prefer official provider: %d %s", status, body)
-	}
-
-	// Tenant isolation: bob cannot see, test, delete or route through alice's endpoint.
-	status, body = bob.do(http.MethodGet, e.console.URL+"/api/endpoints", nil, nil)
-	if status != http.StatusOK || strings.Contains(string(body), epID) {
-		t.Fatalf("bob sees alice's endpoint: %d %s", status, body)
-	}
-	status, _ = bob.do(http.MethodPost, e.console.URL+"/api/endpoints/"+epID+"/test", nil, csrfHeader)
-	if status != http.StatusNotFound {
-		t.Fatalf("bob testing alice's endpoint: expected 404, got %d", status)
-	}
-	status, _ = bob.do(http.MethodDelete, e.console.URL+"/api/endpoints/"+epID, nil, csrfHeader)
-	if status != http.StatusNotFound {
-		t.Fatalf("bob deleting alice's endpoint: expected 404, got %d", status)
-	}
-	status, body = bob.do(http.MethodPost, e.console.URL+"/api/tokens", map[string]any{"name": "bob-token"}, csrfHeader)
-	if status != http.StatusCreated {
-		t.Fatalf("bob create token: %d %s", status, body)
-	}
-	bobToken := decodeMap(t, body)["token"].(string)
-	bobAuth := map[string]string{"Authorization": "Bearer " + bobToken}
-	status, body = bob.do(http.MethodGet, e.public.URL+"/v1/models", nil, bobAuth)
-	if status != http.StatusOK || strings.Contains(string(body), epID) {
-		t.Fatalf("bob /v1/models lists alice's endpoint: %d %s", status, body)
-	}
-	status, _ = bob.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
-		"model":    customModel,
-		"messages": []map[string]any{{"role": "user", "content": "hi"}},
-	}, bobAuth)
-	if status != http.StatusNotFound {
-		t.Fatalf("bob routing through alice's endpoint: expected 404, got %d", status)
-	}
-
-	// Feature flag off: new endpoints are rejected and existing ones are not routed.
-	e.cfg.AllowCustomProviders = false
-	e.gw.SetCustomProvidersEnabled(false)
-	status, body = e.do(http.MethodPost, e.console.URL+"/api/endpoints", map[string]any{
-		"name": "off", "base_url": e.mock.URL + "/custom/v1", "api_key": customKey, "models": []string{"mock-model"},
-	}, csrfHeader)
-	if status != http.StatusForbidden || !strings.Contains(string(body), "custom_providers_disabled") {
-		t.Fatalf("endpoint create with flag off: %d %s", status, body)
-	}
-	status, body = e.do(http.MethodGet, e.public.URL+"/v1/models", nil, authHeader)
-	if status != http.StatusOK || strings.Contains(string(body), epID) {
-		t.Fatalf("/v1/models still lists custom endpoint with flag off: %d %s", status, body)
-	}
-	status, _ = e.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
-		"model":    customModel,
-		"messages": []map[string]any{{"role": "user", "content": "hi"}},
-	}, authHeader)
-	if status != http.StatusNotFound {
-		t.Fatalf("routing custom model with flag off: expected 404, got %d", status)
-	}
-	e.cfg.AllowCustomProviders = true
-	e.gw.SetCustomProvidersEnabled(true)
-
-	// Deleting the endpoint removes its credential and model listing.
-	status, _ = e.do(http.MethodDelete, e.console.URL+"/api/endpoints/"+epID, nil, csrfHeader)
-	if status != http.StatusNoContent {
-		t.Fatalf("delete endpoint: %d", status)
-	}
-	var remaining int
-	if err := e.pool.QueryRow(context.Background(), `select count(*) from credentials where endpoint_id = $1`, epID).Scan(&remaining); err != nil || remaining != 0 {
-		t.Fatalf("custom credential survived endpoint delete: count=%d err=%v", remaining, err)
-	}
-	status, body = e.do(http.MethodGet, e.public.URL+"/v1/models", nil, authHeader)
-	if status != http.StatusOK || strings.Contains(string(body), epID) {
-		t.Fatalf("/v1/models still lists deleted endpoint: %d %s", status, body)
 	}
 }

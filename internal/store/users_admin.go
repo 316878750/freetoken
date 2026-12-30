@@ -7,14 +7,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// AdminUserView is one row of the admin user list: identity plus wallet and
-// credential aggregates.
+// AdminUserView is one row of the admin user list: identity plus wallet
+// aggregates.
 type AdminUserView struct {
 	User
 	BalanceMicro        int64 `json:"balance_micro"`
 	TotalRechargedMicro int64 `json:"total_recharged_micro"`
 	TotalSpentMicro     int64 `json:"total_spent_micro"`
-	Credentials         int64 `json:"credentials"`
 }
 
 const adminUserColumns = `u.id, u.email, u.password_hash, u.display_name, u.role, u.status, u.region, u.plan, u.created_at, u.last_login_at`
@@ -22,7 +21,7 @@ const adminUserColumns = `u.id, u.email, u.password_hash, u.display_name, u.role
 func scanAdminUser(row pgx.Row) (AdminUserView, error) {
 	var v AdminUserView
 	err := row.Scan(&v.ID, &v.Email, &v.PasswordHash, &v.DisplayName, &v.Role, &v.Status, &v.Region, &v.Plan, &v.CreatedAt, &v.LastLoginAt,
-		&v.BalanceMicro, &v.TotalRechargedMicro, &v.TotalSpentMicro, &v.Credentials)
+		&v.BalanceMicro, &v.TotalRechargedMicro, &v.TotalSpentMicro)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AdminUserView{}, ErrNotFound
 	}
@@ -39,8 +38,7 @@ func (s *Store) ListUsers(ctx context.Context, query, status, plan string, limit
 		offset = 0
 	}
 	sql := `select ` + adminUserColumns + `,
-			coalesce(w.balance_micro, 0), coalesce(w.total_recharged_micro, 0), coalesce(w.total_spent_micro, 0),
-			(select count(*) from credentials c where c.user_id = u.id and c.revoked_at is null)
+			coalesce(w.balance_micro, 0), coalesce(w.total_recharged_micro, 0), coalesce(w.total_spent_micro, 0)
 		from users u
 		left join user_wallets w on w.user_id = u.id
 		where true`
@@ -79,8 +77,7 @@ func (s *Store) ListUsers(ctx context.Context, query, status, plan string, limit
 // GetUserDetail returns one user with wallet aggregates (admin view).
 func (s *Store) GetUserDetail(ctx context.Context, id int64) (AdminUserView, error) {
 	return scanAdminUser(s.pool.QueryRow(ctx, `select `+adminUserColumns+`,
-			coalesce(w.balance_micro, 0), coalesce(w.total_recharged_micro, 0), coalesce(w.total_spent_micro, 0),
-			(select count(*) from credentials c where c.user_id = u.id and c.revoked_at is null)
+			coalesce(w.balance_micro, 0), coalesce(w.total_recharged_micro, 0), coalesce(w.total_spent_micro, 0)
 		from users u left join user_wallets w on w.user_id = u.id where u.id = $1`, id))
 }
 

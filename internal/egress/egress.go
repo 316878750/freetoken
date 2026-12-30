@@ -117,9 +117,9 @@ func (g *Guard) CheckURL(raw string) error {
 	return nil
 }
 
-// ValidateCustomBaseURL validates a user-supplied OpenAI-compatible base URL
+// ValidateCustomBaseURL validates an administrator-supplied provider base URL
 // and returns it normalized (no trailing slash) plus its lowercase hostname.
-// Custom endpoints must use HTTPS; plain HTTP is accepted only when the guard
+// Provider base URLs must use HTTPS; plain HTTP is accepted only when the guard
 // runs in allow-private (development) mode. Embedded credentials, query
 // strings and fragments are rejected. IP-level blocking of private, loopback
 // and metadata ranges is still enforced by the transport dialer when requests
@@ -140,7 +140,7 @@ func (g *Guard) ValidateCustomBaseURL(raw string) (string, string, error) {
 		return "", "", errors.New("egress: query strings and fragments are not allowed in base url")
 	}
 	if u.Scheme != "https" && !(g.allowPrivate && u.Scheme == "http") {
-		return "", "", errors.New("egress: custom endpoints must use https")
+		return "", "", errors.New("egress: provider base URL must use https")
 	}
 	host := strings.ToLower(u.Hostname())
 	base := u.Scheme + "://" + strings.ToLower(u.Host) + strings.TrimRight(u.Path, "/")

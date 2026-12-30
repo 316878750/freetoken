@@ -13,13 +13,13 @@ import (
 )
 
 // TestPlatformPool exercises the platform key pool: admin key CRUD, encryption
-// at rest, ToS gating, free-user fallback routing (BYOK wins), invalid key
-// handling, the platform-pool flag and audit entries.
+// at rest, ToS gating, user routing through the pool (the only supplier),
+// invalid key handling and audit entries.
 func TestPlatformPool(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
 
-	// --- admin + pool user (zero credentials) --------------------------------
+	// --- admin + regular user (no upstream credentials of their own) --------
 	status, body := e.do(http.MethodPost, e.console.URL+"/api/auth/register", map[string]any{
 		"email": "root@example.com", "password": "root-long-passphrase-1",
 	}, nil)
@@ -136,13 +136,10 @@ func TestPlatformPool(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(string(body), "Hello from groq") {
 		t.Fatalf("platform fallback chat: %d %s", status, body)
 	}
-	// Route source is recorded in the usage ledger and visible in the summary.
+	// Usage is recorded in the ledger and visible in the summary.
 	status, body = carol.do(http.MethodGet, e.console.URL+"/api/usage?days=7", nil, nil)
-	if status != http.StatusOK {
-		t.Fatalf("carol usage: %d %s", status, body)
-	}
-	if !strings.Contains(string(body), `"route_source":"platform"`) {
-		t.Fatalf("usage events missing route_source=platform: %s", body)
+	if status != http.StatusOK || !strings.Contains(string(body), `"provider_id":"groq"`) {
+		t.Fatalf("carol usage missing groq event: %d %s", status, body)
 	}
 	status, body = carol.do(http.MethodGet, e.console.URL+"/api/summary", nil, nil)
 	if status != http.StatusOK {
@@ -151,38 +148,6 @@ func TestPlatformPool(t *testing.T) {
 	pu := decodeMap(t, body)["platform_usage"].(map[string]any)
 	if pu["requests"].(float64) < 1 {
 		t.Fatalf("platform_usage.requests = %v, want >= 1", pu["requests"])
-	}
-
-	// --- BYOK wins over the pool ----------------------------------------------
-	status, body = carol.do(http.MethodPost, e.console.URL+"/api/credentials", map[string]any{
-		"provider_id": "groq", "api_key": groqKey, "label": "own",
-	}, csrfHeader)
-	if status != http.StatusCreated {
-		t.Fatalf("carol credential: %d %s", status, body)
-	}
-	carolCredID := decodeMap(t, body)["credential"].(map[string]any)["id"].(string)
-
-	status, body = carol.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
-		"model": "groq/llama-3.3-70b-versatile", "messages": []map[string]any{{"role": "user", "content": "hi"}},
-	}, carolAuth)
-	if status != http.StatusOK || !strings.Contains(string(body), "Hello from groq") {
-		t.Fatalf("byok chat: %d %s", status, body)
-	}
-	status, body = carol.do(http.MethodGet, e.console.URL+"/api/usage?days=7", nil, nil)
-	if !strings.Contains(string(body), `"route_source":"byok"`) {
-		t.Fatalf("usage events missing route_source=byok: %s", body)
-	}
-
-	// Revoking her own key falls back to the platform again.
-	status, _ = carol.do(http.MethodDelete, e.console.URL+"/api/credentials/"+carolCredID, nil, csrfHeader)
-	if status != http.StatusNoContent {
-		t.Fatalf("carol revoke credential: %d", status)
-	}
-	status, body = carol.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
-		"model": "groq/llama-3.3-70b-versatile", "messages": []map[string]any{{"role": "user", "content": "hi"}},
-	}, carolAuth)
-	if status != http.StatusOK || !strings.Contains(string(body), "Hello from groq") {
-		t.Fatalf("fallback after byok revoke: %d %s", status, body)
 	}
 
 	// --- invalid upstream key gets marked and the pool fails over -------------
@@ -218,18 +183,6 @@ func TestPlatformPool(t *testing.T) {
 	if badKey.Status != "invalid" {
 		t.Fatalf("bad platform key status = %q, want invalid", badKey.Status)
 	}
-
-	// --- platform pool flag off -------------------------------------------------
-	e.cfg.PlatformPoolEnabled = false
-	e.gw.SetPlatformPoolEnabled(false)
-	status, body = carol.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
-		"model": "groq/llama-3.3-70b-versatile", "messages": []map[string]any{{"role": "user", "content": "hi"}},
-	}, carolAuth)
-	if status != http.StatusBadRequest || !strings.Contains(string(body), "no_candidates") {
-		t.Fatalf("platform flag off: expected 400 no_candidates, got %d %s", status, body)
-	}
-	e.cfg.PlatformPoolEnabled = true
-	e.gw.SetPlatformPoolEnabled(true)
 
 	// --- admin key list, summary, update, revoke --------------------------------
 	status, body = e.do(http.MethodPatch, e.console.URL+"/api/admin/keys/"+badKeyID, map[string]any{

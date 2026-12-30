@@ -46,37 +46,6 @@ type User struct {
 	LastLoginAt  *time.Time `json:"last_login_at,omitempty"`
 }
 
-// Credential is an encrypted upstream provider key owned by a user.
-type Credential struct {
-	ID             uuid.UUID  `json:"id"`
-	UserID         int64      `json:"-"`
-	ProviderID     string     `json:"provider_id"`
-	Label          string     `json:"label"`
-	KeyCiphertext  []byte     `json:"-"`
-	KeyNonce       []byte     `json:"-"`
-	KeyFingerprint []byte     `json:"-"`
-	KeyHint        string     `json:"key_hint"`
-	Status         string     `json:"status"`
-	Enabled        bool       `json:"enabled"`
-	LastCheckedAt  *time.Time `json:"last_checked_at,omitempty"`
-	LastErrorCode  *string    `json:"last_error_code,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
-	EndpointID     *uuid.UUID `json:"endpoint_id,omitempty"`
-}
-
-// UserEndpoint is a user-owned OpenAI-compatible endpoint (a third-party relay
-// or a self-hosted gateway). Its API key is stored as an ordinary encrypted
-// credential whose provider_id is "custom" and whose endpoint_id points here.
-type UserEndpoint struct {
-	ID        uuid.UUID `json:"id"`
-	UserID    int64     `json:"-"`
-	Name      string    `json:"name"`
-	BaseURL   string    `json:"base_url"`
-	Models    []string  `json:"models"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
 // APIToken is a platform token used against the public /v1 API.
 type APIToken struct {
 	ID          uuid.UUID  `json:"id"`
@@ -97,7 +66,6 @@ type UsageEvent struct {
 	ID            int64      `json:"id"`
 	UserID        int64      `json:"-"`
 	APITokenID    *uuid.UUID `json:"api_token_id,omitempty"`
-	CredentialID  *uuid.UUID `json:"credential_id,omitempty"`
 	PlatformKeyID *uuid.UUID `json:"-"`
 	ProviderID    string     `json:"provider_id"`
 	ModelKey      string     `json:"model_key"`
@@ -107,8 +75,7 @@ type UsageEvent struct {
 	LatencyMS     int        `json:"latency_ms"`
 	Status        string     `json:"status"`
 	ErrorCode     string     `json:"error_code,omitempty"`
-	RouteSource   string     `json:"route_source,omitempty"`
-	// Billing snapshot (platform-pool requests only; BYOK/custom cost zero).
+	// Billing snapshot (free models have all prices and cost at zero).
 	ModelID          *int64 `json:"-"`
 	CostMicro        int64  `json:"cost_micro,omitempty"`
 	DiscountBps      int    `json:"discount_bps,omitempty"`
@@ -207,23 +174,6 @@ func (s *Store) RevokeSession(ctx context.Context, tokenHash []byte) error {
 	return err
 }
 
-// ---------------------------------------------------------------- DEKs
-
-// EnsureUserDEK stores a wrapped DEK if the user has none yet.
-func (s *Store) EnsureUserDEK(ctx context.Context, userID int64, wrapped []byte, kekVersion int) error {
-	_, err := s.pool.Exec(ctx, `insert into user_deks (user_id, wrapped_dek, kek_version) values ($1, $2, $3) on conflict (user_id) do nothing`, userID, wrapped, kekVersion)
-	return err
-}
-
-// GetUserDEK returns the user's wrapped DEK.
-func (s *Store) GetUserDEK(ctx context.Context, userID int64) (wrapped []byte, kekVersion int, err error) {
-	err = s.pool.QueryRow(ctx, `select wrapped_dek, kek_version from user_deks where user_id = $1`, userID).Scan(&wrapped, &kekVersion)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, 0, ErrNotFound
-	}
-	return wrapped, kekVersion, err
-}
-
 // ---------------------------------------------------------------- catalog
 
 const providerColumns = `id, name, protocol, base_url, coalesce(docs_url, ''), coalesce(tos_url, ''), tos_status, free_tier_note, enabled, origin, admin_locked`
@@ -288,25 +238,24 @@ func (s *Store) CreateProvider(ctx context.Context, p catalog.Provider) (catalog
 }
 
 // UpdateProvider updates an administrator-editable provider and locks it so the
-// boot seed stops overwriting it. The placeholder "custom" provider cannot be
-// edited through this path.
+// boot seed stops overwriting it.
 func (s *Store) UpdateProvider(ctx context.Context, p catalog.Provider) (catalog.Provider, error) {
 	row := s.pool.QueryRow(ctx, `update providers set
 			name = $2, protocol = $3, base_url = $4, docs_url = nullif($5, ''), tos_url = nullif($6, ''),
 			tos_status = $7, free_tier_note = $8, enabled = $9, admin_locked = true, updated_at = now()
-		where id = $1 and id <> 'custom'
+		where id = $1
 		returning `+providerColumns,
 		p.ID, p.Name, p.Protocol, p.BaseURL, p.DocsURL, p.TosURL, p.TosStatus, p.FreeTierNote, p.Enabled)
 	return scanProvider(row)
 }
 
-const modelSelect = `select m.id, m.provider_id, m.model_key, m.display_name, m.capabilities, coalesce(m.context_window, 0), m.is_free, m.platform_servable, m.quota, m.quirks, m.priority, m.enabled, m.group_id, m.price_input_micro, m.price_output_micro, m.price_cache_read_micro, m.price_cache_write_micro, m.discount_bps, m.origin, m.admin_locked
+const modelSelect = `select m.id, m.provider_id, m.model_key, m.display_name, m.capabilities, coalesce(m.context_window, 0), m.is_free, m.quota, m.quirks, m.priority, m.enabled, m.group_id, m.price_input_micro, m.price_output_micro, m.price_cache_read_micro, m.price_cache_write_micro, m.discount_bps, m.origin, m.admin_locked
 	from models m join providers p on p.id = m.provider_id`
 
 func scanModel(row pgx.Row) (catalog.Model, error) {
 	var m catalog.Model
 	var caps, quota, quirks []byte
-	err := row.Scan(&m.ID, &m.ProviderID, &m.ModelKey, &m.DisplayName, &caps, &m.ContextWindow, &m.IsFree, &m.PlatformServable, &quota, &quirks, &m.Priority, &m.Enabled, &m.GroupID, &m.PriceInputMicro, &m.PriceOutputMicro, &m.PriceCacheReadMicro, &m.PriceCacheWriteMicro, &m.DiscountBps, &m.Origin, &m.AdminLocked)
+	err := row.Scan(&m.ID, &m.ProviderID, &m.ModelKey, &m.DisplayName, &caps, &m.ContextWindow, &m.IsFree, &quota, &quirks, &m.Priority, &m.Enabled, &m.GroupID, &m.PriceInputMicro, &m.PriceOutputMicro, &m.PriceCacheReadMicro, &m.PriceCacheWriteMicro, &m.DiscountBps, &m.Origin, &m.AdminLocked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Model{}, ErrNotFound
 	}
@@ -433,10 +382,10 @@ func (s *Store) CreateModel(ctx context.Context, m catalog.Model) (catalog.Model
 		return catalog.Model{}, err
 	}
 	var id int64
-	err = s.pool.QueryRow(ctx, `insert into models (provider_id, model_key, display_name, capabilities, context_window, is_free, platform_servable, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked)
-		values ($1, $2, $3, $4::jsonb, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12, $13, $14, $15, $16, $17, 'admin', true)
+	err = s.pool.QueryRow(ctx, `insert into models (provider_id, model_key, display_name, capabilities, context_window, is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked)
+		values ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8::jsonb, $9, $10, $11, $12, $13, $14, $15, $16, 'admin', true)
 		returning id`,
-		m.ProviderID, m.ModelKey, m.DisplayName, caps, m.ContextWindow, m.IsFree, m.PlatformServable, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps).Scan(&id)
+		m.ProviderID, m.ModelKey, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps).Scan(&id)
 	if isUniqueViolation(err) {
 		return catalog.Model{}, ErrConflict
 	}
@@ -476,11 +425,10 @@ func (s *Store) UpdateModel(ctx context.Context, m catalog.Model) (catalog.Model
 			quota = $6::jsonb, quirks = $7::jsonb, priority = $8, enabled = $9,
 			group_id = $10, price_input_micro = $11, price_output_micro = $12,
 			price_cache_read_micro = $13, price_cache_write_micro = $14, discount_bps = $15,
-			platform_servable = $16,
 			admin_locked = true
 		where id = $1
-		returning id, provider_id, model_key, display_name, capabilities, coalesce(context_window, 0), is_free, platform_servable, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked`,
-		m.ID, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps, m.PlatformServable)
+		returning id, provider_id, model_key, display_name, capabilities, coalesce(context_window, 0), is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked`,
+		m.ID, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps)
 	out, err := scanModel(row)
 	if err != nil {
 		return catalog.Model{}, err
@@ -506,175 +454,6 @@ func (s *Store) FindModelsByKey(ctx context.Context, modelKey string) ([]catalog
 		out = append(out, m)
 	}
 	return out, rows.Err()
-}
-
-// ---------------------------------------------------------------- credentials
-
-const credentialColumns = `id, user_id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled, last_checked_at, last_error_code, created_at, revoked_at, endpoint_id`
-
-func scanCredential(row pgx.Row) (Credential, error) {
-	var c Credential
-	err := row.Scan(&c.ID, &c.UserID, &c.ProviderID, &c.Label, &c.KeyCiphertext, &c.KeyNonce, &c.KeyFingerprint, &c.KeyHint, &c.Status, &c.Enabled, &c.LastCheckedAt, &c.LastErrorCode, &c.CreatedAt, &c.RevokedAt, &c.EndpointID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Credential{}, ErrNotFound
-	}
-	return c, err
-}
-
-// CreateCredential inserts an encrypted credential. Duplicate fingerprint
-// returns ErrConflict.
-func (s *Store) CreateCredential(ctx context.Context, c Credential) (Credential, error) {
-	row := s.pool.QueryRow(ctx, `insert into credentials (id, user_id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled, endpoint_id)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, 'unknown', true, $9) returning `+credentialColumns,
-		c.ID, c.UserID, c.ProviderID, c.Label, c.KeyCiphertext, c.KeyNonce, c.KeyFingerprint, c.KeyHint, c.EndpointID)
-	out, err := scanCredential(row)
-	if isUniqueViolation(err) {
-		return Credential{}, ErrConflict
-	}
-	return out, err
-}
-
-// ListCredentials returns active (non-revoked) credentials for a user.
-func (s *Store) ListCredentials(ctx context.Context, userID int64) ([]Credential, error) {
-	rows, err := s.pool.Query(ctx, `select `+credentialColumns+` from credentials where user_id = $1 and revoked_at is null order by created_at desc`, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Credential
-	for rows.Next() {
-		c, err := scanCredential(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
-// GetCredential returns one active credential owned by userID.
-func (s *Store) GetCredential(ctx context.Context, userID int64, id uuid.UUID) (Credential, error) {
-	return scanCredential(s.pool.QueryRow(ctx, `select `+credentialColumns+` from credentials where id = $1 and user_id = $2 and revoked_at is null`, id, userID))
-}
-
-// CountActiveCredentials counts non-revoked credentials for plan enforcement.
-func (s *Store) CountActiveCredentials(ctx context.Context, userID int64) (int, error) {
-	var n int
-	err := s.pool.QueryRow(ctx, `select count(*) from credentials where user_id = $1 and revoked_at is null`, userID).Scan(&n)
-	return n, err
-}
-
-// RevokeCredential soft-deletes a credential owned by userID.
-func (s *Store) RevokeCredential(ctx context.Context, userID int64, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `update credentials set revoked_at = now(), enabled = false, status = 'revoked' where id = $1 and user_id = $2 and revoked_at is null`, id, userID)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-// UpdateCredentialStatus records the outcome of a test or upstream call.
-func (s *Store) UpdateCredentialStatus(ctx context.Context, id uuid.UUID, status, errCode string) error {
-	_, err := s.pool.Exec(ctx, `update credentials set status = $2, last_error_code = nullif($3, ''), last_checked_at = now() where id = $1`, id, status, errCode)
-	return err
-}
-
-// GetCredentialByEndpoint returns the active credential attached to one of
-// userID's custom endpoints.
-func (s *Store) GetCredentialByEndpoint(ctx context.Context, userID int64, endpointID uuid.UUID) (Credential, error) {
-	return scanCredential(s.pool.QueryRow(ctx, `select `+credentialColumns+` from credentials where endpoint_id = $1 and user_id = $2 and revoked_at is null order by created_at desc limit 1`, endpointID, userID))
-}
-
-// ---------------------------------------------------------------- custom endpoints
-
-const endpointColumns = `id, user_id, name, base_url, models, created_at`
-
-func scanEndpoint(row pgx.Row) (UserEndpoint, error) {
-	var e UserEndpoint
-	var models []byte
-	err := row.Scan(&e.ID, &e.UserID, &e.Name, &e.BaseURL, &models, &e.CreatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return UserEndpoint{}, ErrNotFound
-	}
-	if err != nil {
-		return UserEndpoint{}, err
-	}
-	if len(models) > 0 {
-		if err := json.Unmarshal(models, &e.Models); err != nil {
-			return UserEndpoint{}, fmt.Errorf("decode endpoint models: %w", err)
-		}
-	}
-	if e.Models == nil {
-		e.Models = []string{}
-	}
-	return e, nil
-}
-
-// CreateUserEndpointWithCredential inserts a custom endpoint and its encrypted
-// credential in one transaction.
-func (s *Store) CreateUserEndpointWithCredential(ctx context.Context, ep UserEndpoint, c Credential) error {
-	models, err := json.Marshal(ep.Models)
-	if err != nil {
-		return err
-	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, `insert into user_endpoints (id, user_id, name, base_url, models) values ($1, $2, $3, $4, $5)`,
-		ep.ID, ep.UserID, ep.Name, ep.BaseURL, models); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `insert into credentials (id, user_id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled, endpoint_id)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, 'unknown', true, $9)`,
-		c.ID, c.UserID, c.ProviderID, c.Label, c.KeyCiphertext, c.KeyNonce, c.KeyFingerprint, c.KeyHint, ep.ID); err != nil {
-		if isUniqueViolation(err) {
-			return ErrConflict
-		}
-		return err
-	}
-	return tx.Commit(ctx)
-}
-
-// ListUserEndpoints returns all custom endpoints owned by userID.
-func (s *Store) ListUserEndpoints(ctx context.Context, userID int64) ([]UserEndpoint, error) {
-	rows, err := s.pool.Query(ctx, `select `+endpointColumns+` from user_endpoints where user_id = $1 order by created_at desc`, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []UserEndpoint
-	for rows.Next() {
-		e, err := scanEndpoint(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
-}
-
-// GetUserEndpoint returns one custom endpoint owned by userID.
-func (s *Store) GetUserEndpoint(ctx context.Context, userID int64, id uuid.UUID) (UserEndpoint, error) {
-	return scanEndpoint(s.pool.QueryRow(ctx, `select `+endpointColumns+` from user_endpoints where id = $1 and user_id = $2`, id, userID))
-}
-
-// DeleteUserEndpoint removes a custom endpoint owned by userID. Credentials
-// pointing at it are removed by the foreign key cascade.
-func (s *Store) DeleteUserEndpoint(ctx context.Context, userID int64, id uuid.UUID) error {
-	tag, err := s.pool.Exec(ctx, `delete from user_endpoints where id = $1 and user_id = $2`, id, userID)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
 }
 
 // ---------------------------------------------------------------- API tokens
@@ -756,62 +535,13 @@ func (s *Store) TouchToken(ctx context.Context, id uuid.UUID) error {
 	return err
 }
 
-// ---------------------------------------------------------------- quota
-
-// ConsumeRequest atomically consumes one request in a fixed window. A limit of
-// zero means unlimited. It returns false when the window is exhausted.
-func (s *Store) ConsumeRequest(ctx context.Context, credentialID uuid.UUID, modelKey, kind string, windowStart time.Time, limit int) (bool, error) {
-	var n int
-	err := s.pool.QueryRow(ctx, `
-		insert into quota_windows (credential_id, model_key, window_kind, window_start, requests)
-		values ($1, $2, $3, $4, 1)
-		on conflict (credential_id, model_key, window_kind, window_start)
-		do update set requests = quota_windows.requests + 1
-		where $5::int = 0 or quota_windows.requests < $5
-		returning requests`, credentialID, modelKey, kind, windowStart, limit).Scan(&n)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// ReserveTokens atomically reserves input tokens against a token window. A
-// limit of zero means unlimited.
-func (s *Store) ReserveTokens(ctx context.Context, credentialID uuid.UUID, modelKey, kind string, windowStart time.Time, limit, tokens int) (bool, error) {
-	var n int64
-	err := s.pool.QueryRow(ctx, `
-		insert into quota_windows (credential_id, model_key, window_kind, window_start, input_tokens)
-		values ($1, $2, $3, $4, $5)
-		on conflict (credential_id, model_key, window_kind, window_start)
-		do update set input_tokens = quota_windows.input_tokens + $5
-		where $6::int = 0 or quota_windows.input_tokens + quota_windows.output_tokens + $5 <= $6
-		returning input_tokens`, credentialID, modelKey, kind, windowStart, tokens, limit).Scan(&n)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// AddOutputTokens records actual completion tokens after a response.
-func (s *Store) AddOutputTokens(ctx context.Context, credentialID uuid.UUID, modelKey, kind string, windowStart time.Time, tokens int) error {
-	_, err := s.pool.Exec(ctx, `update quota_windows set output_tokens = output_tokens + $5 where credential_id = $1 and model_key = $2 and window_kind = $3 and window_start = $4`,
-		credentialID, modelKey, kind, windowStart, tokens)
-	return err
-}
-
 // ---------------------------------------------------------------- usage
 
 // InsertUsageEvent appends one usage record.
 func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) error {
-	_, err := s.pool.Exec(ctx, `insert into usage_events (user_id, api_token_id, credential_id, platform_key_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, error_code, route_source, model_id, cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_tokens, cache_write_tokens, cache_read_price_micro, cache_write_price_micro)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nullif($12, ''), nullif($13, ''), $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
-		e.UserID, e.APITokenID, e.CredentialID, e.PlatformKeyID, e.ProviderID, e.ModelKey, e.RequestID, e.InputTokens, e.OutputTokens, e.LatencyMS, e.Status, e.ErrorCode, e.RouteSource, e.ModelID, e.CostMicro, e.DiscountBps, e.InputPriceMicro, e.OutputPriceMicro, e.CacheReadTokens, e.CacheWriteTokens, e.CacheReadPriceMicro, e.CacheWritePriceMicro)
+	_, err := s.pool.Exec(ctx, `insert into usage_events (user_id, api_token_id, platform_key_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, error_code, model_id, cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_tokens, cache_write_tokens, cache_read_price_micro, cache_write_price_micro)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nullif($11, ''), $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
+		e.UserID, e.APITokenID, e.PlatformKeyID, e.ProviderID, e.ModelKey, e.RequestID, e.InputTokens, e.OutputTokens, e.LatencyMS, e.Status, e.ErrorCode, e.ModelID, e.CostMicro, e.DiscountBps, e.InputPriceMicro, e.OutputPriceMicro, e.CacheReadTokens, e.CacheWriteTokens, e.CacheReadPriceMicro, e.CacheWritePriceMicro)
 	return err
 }
 
@@ -821,7 +551,7 @@ func (s *Store) ListUsageEvents(ctx context.Context, userID int64, since time.Ti
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.pool.Query(ctx, `select id, user_id, api_token_id, credential_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, coalesce(error_code, ''), coalesce(route_source, ''), model_id, cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_tokens, cache_write_tokens, cache_read_price_micro, cache_write_price_micro, created_at
+	rows, err := s.pool.Query(ctx, `select id, user_id, api_token_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, coalesce(error_code, ''), model_id, cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_tokens, cache_write_tokens, cache_read_price_micro, cache_write_price_micro, created_at
 		from usage_events where user_id = $1 and created_at >= $2 order by created_at desc limit $3`, userID, since, limit)
 	if err != nil {
 		return nil, err
@@ -830,7 +560,7 @@ func (s *Store) ListUsageEvents(ctx context.Context, userID int64, since time.Ti
 	var out []UsageEvent
 	for rows.Next() {
 		var e UsageEvent
-		if err := rows.Scan(&e.ID, &e.UserID, &e.APITokenID, &e.CredentialID, &e.ProviderID, &e.ModelKey, &e.RequestID, &e.InputTokens, &e.OutputTokens, &e.LatencyMS, &e.Status, &e.ErrorCode, &e.RouteSource, &e.ModelID, &e.CostMicro, &e.DiscountBps, &e.InputPriceMicro, &e.OutputPriceMicro, &e.CacheReadTokens, &e.CacheWriteTokens, &e.CacheReadPriceMicro, &e.CacheWritePriceMicro, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.UserID, &e.APITokenID, &e.ProviderID, &e.ModelKey, &e.RequestID, &e.InputTokens, &e.OutputTokens, &e.LatencyMS, &e.Status, &e.ErrorCode, &e.ModelID, &e.CostMicro, &e.DiscountBps, &e.InputPriceMicro, &e.OutputPriceMicro, &e.CacheReadTokens, &e.CacheWriteTokens, &e.CacheReadPriceMicro, &e.CacheWritePriceMicro, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

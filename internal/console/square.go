@@ -68,22 +68,8 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	creds, err := s.store.ListCredentials(r.Context(), u.ID)
-	if err != nil {
-		s.logger.Error("square: list credentials", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	byok := make(map[string]bool)
-	if s.gateway.BYOKEnabled() {
-		for _, c := range creds {
-			if c.Enabled && c.Status != "invalid" && c.Status != "revoked" && c.EndpointID == nil {
-				byok[c.ProviderID] = true
-			}
-		}
-	}
 	platformProviders := make(map[string]bool)
-	if s.gateway.PlatformPoolEnabled() && plans.For(u.Plan).PlatformAllowed() {
+	if plans.For(u.Plan).PlatformAllowed() {
 		pids, err := s.store.ListPlatformProviderIDs(r.Context())
 		if err != nil {
 			s.logger.Error("square: platform providers", "error", err)
@@ -131,11 +117,8 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 			return
 		}
-		sources := make([]string, 0, 2)
-		if byok[m.ProviderID] {
-			sources = append(sources, "byok")
-		}
-		canPlatform := s.gateway.PlatformPoolEnabled() && plans.For(u.Plan).PlatformAllowed() && m.PlatformServable && platformProviders[m.ProviderID] && m.Enabled
+		sources := make([]string, 0, 1)
+		canPlatform := plans.For(u.Plan).PlatformAllowed() && platformProviders[m.ProviderID] && m.Enabled
 		if canPlatform {
 			sources = append(sources, "platform")
 		}
@@ -183,11 +166,10 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"models":        out,
-		"groups":        groupOut,
-		"wallet":        walletView(wallet, 0),
-		"platform_pool": s.gateway.PlatformPoolEnabled(),
-		"plan":          u.Plan,
+		"models": out,
+		"groups": groupOut,
+		"wallet": walletView(wallet, 0),
+		"plan":   u.Plan,
 		"platform_limits": map[string]int{
 			"rpm": plans.For(u.Plan).PlatformRPM,
 			"rpd": plans.For(u.Plan).PlatformRPD,

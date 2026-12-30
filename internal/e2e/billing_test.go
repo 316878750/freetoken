@@ -162,7 +162,7 @@ func TestBillingPlatformModel(t *testing.T) {
 	var inPrice, outPrice, cacheReadPrice int64
 	var cacheReadTokens, cacheWriteTokens int
 	if err := e.pool.QueryRow(ctx, `select cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_price_micro, cache_read_tokens, cache_write_tokens
-		from usage_events where user_id = $1 and route_source = 'platform' and status = 'ok' order by created_at desc limit 1`, davUser.ID).
+		from usage_events where user_id = $1 and status = 'ok' order by created_at desc limit 1`, davUser.ID).
 		Scan(&cost, &discount, &inPrice, &outPrice, &cacheReadPrice, &cacheReadTokens, &cacheWriteTokens); err != nil {
 		t.Fatalf("load usage event: %v", err)
 	}

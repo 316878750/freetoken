@@ -110,94 +110,36 @@ func callFrom(ctx context.Context) *callContext {
 }
 
 func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
-	cc := callFrom(r.Context())
 	models, err := s.store.ListModels(r.Context())
 	if err != nil {
 		s.logger.Error("list models failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	creds, err := s.store.ListCredentials(r.Context(), cc.user.ID)
+	// Providers backed by the platform key pool expose their enabled models.
+	// Priced models are billed to the wallet, free models cost nothing.
+	pids, err := s.store.ListPlatformProviderIDs(r.Context())
 	if err != nil {
-		s.logger.Error("list credentials failed", "error", err)
+		s.logger.Error("list platform providers failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	usable := make(map[string]bool)
-	usableEndpoints := make(map[string]bool)
-	if s.gateway.BYOKEnabled() {
-		for _, c := range creds {
-			if c.Enabled && c.Status != "invalid" && c.Status != "revoked" && c.EndpointID == nil {
-				usable[c.ProviderID] = true
-			}
-		}
-	}
-	if s.gateway.CustomProvidersEnabled() && s.gateway.BYOKEnabled() {
-		for _, c := range creds {
-			if c.Enabled && c.Status != "invalid" && c.Status != "revoked" && c.EndpointID != nil {
-				usableEndpoints[c.EndpointID.String()] = true
-			}
-		}
-	}
-	// Providers backed by the platform key pool expose their platform-servable
-	// models even without a personal credential. Eligibility is platform_servable,
-	// not is_free: priced models are billed to the wallet.
-	platformProviders := make(map[string]bool)
-	if s.gateway.PlatformPoolEnabled() {
-		pids, err := s.store.ListPlatformProviderIDs(r.Context())
-		if err != nil {
-			s.logger.Error("list platform providers failed", "error", err)
-			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-			return
-		}
-		for _, pid := range pids {
-			platformProviders[pid] = true
-		}
+	platformProviders := make(map[string]bool, len(pids))
+	for _, pid := range pids {
+		platformProviders[pid] = true
 	}
 	data := make([]map[string]any, 0)
 	for _, m := range models {
-		source := ""
-		if usable[m.ProviderID] {
-			source = "byok"
-		} else if platformProviders[m.ProviderID] && m.PlatformServable {
-			source = "platform"
-		} else {
+		if !platformProviders[m.ProviderID] {
 			continue
 		}
 		data = append(data, map[string]any{
-			"id":                 m.QualifiedID(),
-			"object":             "model",
-			"created":            0,
-			"owned_by":           m.ProviderID,
-			"root":               m.ModelKey,
-			"x_freetoken_source": source,
+			"id":       m.QualifiedID(),
+			"object":   "model",
+			"created":  0,
+			"owned_by": m.ProviderID,
+			"root":     m.ModelKey,
 		})
-	}
-	// Custom endpoints are BYOK as well: when BYOK is disabled on this server
-	// (FREETOKEN_ALLOW_BYOK=false, the default), stored endpoints must not show
-	// up in /v1/models even if FREETOKEN_ALLOW_CUSTOM_PROVIDERS=true.
-	if s.gateway.CustomProvidersEnabled() && s.gateway.BYOKEnabled() {
-		endpoints, err := s.store.ListUserEndpoints(r.Context(), cc.user.ID)
-		if err != nil {
-			s.logger.Error("list endpoints failed", "error", err)
-			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-			return
-		}
-		for _, ep := range endpoints {
-			if !usableEndpoints[ep.ID.String()] {
-				continue
-			}
-			pid := "custom:" + ep.ID.String()
-			for _, mk := range ep.Models {
-				data = append(data, map[string]any{
-					"id":       pid + "/" + mk,
-					"object":   "model",
-					"created":  0,
-					"owned_by": pid,
-					"root":     mk,
-				})
-			}
-		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
@@ -249,7 +191,6 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Provider", outcome.Candidate.Provider.ID)
 	w.Header().Set("X-Model", outcome.Candidate.Model.ModelKey)
 	w.Header().Set("X-Fallback-Count", itoa(len(outcome.Attempts)))
-	w.Header().Set("X-Route-Source", outcome.Source)
 
 	// The client may already be gone before we relay; release any wallet hold
 	// so an aborted request never leaves money on hold.

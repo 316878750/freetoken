@@ -1,14 +1,16 @@
-// Command smoke exercises the full BYOK flow against a running freetoken
-// instance and the real Groq / Cerebras / OpenRouter APIs.
+// Command smoke exercises the platform flow against a running freetoken
+// instance: it registers a throwaway account on the console API, mints a
+// platform token, lists the models exposed by the platform key pool, then
+// sends one streaming chat completion per provider plus one "auto" request to
+// verify routing and fallback.
 //
-// It registers a throwaway account on the console API, stores whichever
-// provider keys are present in GROQ_API_KEY, CEREBRAS_API_KEY and
-// OPENROUTER_API_KEY, mints a platform token, then sends one streaming chat
-// completion per provider plus one "auto" request to verify fallback routing.
+// The upstream keys are supplied by the platform administrator (channel
+// management -> platform keys); the smoke account never holds any upstream
+// credential.
 //
 // Usage:
 //
-//	GROQ_API_KEY=... CEREBRAS_API_KEY=... OPENROUTER_API_KEY=... go run ./cmd/smoke
+//	go run ./cmd/smoke -console http://127.0.0.1:8081 -api http://127.0.0.1:8080
 package main
 
 import (
@@ -26,16 +28,8 @@ import (
 	"time"
 )
 
-type providerKey struct {
-	id  string
-	env string
-}
-
-var providerKeys = []providerKey{
-	{"groq", "GROQ_API_KEY"},
-	{"cerebras", "CEREBRAS_API_KEY"},
-	{"openrouter", "OPENROUTER_API_KEY"},
-}
+// providerOrder is the order in which the per-provider checks are reported.
+var providerOrder = []string{"groq", "cerebras", "openrouter"}
 
 type streamResult struct {
 	provider     string
@@ -63,17 +57,6 @@ func main() {
 	*consoleURL = strings.TrimRight(*consoleURL, "/")
 	*apiURL = strings.TrimRight(*apiURL, "/")
 
-	keys := map[string]string{}
-	for _, pk := range providerKeys {
-		if v := strings.TrimSpace(os.Getenv(pk.env)); v != "" {
-			keys[pk.id] = v
-		}
-	}
-	if len(keys) == 0 {
-		fmt.Fprintln(os.Stderr, "smoke: no provider keys found; set at least one of GROQ_API_KEY, CEREBRAS_API_KEY, OPENROUTER_API_KEY")
-		os.Exit(2)
-	}
-
 	jar, _ := cookiejar.New(nil)
 	client := &http.Client{Jar: jar}
 
@@ -92,18 +75,6 @@ func main() {
 	}
 	fmt.Printf("console account: %s / %s\n", em, pw)
 
-	for _, pk := range providerKeys {
-		key, ok := keys[pk.id]
-		if !ok {
-			fmt.Printf("skip  %-10s (%s not set)\n", pk.id, pk.env)
-			continue
-		}
-		if err := addCredential(client, *consoleURL, pk.id, key); err != nil {
-			fatalf("add %s credential: %v", pk.id, err)
-		}
-		fmt.Printf("key   %-10s stored (encrypted)\n", pk.id)
-	}
-
 	token, err := createToken(client, *consoleURL, "smoke")
 	if err != nil {
 		fatalf("create platform token: %v", err)
@@ -114,19 +85,16 @@ func main() {
 	if err != nil {
 		fatalf("list models: %v", err)
 	}
+	if len(modelsByProvider) == 0 {
+		fatalf("the platform pool exposes no models; ask an administrator to add a platform key to a channel first")
+	}
 
+	providers := orderedProviders(modelsByProvider)
 	var results []streamResult
-	for _, pk := range providerKeys {
-		if _, ok := keys[pk.id]; !ok {
-			continue
-		}
-		model := modelsByProvider[pk.id]
-		if model == "" {
-			results = append(results, streamResult{provider: pk.id, requested: "(none)", errMsg: "no model exposed for provider"})
-			continue
-		}
+	for _, provider := range providers {
+		model := modelsByProvider[provider]
 		res := streamChat(client, *apiURL, token, model)
-		res.provider = pk.id
+		res.provider = provider
 		results = append(results, res)
 	}
 
@@ -148,6 +116,32 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Printf("\nall %d streaming checks passed\n", len(results))
+}
+
+func orderedProviders(byProvider map[string]string) []string {
+	seen := make(map[string]bool, len(byProvider))
+	out := make([]string, 0, len(byProvider))
+	for _, p := range providerOrder {
+		if _, ok := byProvider[p]; ok {
+			out = append(out, p)
+			seen[p] = true
+		}
+	}
+	rest := make([]string, 0, len(byProvider))
+	for p := range byProvider {
+		if !seen[p] {
+			rest = append(rest, p)
+		}
+	}
+	// Deterministic order for any additional providers.
+	for i := 0; i < len(rest); i++ {
+		for j := i + 1; j < len(rest); j++ {
+			if rest[j] < rest[i] {
+				rest[i], rest[j] = rest[j], rest[i]
+			}
+		}
+	}
+	return append(out, rest...)
 }
 
 func fatalf(format string, args ...any) {
@@ -183,23 +177,6 @@ func registerOrLogin(client *http.Client, consoleURL, email, password string) er
 		if status == http.StatusOK {
 			return nil
 		}
-	}
-	return fmt.Errorf("status %d: %s", status, apiErrorMessage(body))
-}
-
-func addCredential(client *http.Client, consoleURL, providerID, apiKey string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	status, body, err := consoleJSON(ctx, client, http.MethodPost, consoleURL+"/api/credentials", map[string]string{
-		"provider_id": providerID,
-		"api_key":     apiKey,
-		"label":       "smoke",
-	})
-	if err != nil {
-		return err
-	}
-	if status == http.StatusCreated || status == http.StatusOK {
-		return nil
 	}
 	return fmt.Errorf("status %d: %s", status, apiErrorMessage(body))
 }
@@ -251,6 +228,8 @@ func consoleJSON(ctx context.Context, client *http.Client, method, url string, p
 
 // ------------------------------------------------------------ data-plane calls
 
+// listModels returns one model id per provider from GET /v1/models. Only
+// providers backed by the platform key pool are listed by the server.
 func listModels(client *http.Client, apiURL, token string) (map[string]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -279,6 +258,9 @@ func listModels(client *http.Client, apiURL, token string) (map[string]string, e
 	}
 	pick := map[string]string{}
 	for _, m := range out.Data {
+		// Prefer the provider's highest-priority (lowest cost) model: /v1/models
+		// is already ordered by priority, and an explicit provider/model pins
+		// routing instead of falling back through "auto".
 		if _, ok := pick[m.OwnedBy]; !ok {
 			pick[m.OwnedBy] = m.ID
 		}

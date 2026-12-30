@@ -74,7 +74,7 @@ func (s *Server) mountAdminRoutes(r chi.Router) {
 var providerIDPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,31}$`)
 
 func validateProviderID(id string) string {
-	if id == "custom" || id == "auto" || strings.HasPrefix(id, "custom:") {
+	if id == "auto" {
 		return "provider id is reserved"
 	}
 	if !providerIDPattern.MatchString(id) {
@@ -288,10 +288,6 @@ func (s *Server) handleAdminCreateProvider(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleAdminUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
-	if id == "custom" {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_provider", "the placeholder custom provider cannot be edited")
-		return
-	}
 	existing, err := s.store.GetProviderAny(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -452,12 +448,10 @@ type modelPatch struct {
 	Capabilities  *catalog.Capabilities `json:"capabilities"`
 	ContextWindow *int                  `json:"context_window"`
 	IsFree        *bool                 `json:"is_free"`
-	// PlatformServable toggles platform-pool routing/selling for this model.
-	PlatformServable *bool          `json:"platform_servable"`
-	Quota            *catalog.Quota `json:"quota"`
-	Priority         *int           `json:"priority"`
-	Enabled          *bool          `json:"enabled"`
-	GroupID          *int64         `json:"group_id"`
+	Quota         *catalog.Quota        `json:"quota"`
+	Priority      *int                  `json:"priority"`
+	Enabled       *bool                 `json:"enabled"`
+	GroupID       *int64                `json:"group_id"`
 	// Price fields are micro-CNY per million tokens.
 	PriceInputMicro      *int64 `json:"price_input_micro"`
 	PriceOutputMicro     *int64 `json:"price_output_micro"`
@@ -516,7 +510,6 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 		Capabilities         *catalog.Capabilities `json:"capabilities"`
 		ContextWindow        *int                  `json:"context_window"`
 		IsFree               *bool                 `json:"is_free"`
-		PlatformServable     *bool                 `json:"platform_servable"`
 		Quota                *catalog.Quota        `json:"quota"`
 		Priority             *int                  `json:"priority"`
 		Enabled              *bool                 `json:"enabled"`
@@ -546,16 +539,13 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	m := catalog.Model{
-		ProviderID:  providerID,
-		ModelKey:    strings.TrimSpace(req.ModelKey),
-		DisplayName: req.DisplayName,
-		IsFree:      true,
-		// Platform pool eligibility is decoupled from is_free; new models are
-		// servable by default unless the administrator opts out.
-		PlatformServable: true,
-		Priority:         100,
-		Enabled:          true,
-		Capabilities:     catalog.Capabilities{Chat: true},
+		ProviderID:   providerID,
+		ModelKey:     strings.TrimSpace(req.ModelKey),
+		DisplayName:  req.DisplayName,
+		IsFree:       true,
+		Priority:     100,
+		Enabled:      true,
+		Capabilities: catalog.Capabilities{Chat: true},
 	}
 	if req.Capabilities != nil {
 		m.Capabilities = *req.Capabilities
@@ -565,9 +555,6 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.IsFree != nil {
 		m.IsFree = *req.IsFree
-	}
-	if req.PlatformServable != nil {
-		m.PlatformServable = *req.PlatformServable
 	}
 	if req.Quota != nil {
 		m.Quota = *req.Quota
@@ -665,9 +652,6 @@ func (s *Server) handleAdminUpdateModel(w http.ResponseWriter, r *http.Request) 
 	}
 	if patch.IsFree != nil {
 		existing.IsFree = *patch.IsFree
-	}
-	if patch.PlatformServable != nil {
-		existing.PlatformServable = *patch.PlatformServable
 	}
 	if patch.Quota != nil {
 		existing.Quota = *patch.Quota
@@ -803,7 +787,7 @@ func (s *Server) handleAdminCreatePlatformKey(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if provider.TosStatus == "forbidden" {
-		httpx.WriteError(w, http.StatusForbidden, "provider_not_allowed", "this provider forbids platform-side key pooling; only user-provided keys may be used")
+		httpx.WriteError(w, http.StatusForbidden, "provider_not_allowed", "this provider forbids platform-side key pooling; set its ToS status to allowed or caution first")
 		return
 	}
 	var req struct {

@@ -1,5 +1,5 @@
-// Package console serves the control-plane API: registration, login, provider
-// credentials, platform tokens and usage. It is meant to listen on loopback
+// Package console serves the control-plane API: registration, login, platform
+// tokens, usage and the admin console. It is meant to listen on loopback
 // (or a private network / reverse proxy) and never shares a listener with the
 // public data plane.
 package console
@@ -7,9 +7,7 @@ package console
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -90,17 +88,6 @@ func (s *Server) Router() http.Handler {
 			r.Post("/auth/logout", s.handleLogout)
 			r.Get("/me", s.handleMe)
 			r.Get("/catalog", s.handleCatalog)
-
-			r.Get("/credentials", s.handleListCredentials)
-			r.Post("/credentials", s.handleCreateCredential)
-			r.Delete("/credentials/{id}", s.handleDeleteCredential)
-			r.Post("/credentials/{id}/test", s.handleTestCredential)
-
-			r.Get("/endpoints", s.handleListEndpoints)
-			r.Post("/endpoints", s.handleCreateEndpoint)
-			r.Post("/endpoints/discover", s.handleDiscoverModels)
-			r.Delete("/endpoints/{id}", s.handleDeleteEndpoint)
-			r.Post("/endpoints/{id}/test", s.handleTestEndpoint)
 
 			r.Get("/tokens", s.handleListTokens)
 			r.Post("/tokens", s.handleCreateToken)
@@ -356,7 +343,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": u, "limits": plans.For(u.Plan), "features": s.customFeatures()})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": u, "limits": plans.For(u.Plan)})
 }
 
 // ---------------------------------------------------------------- catalog
@@ -375,185 +362,6 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"providers": providers, "models": models})
-}
-
-// ---------------------------------------------------------------- credentials
-
-func (s *Server) handleListCredentials(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r.Context())
-	creds, err := s.store.ListCredentials(r.Context(), u.ID)
-	if err != nil {
-		s.logger.Error("list credentials failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	if creds == nil {
-		creds = []store.Credential{}
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"credentials": creds})
-}
-
-func (s *Server) handleCreateCredential(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r.Context())
-	if !s.requireBYOK(w) {
-		return
-	}
-	var req struct {
-		ProviderID string `json:"provider_id"`
-		APIKey     string `json:"api_key"`
-		Label      string `json:"label"`
-	}
-	if status, msg, err := httpx.DecodeJSON(w, r, &req, 8<<10); err != nil {
-		httpx.WriteError(w, status, "invalid_request", msg)
-		return
-	}
-	providerID := strings.TrimSpace(req.ProviderID)
-	apiKey := strings.TrimSpace(req.APIKey)
-	label := strings.TrimSpace(req.Label)
-	if providerID == "custom" {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_provider", "use POST /api/endpoints to add a custom OpenAI-compatible endpoint")
-		return
-	}
-	if len(apiKey) < 8 || len(apiKey) > 512 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key must be between 8 and 512 characters")
-		return
-	}
-	if utf8.RuneCountInString(label) > 60 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_label", "label must be at most 60 characters")
-		return
-	}
-	provider, err := s.store.GetProvider(r.Context(), providerID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			httpx.WriteError(w, http.StatusBadRequest, "unknown_provider", "unknown or disabled provider")
-			return
-		}
-		s.logger.Error("get provider failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	if provider.TosStatus == "forbidden" {
-		httpx.WriteError(w, http.StatusForbidden, "provider_not_allowed", "this provider is not available on the platform")
-		return
-	}
-	if !s.gateway.BYOKEnabled() {
-		httpx.WriteError(w, http.StatusForbidden, "byok_disabled",
-			"user-owned provider keys are disabled on this server; create an API token and use the platform key pool instead")
-		return
-	}
-
-	limits := plans.For(u.Plan)
-	count, err := s.store.CountActiveCredentials(r.Context(), u.ID)
-	if err != nil {
-		s.logger.Error("count credentials failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	if count >= limits.Credentials {
-		httpx.WriteError(w, http.StatusForbidden, "plan_limit", "credential limit reached for your plan; remove a key or upgrade")
-		return
-	}
-
-	dek, err := s.userDEK(r.Context(), u.ID)
-	if err != nil {
-		s.logger.Error("user dek failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	credID := uuid.New()
-	nonce, ciphertext, err := s.vault.EncryptCredential(dek, u.ID, credID.String(), providerID, apiKey)
-	if err != nil {
-		s.logger.Error("encrypt credential failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	cred, err := s.store.CreateCredential(r.Context(), store.Credential{
-		ID:             credID,
-		UserID:         u.ID,
-		ProviderID:     providerID,
-		Label:          label,
-		KeyCiphertext:  ciphertext,
-		KeyNonce:       nonce,
-		KeyFingerprint: s.vault.Fingerprint(providerID, apiKey),
-		KeyHint:        vault.KeyHint(apiKey),
-	})
-	if err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			httpx.WriteError(w, http.StatusConflict, "credential_exists", "this key is already added for this provider")
-			return
-		}
-		s.logger.Error("create credential failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	s.audit(r, u.ID, "credential.create", "credential", cred.ID.String(), map[string]any{"provider_id": providerID})
-	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"credential": cred})
-}
-
-func (s *Server) userDEK(ctx context.Context, userID int64) ([]byte, error) {
-	wrapped, _, err := s.store.GetUserDEK(ctx, userID)
-	if errors.Is(err, store.ErrNotFound) {
-		dek, gerr := s.vault.GenerateDEK()
-		if gerr != nil {
-			return nil, gerr
-		}
-		w, werr := s.vault.WrapDEK(userID, dek)
-		if werr != nil {
-			return nil, werr
-		}
-		if eerr := s.store.EnsureUserDEK(ctx, userID, w, s.vault.KEKVersion()); eerr != nil {
-			return nil, eerr
-		}
-		// Re-read so a concurrent first insert converges on the stored DEK.
-		wrapped, _, err = s.store.GetUserDEK(ctx, userID)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return s.vault.UnwrapDEK(userID, wrapped)
-}
-
-func (s *Server) handleDeleteCredential(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r.Context())
-	id, err := uuid.Parse(chi.URLParam(r, "id"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "credential id is not a valid UUID")
-		return
-	}
-	if err := s.store.RevokeCredential(r.Context(), u.ID, id); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "credential not found")
-			return
-		}
-		s.logger.Error("revoke credential failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	s.audit(r, u.ID, "credential.revoke", "credential", id.String(), nil)
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) handleTestCredential(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r.Context())
-	id, err := uuid.Parse(chi.URLParam(r, "id"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "credential id is not a valid UUID")
-		return
-	}
-	cred, err := s.store.GetCredential(r.Context(), u.ID, id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "credential not found")
-			return
-		}
-		s.logger.Error("get credential failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	status, detail := s.gateway.TestCredential(ctx, u, cred)
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"status": status, "detail": detail})
 }
 
 // ---------------------------------------------------------------- tokens
@@ -675,12 +483,6 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
-	credCount, err := s.store.CountActiveCredentials(r.Context(), u.ID)
-	if err != nil {
-		s.logger.Error("count credentials failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
 	tokenCount, err := s.store.CountActiveTokens(r.Context(), u.ID)
 	if err != nil {
 		s.logger.Error("count tokens failed", "error", err)
@@ -716,8 +518,6 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"user":          u,
 		"limits":        limits,
-		"features":      s.customFeatures(),
-		"credentials":   credCount,
 		"tokens":        tokenCount,
 		"usage_last_7d": sum,
 		"wallet":        walletView(wallet, todaySpent),
@@ -735,39 +535,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ---------------------------------------------------------------- custom endpoints
-
-type endpointView struct {
-	store.UserEndpoint
-	Credential *store.Credential `json:"credential,omitempty"`
-}
-
-func (s *Server) customFeatures() map[string]bool {
-	return map[string]bool{
-		"custom_providers": s.cfg.AllowCustomProviders,
-		"platform_pool":    s.cfg.PlatformPoolEnabled,
-		"byok":             s.cfg.AllowBYOK,
-	}
-}
-
-// requireBYOK rejects user-owned provider key management when BYOK is off.
-func (s *Server) requireBYOK(w http.ResponseWriter) bool {
-	if !s.cfg.AllowBYOK {
-		httpx.WriteError(w, http.StatusForbidden, "byok_disabled",
-			"user-owned provider keys are disabled on this server; create an API token and use the platform key pool instead")
-		return false
-	}
-	return true
-}
-
-func (s *Server) requireCustomProviders(w http.ResponseWriter) bool {
-	if !s.cfg.AllowCustomProviders {
-		httpx.WriteError(w, http.StatusForbidden, "custom_providers_disabled",
-			"custom OpenAI-compatible endpoints are disabled on this server; set FREETOKEN_ALLOW_CUSTOM_PROVIDERS=true to enable them")
-		return false
-	}
-	return true
-}
+// ---------------------------------------------------------------- shared helpers
 
 func (s *Server) writeGatewayError(w http.ResponseWriter, err error) {
 	var ge *gateway.Error
@@ -777,237 +545,6 @@ func (s *Server) writeGatewayError(w http.ResponseWriter, err error) {
 	}
 	s.logger.Error("gateway request failed", "error", err)
 	httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-}
-
-func (s *Server) handleListEndpoints(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r.Context())
-	endpoints, err := s.store.ListUserEndpoints(r.Context(), u.ID)
-	if err != nil {
-		s.logger.Error("list endpoints failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	creds, err := s.store.ListCredentials(r.Context(), u.ID)
-	if err != nil {
-		s.logger.Error("list credentials failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	byEndpoint := make(map[string]store.Credential)
-	for _, c := range creds {
-		if c.EndpointID != nil {
-			byEndpoint[c.EndpointID.String()] = c
-		}
-	}
-	views := make([]endpointView, 0, len(endpoints))
-	for _, ep := range endpoints {
-		v := endpointView{UserEndpoint: ep}
-		if c, ok := byEndpoint[ep.ID.String()]; ok {
-			cc := c
-			v.Credential = &cc
-		}
-		views = append(views, v)
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"endpoints": views, "enabled": s.cfg.AllowCustomProviders && s.cfg.AllowBYOK})
-}
-
-func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r.Context())
-	if !s.requireCustomProviders(w) {
-		return
-	}
-	if !s.requireBYOK(w) {
-		return
-	}
-	if !s.discoverLimiter.Allow(strconv.FormatInt(u.ID, 10)) {
-		httpx.WriteError(w, http.StatusTooManyRequests, "too_many_requests", "too many model discovery attempts; try again later")
-		return
-	}
-	var req struct {
-		BaseURL string `json:"base_url"`
-		APIKey  string `json:"api_key"`
-	}
-	if status, msg, err := httpx.DecodeJSON(w, r, &req, 8<<10); err != nil {
-		httpx.WriteError(w, status, "invalid_request", msg)
-		return
-	}
-	apiKey := strings.TrimSpace(req.APIKey)
-	if len(apiKey) < 8 || len(apiKey) > 512 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key must be between 8 and 512 characters")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	models, err := s.gateway.DiscoverModels(ctx, req.BaseURL, apiKey)
-	if err != nil {
-		s.writeGatewayError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"models": models})
-}
-
-func (s *Server) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r.Context())
-	if !s.requireCustomProviders(w) {
-		return
-	}
-	if !s.requireBYOK(w) {
-		return
-	}
-	var req struct {
-		Name    string   `json:"name"`
-		BaseURL string   `json:"base_url"`
-		APIKey  string   `json:"api_key"`
-		Models  []string `json:"models"`
-	}
-	if status, msg, err := httpx.DecodeJSON(w, r, &req, 32<<10); err != nil {
-		httpx.WriteError(w, status, "invalid_request", msg)
-		return
-	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" || utf8.RuneCountInString(name) > 60 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_name", "name is required and must be at most 60 characters")
-		return
-	}
-	apiKey := strings.TrimSpace(req.APIKey)
-	if len(apiKey) < 8 || len(apiKey) > 512 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key must be between 8 and 512 characters")
-		return
-	}
-	baseURL, err := s.gateway.ValidateCustomBaseURL(req.BaseURL)
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_base_url", err.Error())
-		return
-	}
-	models := gateway.NormalizeModelList(req.Models)
-	if len(models) == 0 {
-		// No model list supplied: discover it from the endpoint's /models.
-		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-		discovered, derr := s.gateway.DiscoverModels(ctx, baseURL, apiKey)
-		cancel()
-		if derr != nil {
-			s.writeGatewayError(w, derr)
-			return
-		}
-		models = discovered
-	}
-
-	// BYOK (bring your own provider key) is off by default: platform users
-	// cannot add provider keys; they create platform API tokens and consume
-	// platform-pool models (free or wallet-billed).
-	if !s.gateway.BYOKEnabled() {
-		httpx.WriteError(w, http.StatusForbidden, "byok_disabled",
-			"user-owned provider keys are disabled on this server; create an API token and use the platform key pool instead")
-		return
-	}
-
-	limits := plans.For(u.Plan)
-	count, err := s.store.CountActiveCredentials(r.Context(), u.ID)
-	if err != nil {
-		s.logger.Error("count credentials failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	if count >= limits.Credentials {
-		httpx.WriteError(w, http.StatusForbidden, "plan_limit", "credential limit reached for your plan; remove a key or upgrade")
-		return
-	}
-
-	dek, err := s.userDEK(r.Context(), u.ID)
-	if err != nil {
-		s.logger.Error("user dek failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	epID := uuid.New()
-	credID := uuid.New()
-	nonce, ciphertext, err := s.vault.EncryptCredential(dek, u.ID, credID.String(), "custom", apiKey)
-	if err != nil {
-		s.logger.Error("encrypt credential failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	ep := store.UserEndpoint{ID: epID, UserID: u.ID, Name: name, BaseURL: baseURL, Models: models}
-	cred := store.Credential{
-		ID:             credID,
-		UserID:         u.ID,
-		ProviderID:     "custom",
-		Label:          name,
-		KeyCiphertext:  ciphertext,
-		KeyNonce:       nonce,
-		KeyFingerprint: s.vault.Fingerprint("custom:"+epID.String(), apiKey),
-		KeyHint:        vault.KeyHint(apiKey),
-		EndpointID:     &epID,
-	}
-	if err := s.store.CreateUserEndpointWithCredential(r.Context(), ep, cred); err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			httpx.WriteError(w, http.StatusConflict, "endpoint_exists", "this endpoint or key is already registered")
-			return
-		}
-		s.logger.Error("create endpoint failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	s.audit(r, u.ID, "endpoint.create", "endpoint", epID.String(), map[string]any{"models": len(models)})
-	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"endpoint": endpointView{UserEndpoint: ep, Credential: &cred}})
-}
-
-func (s *Server) handleDeleteEndpoint(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r.Context())
-	id, err := uuid.Parse(chi.URLParam(r, "id"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "endpoint id is not a valid UUID")
-		return
-	}
-	if err := s.store.DeleteUserEndpoint(r.Context(), u.ID, id); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "endpoint not found")
-			return
-		}
-		s.logger.Error("delete endpoint failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	s.audit(r, u.ID, "endpoint.delete", "endpoint", id.String(), nil)
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) handleTestEndpoint(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r.Context())
-	if !s.requireCustomProviders(w) {
-		return
-	}
-	if !s.requireBYOK(w) {
-		return
-	}
-	id, err := uuid.Parse(chi.URLParam(r, "id"))
-	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "endpoint id is not a valid UUID")
-		return
-	}
-	if _, err := s.store.GetUserEndpoint(r.Context(), u.ID, id); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "endpoint not found")
-			return
-		}
-		s.logger.Error("load endpoint failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	cred, err := s.store.GetCredentialByEndpoint(r.Context(), u.ID, id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "endpoint has no active credential")
-			return
-		}
-		s.logger.Error("load endpoint credential failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	status, detail := s.gateway.TestCredential(ctx, u, cred)
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"status": status, "detail": detail})
 }
 
 // ---------------------------------------------------------------- web console
@@ -1057,8 +594,3 @@ func (s *Server) serveWeb(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", contentType)
 	http.ServeContent(w, r, path, time.Time{}, bytes.NewReader(data))
 }
-
-// jsonUnused keeps encoding/json imported for future handlers that decode
-// manually; it is compiled away.
-var _ = json.Valid
-var _ = io.EOF

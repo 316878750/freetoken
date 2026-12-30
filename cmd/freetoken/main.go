@@ -1,4 +1,4 @@
-// Command freetoken is the single binary for the BYOK free-model aggregation
+// Command freetoken is the single binary for the free-model aggregation
 // platform: public data plane (/v1), console API, migrations and admin CLI.
 package main
 
@@ -66,7 +66,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `freetoken — BYOK free-model aggregation gateway
+	fmt.Fprint(os.Stderr, `freetoken — model aggregation gateway
 
 Usage:
   freetoken serve                 Start the public API (:8080) and console API (127.0.0.1:8081)
@@ -124,7 +124,7 @@ func runServe() {
 		}
 	}
 
-	v, err := vault.New(cfg.MasterKey, 1)
+	v, err := vault.New(cfg.MasterKey)
 	if err != nil {
 		logger.Error("vault init failed", "error", err)
 		os.Exit(1)
@@ -153,18 +153,6 @@ func runServe() {
 	}
 
 	gw := gateway.New(st, v, eg, upstream.NewRegistry(), cfg.UpstreamTimeout)
-	gw.SetCustomProvidersEnabled(cfg.AllowCustomProviders)
-	if cfg.AllowCustomProviders {
-		logger.Info("custom OpenAI-compatible endpoints are enabled")
-	}
-	gw.SetBYOKEnabled(cfg.AllowBYOK)
-	if !cfg.AllowBYOK {
-		logger.Info("user-owned provider keys (BYOK) are disabled; users rely on the platform key pool")
-	}
-	gw.SetPlatformPoolEnabled(cfg.PlatformPoolEnabled)
-	if !cfg.PlatformPoolEnabled {
-		logger.Info("platform key pool is disabled")
-	}
 
 	publicHandler := httpapi.New(st, gw, logger, cfg.MaxBodyBytes).Router()
 	consoleHandler := console.New(st, v, gw, cfg, logger, web.Dist()).Router()
