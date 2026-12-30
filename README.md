@@ -143,6 +143,26 @@ OPENROUTER_API_KEY=sk-or-... \
 - 关闭开关时：控制台不显示该选项，创建/发现/测试接口返回 403 `custom_providers_disabled`，已存在的自定义端点不再出现在 `/v1/models`，也不会被路由。
 - 风险提示：第三方中转或自建网关能看到明文 key 和全部请求/响应内容；免费层 ToS 通常禁止转手或代理。界面会明确标注“第三方/自建”，请只添加你信任的服务。
 
+## 计费、钱包与模型广场（阶段 C）
+
+平台对 **平台 key 池（platform）中的付费模型** 计费；BYOK、自定义端点和 0 价免费模型完全不碰钱包。
+
+- **定价与折扣**：模型有两个原价字段 `price_input_micro` / `price_output_micro`（单位：微元 / 百万 tokens，1 元 = 1,000,000 微元；两个都为 0 表示不计费）；折扣统一用倍率 `discount_bps`（1..10000，10000 = 1.0000 原价，8000 = 0.80）。解析优先级（命中即停，不叠乘）：**特殊折扣（用户 × 模型，未过期）> 分组折扣（分组启用）> 模型折扣 > 10000 原价**。实际费用 `cost = ceil((in×pin + out×pout) × bps / 10^10)` 微元。
+- **预扣与结算**：付费平台请求在转发前按“提示词估算 + max_tokens（默认 1024）”预扣一笔 `hold`（`HoldWallet` 条件扣减，余额不足返回 **402 `insufficient_balance`**）；请求结束后按实际 token 结算（`SettleWallet`，多退少补，余额可为负并写 `consume` 流水、累加 `total_spent_micro`）；上游失败或客户端断开且没有 usage 时全额退回（`ReleaseHold`）；进程崩溃遗留超过 15 分钟的 hold 在启动时回收。
+- **注册赠送**：`FREETOKEN_SIGNUP_BONUS_MICRO`（默认 0，允许 0–1,000,000,000,000 微元，即最高 ¥1,000,000）开启后，新注册用户自动建钱包并写入 `signup_bonus` 流水。
+- **用户侧 API**：`GET /api/square`（模型广场：启用模型 + 分组、原价、折后价、折扣来源、可用来源 `platform`/`byok`、余额状态 `ok`/`insufficient`/`free`、平台配额）；`GET /api/wallet`（钱包汇总 + 最近 100 条流水）；`GET /api/summary` 增加 `wallet` 块；`/api/usage` 事件含 `cost_micro`、折扣与价格快照。
+- **控制台页面**：
+  - **OVERVIEW** 增加钱包卡片（余额 / 今日消费 / 累计消费 / 累计充值）。
+  - **模型广场 Models**：按分组标签与关键词筛选；显示每百万 tokens 折后价与划掉的原价、折扣倍率与来源、可用来源徽标；付费模型余额不足时提示 **insufficient balance** 并提供“Top up”跳转。
+  - **账单 Billing**：余额、今日消费、累计消费、累计充值四张卡片 + 钱包流水表（类型、金额、变动后余额、备注/模型/请求）。
+  - **Usage** 表格增加 **Cost** 列（`¥x.xxxxxx` 格式，微元精确展示）。
+- **管理员页面（阶段 C 新增）**：
+  - **模型管理 Models**：表单与表格新增模型分组、输入/输出原价（按“元 / 百万 tokens”填写，前端换算为微元）、模型折扣（按倍率填写，如 `0.80`），并可按分组筛选。
+  - **模型分组 Groups**：分组 CRUD（名称、描述、分组折扣倍率、排序、启停）；删除分组后其模型变为未分组并回退到模型级折扣。
+  - **特殊折扣 Discounts**：为“用户 × 模型”设置覆盖折扣（倍率、备注、过期时间可选，重复保存同一组合即覆盖）；列表显示用户邮箱、模型、过期状态，可移除。
+  - **用户管理 Users**：按邮箱/昵称、状态、套餐筛选；查看单个用户详情（钱包、流水最近 50 条、近 30 天用量与事件、凭据数）；修改套餐/状态/角色；钱包充值（`recharge`）或调整（`adjust`，可为负但余额不得低于 0）。内置守卫：不能封禁/降级自己（`self_guard`），至少保留一名 active 管理员（`last_admin`）。
+- 相关管理 API 均位于 `/api/admin/*` 并写审计（`admin.group.*`、`admin.discount.*`、`admin.user.*`）；金额上限 ±¥1,000,000、价格上限 ¥100,000 / 百万 tokens、`discount_bps` 1..10000。
+
 ## 管理后台（管理员）
 
 用 CLI 创建或提升管理员账号（`role=admin`），然后用该账号登录控制台即可看到侧栏 **ADMIN** 分组：
@@ -151,12 +171,13 @@ OPENROUTER_API_KEY=sk-or-... \
 freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 ```
 
-当前已实现（阶段 A + B）：
+当前已实现（阶段 A + B + C）：
 
 - **渠道管理 Channels**：新建/编辑上游厂商（`id`、名称、协议 openai/anthropic/gemini、HTTPS base URL、docs/ToS 链接、ToS 状态、免费额度说明、启停）；保存后即时刷新出站域名白名单，新渠道立刻可被路由；禁用厂商立即从 `/v1/models` 与候选中移除。
 - **平台 key 池 Platform keys**：管理员为厂商录入平台持有的上游 key（独立加密域存储，界面只显示 `••••` 尾号）。用户没有某厂商的个人 key（或个人 key 触发限流）时，免费模型自动回落到平台池：`BYOK 永远优先 → 平台 key 轮询（最久未用优先）→ 失败冷却后切换`。平台流量同时受三层配额约束——key 自身按模型计的 RPM/RPD/TPM/TPD、用户套餐的平台配额（与个人 key 配额分开计）、以及 ToS 状态为 `forbidden` 的厂商拒绝入池。支持逐个 key 的探活（Test）、启停、改名与吊销；坏 key 会被自动标记 `invalid` 并剔除出轮询，池内剩余 key 继续服务。Overview 显示用户当日平台池用量；Usage 页每条请求标注 `byok` / `platform` 来源（响应头 `X-Route-Source`）。开关 `FREETOKEN_PLATFORM_POOL_ENABLED`（默认开启）可整体停用。
-- **模型管理 Models**：模型广场的数据源；按厂商/关键词筛选，新增/编辑模型的显示名、能力（chat/tools/vision/embedding）、上下文、优先级、上游配额（RPM/RPD/TPM/TPD）、是否免费、启停；`Fetch models from upstream` 可用临时 key 或已登记的平台 key 拉取上游 `/models` 并逐个加入。
-- **审计日志 Audit**：最近 100 条管理员操作（`admin.provider.*` / `admin.model.*` / `admin.key.*` 等）。
+- **模型管理 Models**：模型广场的数据源；按厂商/分组/关键词筛选，新增/编辑模型的显示名、能力（chat/tools/vision/embedding）、上下文、优先级、上游配额（RPM/RPD/TPM/TPD）、是否免费、启停、定价与折扣、所属分组（见上一节）；`Fetch models from upstream` 可用临时 key 或已登记的平台 key 拉取上游 `/models` 并逐个加入。
+- **模型分组 Groups / 特殊折扣 Discounts / 用户管理 Users**：见上一节“计费、钱包与模型广场（阶段 C）”。
+- **审计日志 Audit**：最近 100 条管理员操作（`admin.provider.*` / `admin.model.*` / `admin.group.*` / `admin.discount.*` / `admin.user.*` 等）。
 - **种子不覆盖管理员编辑**：`providers` / `models` 新增 `origin` 与 `admin_locked`；管理员改过或新建的行在启动 seed 时保持原样，未改动的内置行仍随代码更新。
 - 管理 API 全部位于控制面 `/api/admin/*`，需要 `role=admin` 会话（非管理员返回 403 `admin_required`），所有变更写入 `audit_logs`。
 
@@ -180,6 +201,7 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 | `FREETOKEN_ALLOW_PRIVATE_EGRESS` | `false` | 仅开发环境可开启，生产环境开启会启动失败 |
 | `FREETOKEN_ALLOW_CUSTOM_PROVIDERS` | `false` | 是否允许用户添加自定义 OpenAI 兼容端点（第三方中转/自建网关），见下文 |
 | `FREETOKEN_PLATFORM_POOL_ENABLED` | `true` | 是否启用平台 key 池（免费模型在用户无个人 key 时回落平台 key），见"管理后台" |
+| `FREETOKEN_SIGNUP_BONUS_MICRO` | `0` | 新用户注册赠送的钱包金额（微元，1 元 = 1,000,000；范围 0–1,000,000,000,000，即最高 ¥1,000,000）；0 表示不赠送 |
 | `FREETOKEN_UPSTREAM_PROXY` | 空 | 上游调用走指定代理（`http://`、`https://`、`socks5://`、`socks5h://`）。用于本机或机房无法直连 Groq/Cerebras 等厂商的网络；设置后目标域名解析与 IP 校验由代理完成，厂商域名 allowlist、HTTPS 与禁重定向仍然生效 |
 | `FREETOKEN_TRUST_PROXY` | `false` | 是否信任 `X-Forwarded-For` |
 | `FREETOKEN_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
@@ -192,15 +214,15 @@ cmd/devdb/              无 Docker 本地开发用的 PostgreSQL 18 启动器
 cmd/smoke/              真实上游冒烟工具（Groq / Cerebras / OpenRouter）
 internal/config/        环境变量加载与强校验
 internal/db/            pgx 连接、内嵌 SQL 迁移、用量分区维护
-internal/store/         所有 SQL 访问（用户/会话/凭据/token/配额/用量/审计）
+internal/store/         所有 SQL 访问（用户/会话/凭据/token/配额/用量/审计/分组/定价/钱包）
 internal/vault/         KEK → 用户 DEK → 凭据 AES-256-GCM 信封加密
 internal/auth/          argon2id 口令、邮箱与密码校验、token 生成与哈希
 internal/catalog/       厂商/模型类型 + Top 10 种子（37 个模型）
 internal/upstream/      openai / gemini 协议适配器（SSE 归一化）
-internal/gateway/       候选路由、配额预占、冷却、失败分类与降级、探活
+internal/gateway/       候选路由、配额预占、冷却、失败分类与降级、探活、计费预扣与结算
 internal/egress/        出站防护：域名 allowlist、DNS→IP 校验、禁重定向
 internal/httpapi/       数据面 /v1（Bearer ft_ 鉴权、SSE 透传、记账）
-internal/console/       控制面 /api + 内嵌控制台静态资源
+internal/console/       控制面 /api + 内嵌控制台静态资源（含模型广场 / 账单 / 管理后台接口）
 internal/plans/         套餐限额（free / plus / pro / team）
 internal/ratelimit/     固定窗口限流（登录、注册）
 migrations/             内嵌 SQL 迁移（embed.FS）
@@ -226,7 +248,7 @@ go test ./... -timeout 8m
 ```
 
 - 纯单元测试：`config`、`vault`、`auth`、`upstream`、`egress`
-- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟三家上游，覆盖注册/登录/CSRF、凭据加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、凭据标 invalid、token 吊销、用量账本。
+- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、凭据加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、凭据标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术/hold-settle-退款-过期回收/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、审计）。
 - 首次运行 e2e 需要下载嵌入式 PostgreSQL 二进制，耗时约 1 分钟。
 
 ## 已知限制与路线图
@@ -235,7 +257,7 @@ go test ./... -timeout 8m
 - 目前仅实现 `openai` 与 `gemini` 协议适配器；`anthropic` 协议、`/v1/embeddings`、`/v1/models` 的完整 OpenAI 兼容字段尚未实现。
 - 自定义端点仅支持 OpenAI 兼容协议（`/chat/completions` 与 `/models`），不支持自定义请求头、模型名映射或按端点限流。
 - 支付/套餐升级（`payment_events` 表已建）尚未接入。
-- 管理后台已提供 Web 界面（渠道/平台 key/模型/审计）；计费定价、分组折扣、用户钱包管理在路线图中（阶段 C）。
+- 管理后台已提供 Web 界面（渠道 / 平台 key / 模型 / 模型分组 / 特殊折扣 / 用户管理 / 审计）；计费已支持预扣结算与钱包流水，但**在线支付/套餐自助升级**尚未接入（`payment_events` 表已建，目前由管理员手工充值）。
 - 中国区（`cn`）未开放，按计划首发只做海外区。
 
 ## 许可证
