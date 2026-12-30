@@ -148,9 +148,13 @@
   "use strict";
 
   var state = { user: null, summary: null, catalog: null, creds: [], tokens: [], usage: null, endpoints: [], section: "overview", newToken: null,
-    admin: { providers: [], models: [], audit: [], stats: null }, adminEdit: { provider: null, model: null }, discover: null,
+    square: null, wallet: null, squareGroup: "", squareQuery: "",
+    admin: { providers: [], models: [], audit: [], stats: null, groups: [], discounts: [], users: [] },
+    adminEdit: { provider: null, model: null, group: null }, adminUserDetail: null,
+    discover: null,
     adminKeys: { providerId: null, keys: [] },
-    adminModelFilter: "", adminModelQuery: "" };
+    adminModelFilter: "", adminModelQuery: "", adminModelGroup: "",
+    adminUserQuery: "", adminUserStatus: "", adminUserPlan: "" };
 
   // ------------------------------------------------------------ helpers
   function el(tag, attrs) {
@@ -229,6 +233,73 @@
     return badge(status, kind);
   }
 
+  // ------------------------------------------------------------ money & discount helpers
+  // All amounts are micro-CNY integers (1 CNY = 1,000,000 micro-CNY).
+  function fmtYuan(micro) {
+    var m = Number(micro) || 0;
+    var neg = m < 0;
+    m = Math.abs(m);
+    var whole = Math.floor(m / 1e6);
+    var frac = m % 1e6;
+    var s = "¥" + whole.toLocaleString() + "." + ("000000" + frac).slice(-6).replace(/0+$/, "").padEnd(2, "0");
+    return (neg ? "-" : "") + s;
+  }
+  // Price per million tokens: fmtPrice(2_000_000) -> ¥2.00, fmtPrice(1_234_567) -> ¥1.234567
+  function fmtPrice(micro) {
+    var m = Number(micro) || 0;
+    if (!m) return "¥0";
+    var whole = Math.floor(m / 1e6);
+    var frac = ("000000" + (m % 1e6)).slice(-6).replace(/0+$/, "");
+    if (frac.length < 2) frac = frac.padEnd(2, "0");
+    return "¥" + whole.toLocaleString() + "." + frac;
+  }
+  // fmtPriceInput(2_500_000) -> "2.5" (for editing in an input box, no symbol / grouping)
+  function fmtPriceInput(micro) {
+    var m = Number(micro) || 0;
+    if (!m) return "";
+    var whole = Math.floor(m / 1e6);
+    var frac = ("000000" + (m % 1e6)).slice(-6).replace(/0+$/, "");
+    return String(whole) + (frac ? "." + frac : "");
+  }
+  // "2.5" (yuan per million tokens) -> 2_500_000 micro-CNY. Returns null on bad input.
+  function parseYuanToMicro(str) {
+    var s = String(str === undefined || str === null ? "" : str).trim();
+    if (s === "") return 0;
+    if (!/^\d+(\.\d{1,6})?$/.test(s)) return null;
+    var parts = s.split(".");
+    var frac = (parts[1] || "").padEnd(6, "0").slice(0, 6);
+    var n = Number(parts[0]) * 1e6 + Number(frac);
+    if (!isFinite(n) || n > 1e11) return null;
+    return Math.round(n);
+  }
+  // bps (10000 = 1.0000) -> "0.80"
+  function bpsToRate(bps) {
+    var n = Number(bps);
+    if (!n || n <= 0) n = 10000;
+    var s = (n / 10000).toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+    return s || "1";
+  }
+  // "0.8" -> 8000. Accepts up to 4 decimals, range 0.0001–1.0000. Returns null on bad/empty input.
+  function parseRateToBps(str) {
+    var s = String(str === undefined || str === null ? "" : str).trim();
+    if (s === "") return null;
+    if (!/^\d+(\.\d{1,4})?$/.test(s)) return null;
+    var parts = s.split(".");
+    var frac = (parts[1] || "").padEnd(4, "0").slice(0, 4);
+    var n = Number(parts[0]) * 10000 + Number(frac);
+    if (!isFinite(n) || n < 1 || n > 10000) return null;
+    return Math.round(n);
+  }
+  function discountSourceBadge(src) {
+    if (!src || src === "none") return null;
+    var kind = src === "special" ? "ok" : (src === "group" ? "warn" : "");
+    return badge(src, kind);
+  }
+  function ledgerKindBadge(kind) {
+    var map = { signup_bonus: "ok", recharge: "ok", adjust: "warn", consume: "", refund: "warn" };
+    return badge(kind, map[kind] || "");
+  }
+
   // ------------------------------------------------------------ auth view
   function renderAuth(mode) {
     var app = clear(document.getElementById("app"));
@@ -298,12 +369,17 @@
     var side = el("aside", { class: "side" },
       el("div", { class: "brand" }, el("span", { class: "dot" }), "freetoken"),
       navButton("overview", "Overview"),
+      navButton("square", "模型广场 Models"),
       navButton("credentials", "Provider keys"),
       navButton("tokens", "API tokens"),
       navButton("usage", "Usage"),
+      navButton("billing", "账单 Billing"),
       state.user.role === "admin" ? el("div", { class: "nav-label", text: "Admin" }) : null,
       state.user.role === "admin" ? navButton("admin-channels", "渠道管理 Channels") : null,
       state.user.role === "admin" ? navButton("admin-models", "模型管理 Models") : null,
+      state.user.role === "admin" ? navButton("admin-groups", "模型分组 Groups") : null,
+      state.user.role === "admin" ? navButton("admin-discounts", "特殊折扣 Discounts") : null,
+      state.user.role === "admin" ? navButton("admin-users", "用户管理 Users") : null,
       state.user.role === "admin" ? navButton("admin-audit", "审计日志 Audit") : null,
       el("div", { class: "spacer" }),
       el("div", { class: "who" },
@@ -325,10 +401,16 @@
     );
     app.appendChild(el("div", { class: "shell" }, side, main));
     if (state.section === "overview") renderOverview(main);
+    else if (state.section === "square") renderSquare(main);
     else if (state.section === "credentials") renderCredentials(main);
     else if (state.section === "tokens") renderTokens(main);
+    else if (state.section === "usage") renderUsage(main);
+    else if (state.section === "billing") renderBilling(main);
     else if (state.section === "admin-channels") renderAdminChannels(main);
     else if (state.section === "admin-models") renderAdminModels(main);
+    else if (state.section === "admin-groups") renderAdminGroups(main);
+    else if (state.section === "admin-discounts") renderAdminDiscounts(main);
+    else if (state.section === "admin-users") renderAdminUsers(main);
     else if (state.section === "admin-audit") renderAdminAudit(main);
     else renderUsage(main);
   }
@@ -340,7 +422,9 @@
       api("/api/credentials"),
       api("/api/tokens"),
       api("/api/usage?days=7"),
-      api("/api/endpoints")
+      api("/api/endpoints"),
+      api("/api/square"),
+      api("/api/wallet")
     ]);
     state.summary = results[0];
     state.catalog = results[1];
@@ -348,17 +432,25 @@
     state.tokens = results[3].tokens || [];
     state.usage = results[4];
     state.endpoints = results[5].endpoints || [];
+    state.square = results[6];
+    state.wallet = results[7];
     if (state.user && state.user.role === "admin") {
       var adminResults = await Promise.all([
         api("/api/admin/providers"),
         api("/api/admin/models"),
         api("/api/admin/overview"),
-        api("/api/admin/audit?limit=100")
+        api("/api/admin/audit?limit=100"),
+        api("/api/admin/model-groups"),
+        api("/api/admin/discounts"),
+        api("/api/admin/users?limit=100")
       ]);
       state.admin.providers = adminResults[0].providers || [];
       state.admin.models = adminResults[1].models || [];
       state.admin.stats = adminResults[2].stats || null;
       state.admin.audit = adminResults[3].entries || [];
+      state.admin.groups = adminResults[4].groups || [];
+      state.admin.discounts = adminResults[5].discounts || [];
+      state.admin.users = adminResults[6].users || [];
     }
   }
 
@@ -378,6 +470,18 @@
       stat("Requests (7d)", usage.requests, "Across all providers"),
       stat("Tokens (7d)", (usage.input_tokens + usage.output_tokens).toLocaleString(), usage.input_tokens.toLocaleString() + " in · " + usage.output_tokens.toLocaleString() + " out"),
       stat("Errors (7d)", usage.errors, "Failed attempts")
+    ));
+
+    var wl = sm.wallet || { balance_micro: 0, total_recharged_micro: 0, total_spent_micro: 0, today_spent_micro: 0 };
+    main.appendChild(el("div", { class: "card", style: "margin-top:16px" },
+      el("h2", { text: "Wallet (platform billing)" }),
+      el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Prepaid balance for paid platform-pool models. Free models, BYOK traffic and custom endpoints are never billed. Top-ups are handled by an administrator for now." }),
+      el("div", { class: "grid stats" },
+        stat("Balance", fmtYuan(wl.balance_micro), fmtYuan(wl.balance_micro) + " available"),
+        stat("Spent today", fmtYuan(wl.today_spent_micro), "UTC day"),
+        stat("Total spent", fmtYuan(wl.total_spent_micro), "Since account creation"),
+        stat("Total recharged", fmtYuan(wl.total_recharged_micro), "Recharges + signup bonus")
+      )
     ));
 
     var pu = sm.platform_usage;
@@ -422,6 +526,160 @@
         el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "ID" }), el("th", { text: "Protocol" }), el("th", { text: "Models" }), el("th", { text: "ToS status" }))),
         el("tbody", null, rows)
       ))
+    ));
+  }
+
+  // ------------------------------------------------------------ model square
+  function renderSquare(main) {
+    var sq = state.square || { models: [], groups: [], wallet: { balance_micro: 0 } };
+    var models = sq.models || [];
+    var groups = sq.groups || [];
+    main.appendChild(el("div", { class: "page-head", style: "flex-wrap:wrap" },
+      el("h1", { text: "模型广场 Model square" }),
+      el("span", { class: "hint", text: "Effective prices for your account · balance " + fmtYuan((sq.wallet && sq.wallet.balance_micro) || 0) })
+    ));
+
+    if (!models.length) {
+      main.appendChild(el("div", { class: "card" }, el("div", { class: "empty", text: "No models are available to your account yet. Add a provider key (BYOK) or wait for the platform pool to expose free models." })));
+      return;
+    }
+
+    // Group tabs: All + enabled groups that actually have models.
+    var groupIds = {};
+    models.forEach(function (m) { if (m.group_id) groupIds[m.group_id] = true; });
+    var tabs = [el("button", { type: "button", class: state.squareGroup === "" ? "active" : "", text: "All", onclick: function () { state.squareGroup = ""; renderShell(); } })];
+    groups.forEach(function (g) {
+      if (!groupIds[g.id]) return;
+      tabs.push(el("button", {
+        type: "button", class: state.squareGroup === String(g.id) ? "active" : "",
+        text: g.name + " (" + g.discount_bps + "bps)" + (g.enabled ? "" : " [off]"),
+        onclick: function () { state.squareGroup = String(g.id); renderShell(); }
+      }));
+    });
+    main.appendChild(el("div", { class: "tabs", style: "flex-wrap:wrap" }, tabs));
+
+    var qIn = el("input", { type: "text", placeholder: "Search by model / provider / display name", value: state.squareQuery || "" });
+    var qBtn = el("button", { class: "btn", type: "button", text: "Search", onclick: function () { state.squareQuery = qIn.value.trim(); renderShell(); } });
+    main.appendChild(el("div", { class: "card" },
+      el("div", { class: "row" }, el("div", { class: "field", style: "flex:2 1 260px" }, el("label", { text: "Search" }), qIn), qBtn)
+    ));
+
+    var q = (state.squareQuery || "").toLowerCase();
+    var list = models.filter(function (m) {
+      if (state.squareGroup && String(m.group_id) !== state.squareGroup) return false;
+      if (q && (m.model_key + " " + (m.display_name || "") + " " + m.provider_id + " " + (m.qualified_id || "")).toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+    list = list.slice().sort(function (a, b) {
+      var af = a.effective && a.effective.free ? 1 : 0, bf = b.effective && b.effective.free ? 1 : 0;
+      if (af !== bf) return af - bf;
+      return (a.provider_id + a.model_key).localeCompare(b.provider_id + b.model_key);
+    });
+
+    function sourcesCell(m) {
+      return el("div", { class: "tag-list" }, (m.sources || []).map(function (s) {
+        return badge(s, s === "platform" ? "warn" : "ok");
+      }));
+    }
+    function priceCell(m) {
+      var eff = m.effective || {};
+      if (eff.free) return el("span", { class: "inline-ok", text: "Free" });
+      var src = discountSourceBadge(eff.discount_source);
+      return el("div", null,
+        el("div", { class: "mono", text: fmtPrice(eff.effective_input_micro) + " in · " + fmtPrice(eff.effective_output_micro) + " out" }),
+        el("div", { class: "muted mono", style: "font-size:11px", text: "list " + fmtPrice(eff.input_price_micro) + " / " + fmtPrice(eff.output_price_micro) }),
+        el("div", { style: "margin-top:2px" }, src, el("span", { class: "muted mono", style: "font-size:11px", text: " " + bpsToRate(eff.discount_bps) + (eff.discount_source && eff.discount_source !== "none" ? " ×" : "") }))
+      );
+    }
+    function balanceCell(m) {
+      var eff = m.effective || {};
+      if (eff.free) return badge("free", "ok");
+      if (m.balance_state === "insufficient") return badge("insufficient balance", "bad");
+      if (m.balance_state === "ok") return badge("ok", "ok");
+      return el("span", { class: "muted", text: "—" });
+    }
+
+    var rows = list.map(function (m) {
+      var caps = capsText(m.capabilities);
+      var isByokOnly = (m.sources || []).indexOf("platform") < 0;
+      var insufficient = m.balance_state === "insufficient";
+      return el("tr", null,
+        el("td", null,
+          el("div", { class: "mono", style: "font-size:12px", text: m.model_key }),
+          el("div", { class: "muted", style: "font-size:11px", text: (m.display_name || m.model_key) + (m.group_id ? " · " + (m.group_name || ("#" + m.group_id)) : "") })
+        ),
+        el("td", null, el("div", {}, m.provider_name || m.provider_id), el("div", { class: "muted mono", style: "font-size:11px", text: m.qualified_id || (m.provider_id + "/" + m.model_key) })),
+        el("td", { class: "muted", style: "font-size:12px", text: caps }),
+        el("td", { class: "mono", text: m.context_window ? (m.context_window / 1024).toFixed(0) + "k" : "—" }),
+        el("td", null, priceCell(m)),
+        el("td", null, sourcesCell(m)),
+        el("td", null, balanceCell(m)),
+        isByokOnly ? el("td", { class: "muted", style: "font-size:11px", text: "Add your " + m.provider_id + " key to use" })
+          : (insufficient ? el("td", { class: "muted", style: "font-size:11px" }, el("a", { href: "#", onclick: function (ev) { ev.preventDefault(); state.section = "billing"; renderShell(); }, text: "Top up →" }))
+            : el("td", { class: "muted", style: "font-size:11px", text: "auto route" }))
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Models (" + list.length + " of " + models.length + ")" }),
+      el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Prices are in CNY per 1M tokens. Effective price = list price × your discount (special > group > model > list). Call /v1 with model \"auto\" or \"provider/model\"." }),
+      list.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null,
+          el("th", { text: "Model" }), el("th", { text: "Provider" }), el("th", { text: "Capabilities" }), el("th", { text: "Context" }),
+          el("th", { text: "Price / 1M" }), el("th", { text: "Sources" }), el("th", { text: "Balance" }), el("th", null)
+        )),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No models match the filter." })
+    ));
+  }
+
+  // ------------------------------------------------------------ billing
+  function renderBilling(main) {
+    var data = state.wallet || { wallet: {}, ledger: [] };
+    var w = data.wallet || {};
+    var ledger = data.ledger || [];
+    main.appendChild(el("div", { class: "page-head" },
+      el("h1", { text: "账单 Billing" }),
+      el("span", { class: "hint", text: "Prepaid wallet in CNY · paid platform-pool calls only" })
+    ));
+
+    main.appendChild(el("div", { class: "grid stats" },
+      stat("Balance", fmtYuan(w.balance_micro || 0), "Available for paid models"),
+      stat("Today spent", fmtYuan(w.today_spent_micro || 0), "UTC day"),
+      stat("Total spent", fmtYuan(w.total_spent_micro || 0), "Lifetime consumption"),
+      stat("Total recharged", fmtYuan(w.total_recharged_micro || 0), "Recharges + bonus")
+    ));
+
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "How billing works" }),
+      el("ul", { class: "muted", style: "margin:0;padding-left:18px;font-size:13px" },
+        el("li", { text: "Free models, your own provider keys (BYOK) and custom endpoints are never charged." }),
+        el("li", { text: "Paid platform-pool models pre-authorise an estimated amount before the call and settle at the actual token cost (rounded up to 1 micro-CNY per call)." }),
+        el("li", { text: "If a request fails upstream or you disconnect before any usage is recorded, the hold is released in full." }),
+        el("li", { text: "Requests on paid models require enough balance for the hold; top up via an administrator or pick a free model." })
+      )
+    ));
+
+    var rows = ledger.map(function (e) {
+      var amt = e.amount_micro || 0;
+      var sign = amt > 0 ? "+" : "";
+      var cls = amt > 0 ? "inline-ok" : "";
+      var note = e.note || "";
+      if (e.model_id) note = (note ? note + " · " : "") + "model #" + e.model_id;
+      if (e.request_id) note = (note ? note + " · " : "") + "req " + String(e.request_id).slice(0, 8);
+      return el("tr", null,
+        el("td", { class: "muted", text: fmtTime(e.created_at) }),
+        el("td", null, ledgerKindBadge(e.kind)),
+        el("td", { class: "mono " + cls, text: sign + fmtYuan(amt) }),
+        el("td", { class: "mono", text: fmtYuan(e.balance_after_micro || 0) }),
+        el("td", { class: "muted", style: "font-size:12px", text: note || "—" })
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Wallet ledger (" + ledger.length + ")" }),
+      ledger.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Kind" }), el("th", { text: "Amount" }), el("th", { text: "Balance after" }), el("th", { text: "Note" }))),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No wallet activity yet." })
     ));
   }
 
@@ -711,6 +969,7 @@
     var rows = events.map(function (e) {
       var kind = e.status === "ok" ? "ok" : (e.status === "rate_limited" ? "warn" : "bad");
       var route = e.route_source === "platform" ? badge("platform", "warn") : (e.route_source ? badge(e.route_source, "ok") : el("span", { class: "muted", text: "—" }));
+      var cost = e.cost_micro ? el("span", { class: "mono", text: fmtYuan(e.cost_micro) }) : el("span", { class: "muted", text: "—" });
       return el("tr", null,
         el("td", { class: "muted", text: fmtTime(e.created_at) }),
         el("td", { class: "mono", text: e.provider_id }),
@@ -719,7 +978,8 @@
         el("td", null, route),
         el("td", { class: "mono", text: String(e.input_tokens) }),
         el("td", { class: "mono", text: String(e.output_tokens) }),
-        el("td", { class: "mono", text: e.latency_ms + " ms" })
+        el("td", { class: "mono", text: e.latency_ms + " ms" }),
+        el("td", null, cost)
       );
     });
     main.appendChild(el("div", { class: "card" },
@@ -727,7 +987,7 @@
       events.length ? el("div", { class: "table-wrap" }, el("table", null,
         el("thead", null, el("tr", null,
           el("th", { text: "Time" }), el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Status" }), el("th", { text: "Route" }),
-          el("th", { text: "In" }), el("th", { text: "Out" }), el("th", { text: "Latency" })
+          el("th", { text: "In" }), el("th", { text: "Out" }), el("th", { text: "Latency" }), el("th", { text: "Cost" })
         )),
         el("tbody", null, rows)
       )) : el("div", { class: "empty", text: "No requests recorded yet." })
@@ -1059,9 +1319,16 @@
   }
 
   // ------------------------------------------------------------ admin: models
+  function adminGroupOptions(selected) {
+    var sel = selected === undefined || selected === null ? "" : String(selected);
+    return [el("option", { value: "", text: "Ungrouped", selected: sel === "" ? "selected" : null })].concat(state.admin.groups.map(function (g) {
+      return el("option", { value: String(g.id), text: g.name + " (" + bpsToRate(g.discount_bps) + "×)" + (g.enabled ? "" : " [disabled]"), selected: String(g.id) === sel ? "selected" : null });
+    }));
+  }
+
   function renderAdminModels(main) {
     var editing = state.adminEdit.model;
-    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "模型管理 Models" }), el("span", { class: "hint", text: "Source of the model square: capabilities, priority, quota and availability" })));
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "模型管理 Models" }), el("span", { class: "hint", text: "Source of the model square: capabilities, pricing, discount, group and priority" })));
 
     var provSel = el("select", { disabled: !!editing }, providerOptions(editing ? editing.provider_id : state.adminModelFilter, false));
     var keyIn = el("input", { type: "text", placeholder: "model_key", maxlength: "200", disabled: !!editing, value: editing ? editing.model_key : "" });
@@ -1072,6 +1339,11 @@
     var rpdIn = el("input", { type: "number", min: "0", value: editing && editing.quota && editing.quota.rpd ? String(editing.quota.rpd) : "" });
     var tpmIn = el("input", { type: "number", min: "0", value: editing && editing.quota && editing.quota.tpm ? String(editing.quota.tpm) : "" });
     var tpdIn = el("input", { type: "number", min: "0", value: editing && editing.quota && editing.quota.tpd ? String(editing.quota.tpd) : "" });
+    // Pricing: shown and entered in CNY per million tokens; stored as micro-CNY.
+    var priceIn = el("input", { type: "text", placeholder: "e.g. 2.00", value: editing ? fmtPriceInput(editing.price_input_micro) : "", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
+    var priceOut = el("input", { type: "text", placeholder: "e.g. 4.00", value: editing ? fmtPriceInput(editing.price_output_micro) : "", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
+    var rateIn = el("input", { type: "text", placeholder: "1.0000 = list, 0.80 = 8折", value: editing ? bpsToRate(editing.discount_bps) : "1", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
+    var groupSel = el("select", null, adminGroupOptions(editing && editing.group_id ? editing.group_id : ""));
     var caps = editing && editing.capabilities ? editing.capabilities : { chat: true, tools: false, vision: false, embedding: false };
     var chatCb = checkWrap("chat", caps.chat);
     var toolsCb = checkWrap("tools", caps.tools);
@@ -1087,6 +1359,11 @@
     var form = el("form", {
       onsubmit: async function (ev) {
         ev.preventDefault();
+        var pinMicro = parseYuanToMicro(priceIn.value);
+        var poutMicro = parseYuanToMicro(priceOut.value);
+        if (pinMicro === null || poutMicro === null) { toast("Price must be a non-negative number with up to 6 decimals (CNY per 1M tokens)", true); return; }
+        var bps = parseRateToBps(rateIn.value);
+        if (bps === null) { toast("Discount must be between 0.0001 and 1.0000 (e.g. 0.80), up to 4 decimals", true); return; }
         saveBtn.disabled = true;
         try {
           var body = {
@@ -1096,7 +1373,11 @@
             is_free: freeCb.input.checked,
             priority: num(prioIn.value),
             quota: { rpm: num(rpmIn.value), rpd: num(rpdIn.value), tpm: num(tpmIn.value), tpd: num(tpdIn.value) },
-            enabled: enabledCb.input.checked
+            enabled: enabledCb.input.checked,
+            group_id: groupSel.value ? Number(groupSel.value) : 0,
+            price_input_micro: pinMicro,
+            price_output_micro: poutMicro,
+            discount_bps: bps
           };
           if (editing) {
             await api("/api/admin/models/" + editing.id, { method: "PATCH", body: body });
@@ -1126,6 +1407,13 @@
         fieldWrap("Quota TPM", tpmIn),
         fieldWrap("Quota TPD", tpdIn)
       ),
+      el("div", { class: "form-grid", style: "margin-top:10px" },
+        fieldWrap("Price input (CNY / 1M tokens)", priceIn),
+        fieldWrap("Price output (CNY / 1M tokens)", priceOut),
+        fieldWrap("Discount (1 = list, 0.80 = 8折)", rateIn),
+        fieldWrap("Model group", groupSel)
+      ),
+      el("p", { class: "muted", style: "margin:8px 0 0;font-size:12px", text: "Set both prices to 0 for an unbilled model. Effective discount priority: special discount > group discount (if enabled) > model discount > list price. Group and special discounts override the model-level value without multiplying." }),
       el("div", { class: "row", style: "margin-top:12px;align-items:center" },
         el("div", { class: "checks" }, chatCb.wrap, toolsCb.wrap, visionCb.wrap, embedCb.wrap, freeCb.wrap, enabledCb.wrap),
         el("div", { style: "flex:1" }),
@@ -1136,18 +1424,28 @@
 
     var filterProv = el("select", null, el("option", { value: "", text: "All providers" }), providerOptions(state.adminModelFilter || "", true));
     filterProv.addEventListener("change", function () { state.adminModelFilter = filterProv.value; renderShell(); });
+    var filterGroup = el("select", null, el("option", { value: "", text: "All groups" }), el("option", { value: "none", text: "Ungrouped only" }), state.admin.groups.map(function (g) {
+      return el("option", { value: String(g.id), text: g.name, selected: state.adminModelGroup === String(g.id) ? "selected" : null });
+    }));
+    filterGroup.value = state.adminModelGroup || "";
+    filterGroup.addEventListener("change", function () { state.adminModelGroup = filterGroup.value; renderShell(); });
     var filterQ = el("input", { type: "text", placeholder: "Filter by model key / name", value: state.adminModelQuery || "" });
     filterQ.addEventListener("change", function () { state.adminModelQuery = filterQ.value.trim(); renderShell(); });
     main.appendChild(el("div", { class: "card" },
       el("div", { class: "row" },
         el("div", { class: "field" }, el("label", { text: "Provider filter" }), filterProv),
+        el("div", { class: "field" }, el("label", { text: "Group filter" }), filterGroup),
         el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "Search" }), filterQ)
       )
     ));
 
     var q = (state.adminModelQuery || "").toLowerCase();
+    var groupNameById = {};
+    state.admin.groups.forEach(function (g) { groupNameById[g.id] = g.name; });
     var list = state.admin.models.filter(function (m) {
       if (state.adminModelFilter && m.provider_id !== state.adminModelFilter) return false;
+      if (state.adminModelGroup === "none" && m.group_id) return false;
+      if (state.adminModelGroup && state.adminModelGroup !== "none" && String(m.group_id || "") !== state.adminModelGroup) return false;
       if (q && m.model_key.toLowerCase().indexOf(q) < 0 && (m.display_name || "").toLowerCase().indexOf(q) < 0) return false;
       return true;
     });
@@ -1163,11 +1461,24 @@
           } catch (err) { toast(err.message, true); }
         }
       });
+      var bps = m.discount_bps || 10000;
+      var pIn = m.price_input_micro || 0, pOut = m.price_output_micro || 0;
+      var priced = pIn > 0 || pOut > 0;
+      var priceCell = priced
+        ? el("div", null,
+            el("div", { class: "mono", style: "font-size:11px", text: fmtPrice(pIn) + " in · " + fmtPrice(pOut) + " out" }),
+            el("div", { class: "muted mono", style: "font-size:11px", text: "list price" }))
+        : el("span", { class: "muted", text: "Free / 0" });
+      var rateCell = bps === 10000 ? el("span", { class: "muted", text: "1 (list)" }) : el("span", { class: "mono", text: bpsToRate(bps) });
+      var groupCell = m.group_id ? el("span", {}, groupNameById[m.group_id] || ("#" + m.group_id)) : el("span", { class: "muted", text: "—" });
       return el("tr", null,
         el("td", { class: "mono", text: m.provider_id }),
         el("td", null, el("div", { class: "mono", style: "font-size:12px", text: m.model_key }), el("div", { class: "muted", style: "font-size:11px", text: m.display_name })),
         el("td", { class: "muted", style: "font-size:12px", text: capsText(m.capabilities) }),
         el("td", { class: "mono", text: m.context_window ? (m.context_window / 1024).toFixed(0) + "k" : "—" }),
+        el("td", null, priceCell),
+        el("td", { class: "mono" }, rateCell),
+        el("td", null, groupCell),
         el("td", { class: "mono", text: String(m.priority) }),
         el("td", { class: "muted", style: "font-size:11px", text: quotaText(m.quota) }),
         el("td", null, m.enabled ? badge("enabled", "ok") : badge("disabled", "warn")),
@@ -1177,10 +1488,416 @@
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Models (" + list.length + ")" }),
       list.length ? el("div", { class: "table-wrap" }, el("table", null,
-        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Capabilities" }), el("th", { text: "Context" }), el("th", { text: "Priority" }), el("th", { text: "Upstream quota" }), el("th", { text: "Status" }), el("th", null))),
+        el("thead", null, el("tr", null,
+          el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Capabilities" }), el("th", { text: "Context" }),
+          el("th", { text: "List price / 1M" }), el("th", { text: "Discount" }), el("th", { text: "Group" }), el("th", { text: "Priority" }),
+          el("th", { text: "Upstream quota" }), el("th", { text: "Status" }), el("th", null)
+        )),
         el("tbody", null, rows)
       )) : el("div", { class: "empty", text: "No models match the filter." })
     ));
+  }
+
+  // ------------------------------------------------------------ admin: model groups
+  function renderAdminGroups(main) {
+    var editing = state.adminEdit.group;
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "模型分组 Groups" }), el("span", { class: "hint", text: "Group-level discounts: applied to models in the group when enabled (special > group > model > list)" })));
+
+    var nameIn = el("input", { type: "text", placeholder: "e.g. coding / fast / premium", maxlength: "60", value: editing ? editing.name : "" });
+    var descIn = el("input", { type: "text", placeholder: "Shown on the model square", maxlength: "300", value: editing ? (editing.description || "") : "" });
+    var rateIn = el("input", { type: "text", placeholder: "1 = list, 0.80 = 8折", value: editing ? bpsToRate(editing.discount_bps) : "1", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
+    var sortIn = el("input", { type: "number", min: "0", max: "100000", value: editing ? String(editing.sort_order) : "0" });
+    var enabledCb = checkWrap("Enabled", editing ? editing.enabled : true);
+    var saveBtn = el("button", { class: "btn primary", type: "submit", text: editing ? "Save changes" : "Create group" });
+    var cancelBtn = editing ? el("button", { class: "btn", type: "button", text: "Cancel", onclick: function () { state.adminEdit.group = null; renderShell(); } }) : null;
+
+    var form = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        var bps = parseRateToBps(rateIn.value);
+        if (bps === null) { toast("Discount must be between 0.0001 and 1.0000 (e.g. 0.80), up to 4 decimals", true); return; }
+        saveBtn.disabled = true;
+        try {
+          var body = {
+            name: nameIn.value.trim(), description: descIn.value.trim(), discount_bps: bps,
+            sort_order: parseInt(sortIn.value, 10) || 0, enabled: enabledCb.input.checked
+          };
+          if (editing) {
+            await api("/api/admin/model-groups/" + editing.id, { method: "PATCH", body: body });
+            toast("Group updated");
+          } else {
+            await api("/api/admin/model-groups", { method: "POST", body: body });
+            toast("Group created");
+          }
+          state.adminEdit.group = null;
+          await refresh();
+          renderShell();
+        } catch (err) { toast(err.message, true); } finally { saveBtn.disabled = false; }
+      }
+    },
+      el("div", { class: "form-grid" },
+        fieldWrap("Name", nameIn),
+        fieldWrap("Description", descIn),
+        fieldWrap("Group discount (1 = list, 0.80 = 8折)", rateIn),
+        fieldWrap("Sort order", sortIn)
+      ),
+      el("div", { class: "row", style: "margin-top:12px;align-items:center" },
+        el("div", { class: "checks" }, enabledCb.wrap),
+        el("div", { style: "flex:1" }),
+        cancelBtn, saveBtn
+      )
+    );
+    main.appendChild(el("div", { class: "card" }, el("h2", { text: editing ? "Edit group · " + editing.name : "Create model group" }), form,
+      el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Deleting a group leaves its models ungrouped (they fall back to the model-level discount)." })));
+
+    var rows = state.admin.groups.map(function (g) {
+      var editBtn = el("button", { class: "btn small", text: "Edit", onclick: function () { state.adminEdit.group = g; state.section = "admin-groups"; renderShell(); } });
+      var modelsBtn = el("button", { class: "btn small", text: "Models (" + g.model_count + ")", onclick: function () { state.adminModelGroup = String(g.id); state.adminModelFilter = ""; state.section = "admin-models"; renderShell(); } });
+      var delBtn = el("button", {
+        class: "btn small danger", text: "Delete",
+        onclick: async function () {
+          if (!window.confirm("Delete group \"" + g.name + "\"? Its models become ungrouped.")) return;
+          try {
+            await api("/api/admin/model-groups/" + g.id, { method: "DELETE" });
+            toast("Group deleted");
+            await refresh(); renderShell();
+          } catch (err) { toast(err.message, true); }
+        }
+      });
+      return el("tr", null,
+        el("td", null, el("div", { text: g.name }), el("div", { class: "muted", style: "font-size:11px", text: g.description || "—" })),
+        el("td", { class: "mono", text: bpsToRate(g.discount_bps) + " ×" }),
+        el("td", { class: "mono", text: String(g.sort_order) }),
+        el("td", { class: "mono", text: String(g.model_count) }),
+        el("td", null, g.enabled ? badge("enabled", "ok") : badge("disabled", "warn")),
+        el("td", { class: "muted", style: "font-size:11px", text: fmtTime(g.updated_at || g.created_at) }),
+        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, editBtn, modelsBtn, delBtn))
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Groups (" + state.admin.groups.length + ")" }),
+      state.admin.groups.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Group" }), el("th", { text: "Discount" }), el("th", { text: "Sort" }), el("th", { text: "Models" }), el("th", { text: "Status" }), el("th", { text: "Updated" }), el("th", null))),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No model groups yet." })
+    ));
+  }
+
+  // ------------------------------------------------------------ admin: special discounts
+  function renderAdminDiscounts(main) {
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "特殊折扣 Special discounts" }), el("span", { class: "hint", text: "Per-user × per-model override; the highest-priority rule when unexpired" })));
+
+    var userSel = el("select", null,
+      [el("option", { value: "", text: "— pick a user —" })].concat(state.admin.users.map(function (u) {
+        return el("option", { value: String(u.id), text: u.email + " (#" + u.id + ")" });
+      }))
+    );
+    var modelSel = el("select", null,
+      [el("option", { value: "", text: "— pick a model —" })].concat(state.admin.models.slice().sort(function (a, b) {
+        return (a.provider_id + "/" + a.model_key).localeCompare(b.provider_id + "/" + b.model_key);
+      }).map(function (m) {
+        return el("option", { value: String(m.id), text: m.provider_id + "/" + m.model_key + " (#" + m.id + ")" });
+      }))
+    );
+    var rateIn = el("input", { type: "text", placeholder: "0.80 = 8折", value: "", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
+    var noteIn = el("input", { type: "text", placeholder: "Optional note (max 200)", maxlength: "200" });
+    var expIn = el("input", { type: "date" });
+    var saveBtn = el("button", { class: "btn primary", type: "submit", text: "Save discount" });
+
+    var form = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        if (!userSel.value) { toast("Pick a user", true); return; }
+        if (!modelSel.value) { toast("Pick a model", true); return; }
+        var bps = parseRateToBps(rateIn.value);
+        if (bps === null) { toast("Discount must be between 0.0001 and 1.0000 (e.g. 0.80), up to 4 decimals", true); return; }
+        saveBtn.disabled = true;
+        try {
+          var body = { user_id: Number(userSel.value), model_id: Number(modelSel.value), discount_bps: bps, note: noteIn.value.trim() };
+          if (expIn.value) body.expires_at = expIn.value;
+          await api("/api/admin/discounts", { method: "POST", body: body });
+          toast("Discount saved");
+          await refresh();
+          renderShell();
+        } catch (err) { toast(err.message, true); } finally { saveBtn.disabled = false; }
+      }
+    },
+      el("div", { class: "form-grid" },
+        fieldWrap("User", userSel),
+        fieldWrap("Model", modelSel),
+        fieldWrap("Discount (1 = list, 0.80 = 8折)", rateIn),
+        fieldWrap("Expires (optional, UTC date)", expIn),
+        fieldWrap("Note", noteIn)
+      ),
+      el("div", { class: "row", style: "margin-top:12px;align-items:center" },
+        el("div", { style: "flex:1" }),
+        saveBtn
+      )
+    );
+    main.appendChild(el("div", { class: "card" }, el("h2", { text: "Set a special discount" }), form,
+      el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Saving the same user × model pair again replaces the existing rule. Leave the date empty for no expiry. To find a user beyond the first 100, search in 用户管理 first (the user list above comes from the loaded users)." })));
+
+    var now = Date.now();
+    var rows = state.admin.discounts.map(function (d) {
+      var expired = d.expires_at && new Date(d.expires_at).getTime() <= now;
+      var delBtn = el("button", {
+        class: "btn small danger", text: "Remove",
+        onclick: async function () {
+          if (!window.confirm("Remove the special discount for " + (d.user_email || ("#" + d.user_id)) + " on " + (d.model_key || ("#" + d.model_id)) + "?")) return;
+          try {
+            await api("/api/admin/discounts/" + d.user_id + "/" + d.model_id, { method: "DELETE" });
+            toast("Discount removed");
+            await refresh(); renderShell();
+          } catch (err) { toast(err.message, true); }
+        }
+      });
+      return el("tr", null,
+        el("td", null, el("div", { text: d.user_email || ("#" + d.user_id) }), el("div", { class: "muted mono", style: "font-size:11px", text: "user #" + d.user_id })),
+        el("td", null, el("div", { class: "mono", style: "font-size:12px", text: (d.provider_id ? d.provider_id + "/" : "") + (d.model_key || ("#" + d.model_id)) }), el("div", { class: "muted mono", style: "font-size:11px", text: "model #" + d.model_id })),
+        el("td", { class: "mono", text: bpsToRate(d.discount_bps) + " ×" }),
+        el("td", null, d.expires_at ? el("span", null, fmtTime(d.expires_at), expired ? badge("expired", "bad") : null) : el("span", { class: "muted", text: "never" })),
+        el("td", { class: "muted", style: "font-size:12px", text: d.note || "—" }),
+        el("td", { class: "muted", style: "font-size:11px", text: fmtTime(d.updated_at || d.created_at) }),
+        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, delBtn))
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Active discounts (" + state.admin.discounts.length + ")" }),
+      state.admin.discounts.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "User" }), el("th", { text: "Model" }), el("th", { text: "Discount" }), el("th", { text: "Expires" }), el("th", { text: "Note" }), el("th", { text: "Updated" }), el("th", null))),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No special discounts yet." })
+    ));
+  }
+
+  // ------------------------------------------------------------ admin: users
+  var PLAN_OPTIONS = ["free", "plus", "pro", "team"];
+  var USER_STATUS_OPTIONS = ["active", "suspended", "deleted"];
+  var ROLE_OPTIONS = ["user", "admin"];
+
+  function adminUsersPath() {
+    var p = "/api/admin/users?limit=100";
+    if (state.adminUserQuery) p += "&query=" + encodeURIComponent(state.adminUserQuery);
+    if (state.adminUserStatus) p += "&status=" + encodeURIComponent(state.adminUserStatus);
+    if (state.adminUserPlan) p += "&plan=" + encodeURIComponent(state.adminUserPlan);
+    return p;
+  }
+
+  async function loadAdminUsers() {
+    var res = await api(adminUsersPath(), { method: "GET" });
+    state.admin.users = res.users || [];
+  }
+
+  async function loadAdminUserDetail(id) {
+    try {
+      var res = await api("/api/admin/users/" + id, { method: "GET" });
+      state.adminUserDetail = res;
+      renderShell();
+    } catch (err) { toast(err.message, true); }
+  }
+
+  function userStatusBadge(status) {
+    return badge(status, status === "active" ? "ok" : (status === "suspended" ? "warn" : "bad"));
+  }
+
+  function renderAdminUsers(main) {
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "用户管理 Users" }), el("span", { class: "hint", text: "Accounts, plans, roles, wallet balances and recent activity" })));
+
+    var qIn = el("input", { type: "text", placeholder: "Search email / display name", value: state.adminUserQuery || "" });
+    var stSel = el("select", null, [el("option", { value: "", text: "Any status" })].concat(USER_STATUS_OPTIONS.map(function (s) { return el("option", { value: s, text: s, selected: state.adminUserStatus === s ? "selected" : null }); })));
+    stSel.value = state.adminUserStatus || "";
+    var plSel = el("select", null, [el("option", { value: "", text: "Any plan" })].concat(PLAN_OPTIONS.map(function (p) { return el("option", { value: p, text: p, selected: state.adminUserPlan === p ? "selected" : null }); })));
+    plSel.value = state.adminUserPlan || "";
+    var searchBtn = el("button", {
+      class: "btn", type: "button", text: "Search",
+      onclick: async function () {
+        state.adminUserQuery = qIn.value.trim();
+        state.adminUserStatus = stSel.value;
+        state.adminUserPlan = plSel.value;
+        try { await loadAdminUsers(); renderShell(); } catch (err) { toast(err.message, true); }
+      }
+    });
+    qIn.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); searchBtn.click(); } });
+    main.appendChild(el("div", { class: "card" },
+      el("div", { class: "row" },
+        el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "Search" }), qIn),
+        el("div", { class: "field" }, el("label", { text: "Status" }), stSel),
+        el("div", { class: "field" }, el("label", { text: "Plan" }), plSel),
+        searchBtn
+      )
+    ));
+
+    var users = state.admin.users || [];
+    var rows = users.map(function (u) {
+      var openBtn = el("button", { class: "btn small primary", text: "Manage", onclick: function () { loadAdminUserDetail(u.id); } });
+      return el("tr", null,
+        el("td", { class: "mono", text: "#" + u.id }),
+        el("td", null, el("div", { text: u.email }), el("div", { class: "muted", style: "font-size:11px", text: u.display_name || "—" })),
+        el("td", null, badge(u.plan, "plan")),
+        el("td", null, userStatusBadge(u.status)),
+        el("td", null, u.role === "admin" ? badge("admin", "warn") : el("span", { class: "muted", text: "user" })),
+        el("td", { class: "mono", text: fmtYuan(u.balance_micro || 0) }),
+        el("td", { class: "mono", style: "font-size:11px", text: fmtYuan(u.total_spent_micro || 0) + " / " + fmtYuan(u.total_recharged_micro || 0) }),
+        el("td", { class: "mono", text: String(u.credentials || 0) }),
+        el("td", { class: "muted", style: "font-size:11px", text: fmtTime(u.created_at) }),
+        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, openBtn))
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Users (" + users.length + ")" }),
+      users.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null,
+          el("th", { text: "ID" }), el("th", { text: "User" }), el("th", { text: "Plan" }), el("th", { text: "Status" }), el("th", { text: "Role" }),
+          el("th", { text: "Balance" }), el("th", { text: "Spent / Recharged" }), el("th", { text: "Keys" }), el("th", { text: "Joined" }), el("th", null)
+        )),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No users match the filter." })
+    ));
+
+    if (state.adminUserDetail) renderAdminUserDetail(main);
+  }
+
+  function renderAdminUserDetail(main) {
+    var d = state.adminUserDetail;
+    var u = d.user || {};
+    var w = d.wallet || {};
+    var ledger = d.ledger || [];
+    var events = d.usage_events || [];
+    var sum = d.usage_30d || {};
+    var wrap = el("div", { class: "card", style: "border-left:3px solid var(--accent)" });
+
+    wrap.appendChild(el("div", { class: "row", style: "justify-content:space-between;align-items:center" },
+      el("h2", { style: "margin:0", text: "User detail · #" + u.id + " " + (u.email || "") }),
+      el("button", { class: "btn small", type: "button", text: "Close", onclick: function () { state.adminUserDetail = null; renderShell(); } })
+    ));
+
+    wrap.appendChild(el("div", { class: "grid stats", style: "margin-top:12px" },
+      stat("Balance", fmtYuan(w.balance_micro || 0), "micro-CNY wallet"),
+      stat("Total recharged", fmtYuan(w.total_recharged_micro || 0)),
+      stat("Total spent", fmtYuan(w.total_spent_micro || 0)),
+      stat("Credentials", String(u.credentials || 0), "active provider keys"),
+      stat("Requests (30d)", String(sum.requests || 0), "in " + (sum.input_tokens || 0).toLocaleString() + " / out " + (sum.output_tokens || 0).toLocaleString())
+    ));
+    wrap.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Status " + u.status + " · role " + u.role + " · region " + u.region + " · joined " + fmtTime(u.created_at) + " · last login " + fmtTime(u.last_login_at) }));
+
+    // ---- account settings (plan / status / role)
+    var planSel = el("select", null, PLAN_OPTIONS.map(function (p) { return el("option", { value: p, text: p, selected: u.plan === p ? "selected" : null }); }));
+    var statusSel = el("select", null, USER_STATUS_OPTIONS.map(function (s) { return el("option", { value: s, text: s, selected: u.status === s ? "selected" : null }); }));
+    var roleSel = el("select", null, ROLE_OPTIONS.map(function (r) { return el("option", { value: r, text: r, selected: u.role === r ? "selected" : null }); }));
+    var saveAccBtn = el("button", { class: "btn primary", type: "submit", text: "Save account" });
+    var accForm = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        saveAccBtn.disabled = true;
+        try {
+          var body = {};
+          if (planSel.value !== u.plan) body.plan = planSel.value;
+          if (statusSel.value !== u.status) body.status = statusSel.value;
+          if (roleSel.value !== u.role) body.role = roleSel.value;
+          if (!Object.keys(body).length) { toast("Nothing changed"); return; }
+          await api("/api/admin/users/" + u.id, { method: "PATCH", body: body });
+          toast("User updated");
+          await refresh();
+          await loadAdminUserDetail(u.id);
+        } catch (err) { toast(err.message, true); } finally { saveAccBtn.disabled = false; }
+      }
+    },
+      el("div", { class: "form-grid" },
+        fieldWrap("Plan", planSel),
+        fieldWrap("Status", statusSel),
+        fieldWrap("Role", roleSel)
+      ),
+      el("div", { class: "row", style: "margin-top:12px;align-items:center" },
+        el("span", { class: "muted", style: "font-size:12px;flex:1", text: "Suspending a user revokes access immediately. You cannot suspend/demote yourself, and the last active admin cannot be removed." }),
+        saveAccBtn
+      )
+    );
+    wrap.appendChild(el("div", { class: "divider" }));
+    wrap.appendChild(el("h2", { text: "Account settings" }));
+    wrap.appendChild(accForm);
+
+    // ---- wallet adjustment (recharge / adjust)
+    var kindSel = el("select", null, el("option", { value: "recharge", text: "Recharge (top up)" }), el("option", { value: "adjust", text: "Adjust (positive or negative)" }));
+    var amtIn = el("input", { type: "text", placeholder: "e.g. 10 (= ¥10.00)", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.\-]/g, ""); } });
+    var noteIn = el("input", { type: "text", placeholder: "Note (max 200)", maxlength: "200" });
+    var wBtn = el("button", { class: "btn primary", type: "submit", text: "Apply" });
+    var wForm = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        var s = amtIn.value.trim();
+        var neg = s.charAt(0) === "-";
+        if (neg) s = s.slice(1);
+        var micro = parseYuanToMicro(s);
+        if (micro === null || micro === 0) { toast("Amount must be a non-zero CNY value with up to 6 decimals", true); return; }
+        if (neg) micro = -micro;
+        if (kindSel.value === "recharge" && micro <= 0) { toast("Recharge amount must be positive", true); return; }
+        if (Math.abs(micro) > 1e12) { toast("Amount must be within ±¥1,000,000", true); return; }
+        wBtn.disabled = true;
+        try {
+          await api("/api/admin/users/" + u.id + "/wallet", { method: "POST", body: { kind: kindSel.value, amount_micro: micro, note: noteIn.value.trim() } });
+          toast(kindSel.value === "recharge" ? "Recharged " + fmtYuan(micro) : "Adjusted " + (micro > 0 ? "+" : "") + fmtYuan(micro));
+          await refresh();
+          await loadAdminUserDetail(u.id);
+        } catch (err) { toast(err.message, true); } finally { wBtn.disabled = false; }
+      }
+    },
+      el("div", { class: "form-grid" },
+        fieldWrap("Kind", kindSel),
+        fieldWrap("Amount (CNY)", amtIn),
+        fieldWrap("Note", noteIn)
+      ),
+      el("div", { class: "row", style: "margin-top:12px;align-items:center" },
+        el("span", { class: "muted", style: "font-size:12px;flex:1", text: "Recharge adds funds and counts toward total recharged. Adjust can be negative but the balance may not go below 0." }),
+        wBtn
+      )
+    );
+    wrap.appendChild(el("div", { class: "divider" }));
+    wrap.appendChild(el("h2", { text: "Wallet adjustment" }));
+    wrap.appendChild(wForm);
+
+    // ---- ledger
+    var lRows = ledger.map(function (e) {
+      var amt = e.amount_micro || 0;
+      var note = e.note || "";
+      if (e.model_id) note = (note ? note + " · " : "") + "model #" + e.model_id;
+      return el("tr", null,
+        el("td", { class: "muted", text: fmtTime(e.created_at) }),
+        el("td", null, ledgerKindBadge(e.kind)),
+        el("td", { class: "mono" + (amt > 0 ? " inline-ok" : ""), text: (amt > 0 ? "+" : "") + fmtYuan(amt) }),
+        el("td", { class: "mono", text: fmtYuan(e.balance_after_micro || 0) }),
+        el("td", { class: "muted", style: "font-size:12px", text: note || "—" })
+      );
+    });
+    wrap.appendChild(el("div", { class: "divider" }));
+    wrap.appendChild(el("h2", { text: "Wallet ledger (" + ledger.length + ")" }));
+    wrap.appendChild(ledger.length ? el("div", { class: "table-wrap" }, el("table", null,
+      el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Kind" }), el("th", { text: "Amount" }), el("th", { text: "Balance after" }), el("th", { text: "Note" }))),
+      el("tbody", null, lRows)
+    )) : el("div", { class: "empty", text: "No ledger entries." }));
+
+    // ---- usage events
+    var uRows = events.map(function (e) {
+      var kind = e.status === "ok" ? "ok" : (e.status === "rate_limited" ? "warn" : "bad");
+      var route = e.route_source === "platform" ? badge("platform", "warn") : (e.route_source ? badge(e.route_source, "ok") : el("span", { class: "muted", text: "—" }));
+      return el("tr", null,
+        el("td", { class: "muted", text: fmtTime(e.created_at) }),
+        el("td", { class: "mono", text: e.provider_id }),
+        el("td", { class: "mono", text: e.model_key }),
+        el("td", null, badge(e.status, kind)),
+        el("td", null, route),
+        el("td", { class: "mono", text: String(e.input_tokens) }),
+        el("td", { class: "mono", text: String(e.output_tokens) }),
+        el("td", { class: "mono", text: e.cost_micro ? fmtYuan(e.cost_micro) : "—" })
+      );
+    });
+    wrap.appendChild(el("div", { class: "divider" }));
+    wrap.appendChild(el("h2", { text: "Recent usage events (" + events.length + ")" }));
+    wrap.appendChild(events.length ? el("div", { class: "table-wrap" }, el("table", null,
+      el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Status" }), el("th", { text: "Route" }), el("th", { text: "In" }), el("th", { text: "Out" }), el("th", { text: "Cost" }))),
+      el("tbody", null, uRows)
+    )) : el("div", { class: "empty", text: "No usage events in the last 30 days." }));
+
+    main.appendChild(wrap);
   }
 
   // ------------------------------------------------------------ admin: audit
