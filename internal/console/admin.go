@@ -407,7 +407,7 @@ func (s *Server) handleAdminDiscoverModels(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if len(keys) == 0 {
-			httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key is required (or add a platform key for this provider first)")
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key is required (or add an upstream API key for this provider first)")
 			return
 		}
 		apiKey, kerr = s.vault.DecryptPlatformKey(keys[0].ID.String(), keys[0].ProviderID, keys[0].KeyNonce, keys[0].KeyCiphertext)
@@ -863,7 +863,7 @@ func (s *Server) handleAdminCreatePlatformKey(w http.ResponseWriter, r *http.Req
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
-			httpx.WriteError(w, http.StatusConflict, "key_exists", "an identical platform key already exists for this provider")
+			httpx.WriteError(w, http.StatusConflict, "key_exists", "an identical upstream API key already exists for this provider")
 			return
 		}
 		s.logger.Error("create platform key failed", "error", err)
@@ -893,7 +893,7 @@ func (s *Server) loadPlatformKey(w http.ResponseWriter, r *http.Request) (store.
 	key, err := s.store.GetPlatformKey(r.Context(), keyID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "platform key not found")
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "upstream API key not found")
 			return store.PlatformKey{}, false
 		}
 		s.logger.Error("get platform key failed", "error", err)
@@ -952,7 +952,7 @@ func (s *Server) handleAdminRevokePlatformKey(w http.ResponseWriter, r *http.Req
 	}
 	if err := s.store.RevokePlatformKey(r.Context(), key.ID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "platform key not found")
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "upstream API key not found")
 			return
 		}
 		s.logger.Error("revoke platform key failed", "error", err)

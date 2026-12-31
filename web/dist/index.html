@@ -496,7 +496,7 @@
     if (pu) {
       var pl = pu.limits || {};
       main.appendChild(el("div", { class: "card" },
-        el("h2", { text: "Platform pool (today, UTC)" }),
+        el("h2", { text: "Upstream API key pool (today, UTC)" }),
         el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "All models are served by the platform's upstream channels. Free models cost nothing; priced models are billed to your wallet. Usage counts against your plan's quota." }),
         el("div", { class: "grid stats" },
           stat("Requests", pu.requests || 0, "RPD " + (pl.rpd || 0) + " · RPM " + (pl.rpm || 0)),
@@ -895,7 +895,7 @@
               free_tier_note: noteIn.value.trim(), enabled: enabledCb.input.checked
             };
             var res = await api("/api/admin/providers", { method: "POST", body: body });
-            toast("Channel created — now add its platform key");
+            toast("Channel created — now add its upstream API key");
             state.wizard = { step: 2, providerId: res.provider.id, models: [], discovered: null, lastKey: "" };
             await refresh();
             renderShell();
@@ -919,7 +919,7 @@
         )
       );
       card.appendChild(form);
-      card.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Step 1 of 3: create the channel (provider) and its API address. The platform key and models are added in the next two steps. Base URL must be HTTPS (plain HTTP only in development with private egress); private/loopback/metadata IPs are blocked at dial time and redirects are not followed." }));
+      card.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Step 1 of 3: create the channel (provider) and its API address. The upstream API key and models are added in the next two steps. Base URL must be HTTPS (plain HTTP only in development with private egress); private/loopback/metadata IPs are blocked at dial time and redirects are not followed." }));
     } else if (step === 2) {
       if (!prov) {
         wiz.step = 1; wiz.providerId = null; renderShell(); return;
@@ -935,7 +935,7 @@
           addBtn.disabled = true;
           try {
             await api("/api/admin/providers/" + encodeURIComponent(prov.id) + "/keys", { method: "POST", body: { api_key: keyIn.value.trim(), label: labelIn.value.trim() } });
-            toast("Platform key added");
+            toast("Upstream API key added");
             wiz.step = 3; wiz.lastKey = keyIn.value.trim();
             await refresh();
             renderShell();
@@ -944,17 +944,17 @@
       },
         el("div", { class: "row" },
           el("div", { class: "field", style: "flex:1 1 220px" }, el("label", { text: "Channel" }), el("div", { class: "mono", style: "padding:9px 0", text: prov.name + " (" + prov.id + ") · " + prov.base_url })),
-          el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "Upstream API key (encrypted, platform-owned)" }), keyIn),
+          el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "Upstream API key (encrypted)" }), keyIn),
           el("div", { class: "field" }, el("label", { text: "Label" }), labelIn),
           addBtn
         ),
         el("div", { class: "row", style: "margin-top:12px;align-items:center" },
-          el("span", { class: "muted", style: "font-size:12px;flex:1", text: prov.tos_status === "forbidden" ? "This channel is marked ToS forbidden — platform keys will be rejected." : "The key is stored encrypted and used by the platform pool for this channel." }),
+          el("span", { class: "muted", style: "font-size:12px;flex:1", text: prov.tos_status === "forbidden" ? "This channel is marked ToS forbidden — upstream API keys will be rejected." : "The key is stored encrypted and used by the upstream API key pool for this channel." }),
           backBtn, skipBtn
         )
       );
       card.appendChild(keyForm);
-      card.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Step 2 of 3: paste the upstream API key for this channel. It becomes part of the platform key pool. You can add more keys or rotate them later in the channel's Keys panel below." }));
+      card.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Step 2 of 3: paste the upstream API key for this channel. It becomes part of the upstream API key pool. You can add more keys or rotate them later in the channel's Keys panel below." }));
     } else {
       if (!prov) {
         wiz.step = 1; wiz.providerId = null; renderShell(); return;
@@ -979,7 +979,7 @@
       function drawDiscovered() {
         clear(checkList);
         if (!wiz.discovered) {
-          checkList.appendChild(el("div", { class: "muted", style: "padding:8px 0;font-size:12px", text: "No models fetched yet. Click \"Fetch models from /models\" (uses the saved platform key), or enter model ids manually below." }));
+          checkList.appendChild(el("div", { class: "muted", style: "padding:8px 0;font-size:12px", text: "No models fetched yet. Click \"Fetch models from /models\" (uses the saved upstream API key), or enter model ids manually below." }));
           return;
         }
         if (!wiz.discovered.length) {
@@ -1063,7 +1063,7 @@
       );
       card.appendChild(createForm);
       drawDiscovered();
-      card.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Step 3 of 3: fetch model ids from the upstream /models endpoint (using the saved platform key) and/or type them manually. Models are created with the chosen pricing; set all four prices to 0 to serve them free, otherwise calls are billed to the user's wallet. Public IDs (caller-facing aliases) can be set per model afterwards in 模型管理 Models." }));
+      card.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Step 3 of 3: fetch model ids from the upstream /models endpoint (using the saved upstream API key) and/or type them manually. Models are created with the chosen pricing; set all four prices to 0 to serve them free, otherwise calls are billed to the user's wallet. Public IDs (caller-facing aliases) can be set per model afterwards in 模型管理 Models." }));
     }
     main.appendChild(card);
   }
@@ -1071,7 +1071,7 @@
   function renderAdminChannels(main) {
     var editing = state.adminEdit.provider;
     var st = state.admin.stats;
-    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "渠道管理 Channels" }), el("span", { class: "hint", text: "Upstream providers: protocol, base URL, ToS status and platform keys" })));
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "渠道管理 Channels" }), el("span", { class: "hint", text: "Upstream providers: protocol, base URL, ToS status and upstream API keys" })));
     if (st) {
       main.appendChild(el("div", { class: "grid stats" },
         stat("Providers", st.enabled_providers + " / " + st.providers, "enabled / total"),
@@ -1183,7 +1183,7 @@
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Providers (" + state.admin.providers.length + ")" }),
       el("div", { class: "table-wrap" }, el("table", null,
-        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "Protocol" }), el("th", { text: "Base URL" }), el("th", { text: "ToS" }), el("th", { text: "Status" }), el("th", { text: "Models" }), el("th", { text: "P. keys" }), el("th", null))),
+        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "Protocol" }), el("th", { text: "Base URL" }), el("th", { text: "ToS" }), el("th", { text: "Status" }), el("th", { text: "Models" }), el("th", { text: "Upstream keys" }), el("th", null))),
         el("tbody", null, rows)
       ))
     ));
@@ -1192,7 +1192,7 @@
     renderAdminDiscover(main);
   }
 
-  // ------------------------------------------------------------ admin: platform keys
+  // ------------------------------------------------------------ admin: upstream api keys
   async function loadAdminKeys() {
     var pid = state.adminKeys.providerId;
     if (!pid) return;
@@ -1220,7 +1220,7 @@
 
     var keyIn = el("input", { type: "password", autocomplete: "off", placeholder: "Paste upstream API key", spellcheck: "false" });
     var labelIn = el("input", { type: "text", placeholder: "e.g. groq-1", maxlength: "60" });
-    var addBtn = el("button", { class: "btn primary", type: "submit", text: "Add platform key" });
+    var addBtn = el("button", { class: "btn primary", type: "submit", text: "Add upstream API key" });
     provSel.addEventListener("change", async function () {
       state.adminKeys.providerId = provSel.value;
       await loadAdminKeys();
@@ -1233,7 +1233,7 @@
         addBtn.disabled = true;
         try {
           await api("/api/admin/providers/" + encodeURIComponent(state.adminKeys.providerId) + "/keys", { method: "POST", body: { api_key: keyIn.value.trim(), label: labelIn.value.trim() } });
-          toast("Platform key added");
+          toast("Upstream API key added");
           keyIn.value = ""; labelIn.value = "";
           await refresh();
           await loadAdminKeys();
@@ -1243,7 +1243,7 @@
     },
       el("div", { class: "row" },
         el("div", { class: "field" }, el("label", { text: "Provider" }), provSel),
-        el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "API key (encrypted, platform-owned)" }), keyIn),
+        el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "Upstream API key (encrypted)" }), keyIn),
         el("div", { class: "field" }, el("label", { text: "Label" }), labelIn),
         addBtn
       )
@@ -1252,7 +1252,7 @@
     var listWrap = el("div", { style: "margin-top:14px" });
     var keys = state.adminKeys.keys || [];
     if (!keys.length) {
-      listWrap.appendChild(el("div", { class: "empty", text: "No platform keys for this provider yet. Users fall back to the pool only when these exist." }));
+      listWrap.appendChild(el("div", { class: "empty", text: "No upstream API keys for this provider yet. Users fall back to the pool only when these exist." }));
     } else {
       var rows = keys.map(function (k) {
         var testBtn = el("button", {
@@ -1280,7 +1280,7 @@
           onclick: async function () {
             try {
               await api("/api/admin/keys/" + k.id, { method: "DELETE" });
-              toast("Platform key revoked");
+              toast("Upstream API key revoked");
               await refresh();
               await loadAdminKeys(); renderShell();
             } catch (err) { toast(err.message, true); }
@@ -1303,8 +1303,8 @@
     }
 
     main.appendChild(el("div", { class: "card" },
-      el("h2", { text: "Platform keys（平台 key 池）" }),
-      el("p", { class: "muted", style: "margin:0 0 12px;font-size:12px", text: "Shared upstream keys used by platform-servable models (free at zero price, otherwise billed to the user's wallet). Rotated least-recently-used; per-key and per-user platform quotas apply. Providers marked ToS forbidden reject pool keys." }),
+      el("h2", { text: "上游 API Keys（Upstream API keys）" }),
+      el("p", { class: "muted", style: "margin:0 0 12px;font-size:12px", text: "Shared upstream API keys used by platform-servable models (free at zero price, otherwise billed to the user's wallet). Rotated least-recently-used; per-key and per-user platform quotas apply. Providers marked ToS forbidden reject pool keys." }),
       form,
       listWrap
     ));
@@ -1373,8 +1373,8 @@
     main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "模型管理 Models" }), el("span", { class: "hint", text: "Source of the model square: public id, pricing, discount, group and priority" })));
 
     var provSel = el("select", { disabled: !!editing }, providerOptions(editing ? editing.provider_id : state.adminModelFilter, false));
-    var keyIn = el("input", { type: "text", placeholder: "model_key", maxlength: "200", disabled: !!editing, value: editing ? editing.model_key : "" });
-    var publicIdIn = el("input", { type: "text", placeholder: "e.g. gpt-4o (empty = provider/model_key)", maxlength: "128", value: editing ? (editing.public_id || "") : "" });
+    var keyIn = el("input", { type: "text", placeholder: "Model ID, e.g. gpt-4o-mini", maxlength: "200", disabled: !!editing, value: editing ? editing.model_key : "" });
+    var publicIdIn = el("input", { type: "text", placeholder: "e.g. gpt-4o (empty = provider/model_id)", maxlength: "128", value: editing ? (editing.public_id || "") : "" });
     var nameIn = el("input", { type: "text", placeholder: "Display name", maxlength: "120", value: editing ? editing.display_name : "" });
     var ctxIn = el("input", { type: "number", min: "0", max: "10000000", value: editing && editing.context_window ? String(editing.context_window) : "" });
     var prioIn = el("input", { type: "number", value: editing ? String(editing.priority) : "100" });
@@ -1446,7 +1446,7 @@
     },
       el("div", { class: "form-grid" },
         fieldWrap("Provider", provSel),
-        fieldWrap("Model key", keyIn),
+        fieldWrap("Model ID", keyIn),
         fieldWrap("Public ID (caller-facing alias, optional)", publicIdIn),
         fieldWrap("Display name", nameIn),
         fieldWrap("Context window", ctxIn),
@@ -1468,7 +1468,7 @@
         fieldWrap("Discount (1 = list, 0.80 = 8折)", rateIn),
         fieldWrap("Model group", groupSel)
       ),
-      el("p", { class: "muted", style: "margin:8px 0 0;font-size:12px", text: "Public ID: the model name callers pass as \"model\" and see in GET /v1/models; only models with a Public ID are published on the 模型广场 Model square (which shows just the model name, price and discount — never the upstream model key). Leave it empty to keep the model addressable only as provider/model_key. Give several models (across channels or model variants) the same public ID to serve them under one name — requests try them by priority (lower first), then provider, then model key, falling back to the next on rate limits or errors. \"auto\" is reserved. The upstream model_key sent to the provider is never changed. Pricing: free when all four prices are 0, otherwise every call is billed to the user's wallet. \"Free tier model\" is only a display/pricing hint for the model square. Set all prices to 0 for an unbilled model. Cache prices: 0 means no separate cache price — cached tokens fall back to the input price (e.g. a prompt-cache read costs the same as a fresh input token). Discount applies to the whole subtotal. Effective discount priority: special discount > group discount (if enabled) > model discount > list price. Group and special discounts override the model-level value without multiplying." }),
+      el("p", { class: "muted", style: "margin:8px 0 0;font-size:12px", text: "Public ID: the model name callers pass as \"model\" and see in GET /v1/models; only models with a Public ID are published on the 模型广场 Model square (which shows just the model name, price and discount — never the upstream model ID). Leave it empty to keep the model addressable only as provider/model_id. Give several models (across channels or model variants) the same public ID to serve them under one name — requests try them by priority (lower first), then provider, then model ID, falling back to the next on rate limits or errors. \"auto\" is reserved. The upstream model ID sent to the provider is never changed. Pricing: free when all four prices are 0, otherwise every call is billed to the user's wallet. \"Free tier model\" is only a display/pricing hint for the model square. Set all prices to 0 for an unbilled model. Cache prices: 0 means no separate cache price — cached tokens fall back to the input price (e.g. a prompt-cache read costs the same as a fresh input token). Discount applies to the whole subtotal. Effective discount priority: special discount > group discount (if enabled) > model discount > list price. Group and special discounts override the model-level value without multiplying." }),
       el("div", { class: "row", style: "margin-top:12px;align-items:center" },
         el("div", { class: "checks" }, chatCb.wrap, toolsCb.wrap, visionCb.wrap, embedCb.wrap, freeCb.wrap, enabledCb.wrap),
         el("div", { style: "flex:1" }),
@@ -1484,7 +1484,7 @@
     }));
     filterGroup.value = state.adminModelGroup || "";
     filterGroup.addEventListener("change", function () { state.adminModelGroup = filterGroup.value; renderShell(); });
-    var filterQ = el("input", { type: "text", placeholder: "Filter by model key / public id / name", value: state.adminModelQuery || "" });
+    var filterQ = el("input", { type: "text", placeholder: "Filter by model ID / public ID / name", value: state.adminModelQuery || "" });
     filterQ.addEventListener("change", function () { state.adminModelQuery = filterQ.value.trim(); renderShell(); });
     main.appendChild(el("div", { class: "card" },
       el("div", { class: "row" },
@@ -1554,7 +1554,7 @@
       el("h2", { text: "Models (" + list.length + ")" }),
       list.length ? el("div", { class: "table-wrap" }, el("table", null,
         el("thead", null, el("tr", null,
-          el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Public ID" }), el("th", { text: "Tags" }), el("th", { text: "Capabilities" }), el("th", { text: "Context" }),
+          el("th", { text: "Provider" }), el("th", { text: "Model ID" }), el("th", { text: "Public ID" }), el("th", { text: "Tags" }), el("th", { text: "Capabilities" }), el("th", { text: "Context" }),
           el("th", { text: "List price / 1M" }), el("th", { text: "Discount" }), el("th", { text: "Group" }), el("th", { text: "Priority" }),
           el("th", { text: "Upstream quota" }), el("th", { text: "Status" }), el("th", null)
         )),

@@ -1,14 +1,14 @@
 # freetoken
 
-免费与付费模型聚合网关：平台管理员在后台接入上游渠道（品牌厂商或第三方中转）并录入平台 key 池，用户注册后用平台生成的 API Key（`ft_...`）通过一个 OpenAI 兼容端点（`/v1/chat/completions`）统一调用；平台负责上游 key 加密托管、模型目录、自动降级、配额、计费与用量记账。
+免费与付费模型聚合网关：平台管理员在后台接入上游渠道（品牌厂商或第三方中转）并录入上游 API Key 池，用户注册后用平台生成的 API Key（`ft_...`）通过一个 OpenAI 兼容端点（`/v1/chat/completions`）统一调用；平台负责上游 key 加密托管、模型目录、自动降级、配额、计费与用量记账。
 
-- **唯一供给模式（平台托管）**：用户**不持有任何上游厂商 key**，只能创建平台 API Key 使用平台 key 池中的模型——0 价免费模型不扣费，付费模型从钱包预扣/结算。渠道管理的本质就是接入上游大模型资源（渠道 + 平台 key + 模型）。
+- **唯一供给模式（平台托管）**：用户**不持有任何上游厂商 key**，只能创建平台 API Key 使用上游 API Key 池中的模型——0 价免费模型不扣费，付费模型从钱包预扣/结算。渠道管理的本质就是接入上游大模型资源（渠道 + 上游 API Key + 模型）。
 - **数据面**：`:8080`，公开，`/v1/*`，用平台 API Key（`ft_...`）鉴权
 - **控制面**：`127.0.0.1:8081`，注册/登录、API Keys、模型广场、钱包、用量 + 内嵌 Web 控制台（管理员另有渠道/模型/定价/用户管理）
 - **首发区域**：海外（`FREETOKEN_REGION=global`）
 - **许可证**：[AGPL-3.0](LICENSE)
 
-> 当前版本 `0.1.0` 可运行：配置强校验、迁移、注册登录、平台 key 信封加密托管、Top 10 厂商目录种子、`/v1/chat/completions` 流式/非流式、失败冷却与跨厂商降级、用量账本、平台 key 池与钱包计费（含缓存价）、模型广场、管理后台、本地 docker-compose、真实上游冒烟脚本。
+> 当前版本 `0.1.0` 可运行：配置强校验、迁移、注册登录、上游 API Key 信封加密托管、Top 10 厂商目录种子、`/v1/chat/completions` 流式/非流式、失败冷却与跨厂商降级、用量账本、上游 API Key 池与钱包计费（含缓存价）、模型广场、管理后台、本地 docker-compose、真实上游冒烟脚本。
 
 ## 架构
 
@@ -16,15 +16,15 @@
  开发者 ── Bearer ft_... ──▶ :8080  /v1/models  /v1/chat/completions
                                       │
                                       ├─ 鉴权（token hash）→ 配额预占（RPM/RPD/TPM）
-                                      ├─ 路由：auto / 对外模型 ID(public_id) / provider/model / model_key
-                                      ├─ 候选：平台 key 池（有可用平台 key 的渠道 + 启用模型：0 价免费 / 付费钱包计费）
-                                      ├─ 解密平台 key（KEK → 平台子密钥 → AES-256-GCM）
+                                      ├─ 路由：auto / 对外模型 ID(public_id) / provider/model_id / model_id
+                                      ├─ 候选：上游 API Key 池（有可用上游 API Key 的渠道 + 启用模型：0 价免费 / 付费钱包计费）
+                                      ├─ 解密上游 API Key（KEK → 平台子密钥 → AES-256-GCM）
                                       ├─ 出站防护（域名 allowlist、DNS 校验、禁重定向）
                                       └─ 适配器（openai / gemini）→ 首字节前 429/5xx 冷却换候选
                                       
  浏览器 ── cookie ──▶ 127.0.0.1:8081  /api/* + 内嵌控制台
                          注册登录 · API Keys · 模型广场 · 钱包/账单 · 用量
-                         管理员：渠道向导 / 平台 key 池 / 模型 / 分组 / 特殊折扣 / 用户 / 审计
+                         管理员：渠道向导 / 上游 API Key 池 / 模型 / 分组 / 特殊折扣 / 用户 / 审计
                                       
                      PostgreSQL 17：users / sessions / providers / models /
                      platform_keys / api_tokens / platform_quota_windows /
@@ -112,7 +112,7 @@ curl http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"gpt-4o","messages":[{"role":"user","content":"Hello"}]}'
 
-# 指定厂商/模型（provider/model_key，始终可用）
+# 指定厂商/模型（provider/model_id，始终可用）
 curl http://localhost:8080/v1/chat/completions \
   -H "Authorization: Bearer ft_..." \
   -H "Content-Type: application/json" \
@@ -124,34 +124,40 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 
 响应头会带上 `X-Request-Id`、`X-Provider`、`X-Model`、`X-Fallback-Count`，便于排查实际命中的厂商与降级次数。
 
+## 术语说明（Model ID 与上游 API Key）
+
+- **Model ID**：上游模型的名字（例如 `llama-3.3-70b-versatile`、`kimi-k3.1-pro`），存在 `models.model_key` 列、在管理接口 JSON 中字段名仍为 `model_key`（历史兼容，未改动），控制台界面统一显示为 **Model ID**。它**不是密钥**，只是发给上游请求体里的 `model` 值。
+- **上游 API Key**：上游厂商签发的真实密钥（`gsk_...`、`sk-...`），在「渠道管理 → 上游 API Keys」里录入，加密存储、界面只显示尾号，用于上游请求头 `Authorization: Bearer <上游 API Key>`。
+- 两者关系：一个渠道（provider）可以录入多把上游 API Key 轮询使用；该渠道下每个模型有自己的 Model ID；上游配额按「上游 API Key × Model ID」计数。
+
 ## 对外模型 ID（public_id / 模型别名）
 
 `models.public_id`（迁移 `0009`）是**面向调用方的模型 ID**，由管理员在“模型管理 Models”里设置（可选，最长 128 字符，不能含空白/控制字符，`auto` 为保留字）：
 
-- **暴露**：设置了 `public_id` 的模型在 `GET /v1/models` 中以别名出现（`owned_by: "freetoken"`），多个渠道共用同一别名时只出现一次；未设置的仍以 `provider/model_key` 出现。
-- **解析顺序**（`/v1/chat/completions` 的 `model` 字段）：`auto`（全部启用模型，按目录顺序）→ 精确的 `provider/model_key`（即使该模型有别名也仍可单独指定某条渠道）→ 精确的 `public_id`（同别名的所有启用模型）→ 裸 `model_key`（跨渠道同上游 key）。
-- **同别名多渠道降级**：同一 `public_id` 下的模型按 `priority` 升序（小者优先）→ `provider_id` → `model_key` 依次尝试，遇 429/5xx/404/无效 key 自动切到下一个候选，`X-Fallback-Count` 记录切换次数；每个候选按各自的价格/折扣/平台 key 计费结算。
-- **上游 key 不变**：发给上游的 `model_key` 不会被别名改写；别名只影响对外名称与路由分组。
-- **模型广场**：`GET /api/square` **只发布设置了 `public_id` 的模型**，且只返回面向调用方的字段：`id`、`call_id`（= `public_id`，传给 `model` 的 ID）、`display_name`、`public_id`、`group_id`/`group_name`、`effective`（原价/折后价/折扣倍率/折扣来源/是否免费）、`balance_state`。渠道、上游 `model_key`、`provider/model_key`、能力、上下文等上游路由信息一律不返回；控制台模型广场只显示三列：**模型名称、价格（每百万 tokens）、折扣**。未设置 `public_id` 的模型仍可被 `provider/model_key` 调用，但不会出现在模型广场。
+- **暴露**：设置了 `public_id` 的模型在 `GET /v1/models` 中以别名出现（`owned_by: "freetoken"`），多个渠道共用同一别名时只出现一次；未设置的仍以 `provider/model_id` 出现。
+- **解析顺序**（`/v1/chat/completions` 的 `model` 字段）：`auto`（全部启用模型，按目录顺序）→ 精确的 `provider/model_id`（即使该模型有别名也仍可单独指定某条渠道）→ 精确的 `public_id`（同别名的所有启用模型）→ 裸 Model ID（跨渠道同上游模型）。
+- **同别名多渠道降级**：同一 `public_id` 下的模型按 `priority` 升序（小者优先）→ `provider_id` → Model ID 依次尝试，遇 429/5xx/404/无效 key 自动切到下一个候选，`X-Fallback-Count` 记录切换次数；每个候选按各自的价格/折扣/上游 API Key 计费结算。
+- **上游 Model ID 不变**：发给上游的 Model ID（即模型管理里的 Model ID，上游请求体的 `model` 字段）不会被别名改写；别名只影响对外名称与路由分组。
+- **模型广场**：`GET /api/square` **只发布设置了 `public_id` 的模型**，且只返回面向调用方的字段：`id`、`call_id`（= `public_id`，传给 `model` 的 ID）、`display_name`、`public_id`、`group_id`/`group_name`、`effective`（原价/折后价/折扣倍率/折扣来源/是否免费）、`balance_state`。渠道、上游 Model ID、`provider/model_id`、能力、上下文等上游路由信息一律不返回；控制台模型广场只显示三列：**模型名称、价格（每百万 tokens）、折扣**。未设置 `public_id` 的模型仍可被 `provider/model_id` 调用，但不会出现在模型广场。
 - **校验**：`POST /api/admin/models` 与 `PATCH /api/admin/models/{id}` 接受 `public_id`（PATCH 传空串即清除别名）；非法值返回 `400 invalid_public_id`；创建/更新写审计（`public_id` 字段）。
 
 ## 真实上游冒烟（Groq / Cerebras / OpenRouter）
 
-`cmd/smoke` 会对运行中的实例完成一遍真实链路：注册一次性账号 → 创建 API Key → 通过 `/v1/models` 读取平台 key 池当前暴露的模型 → 对每家厂商各发一次流式请求 → 再发一次 `auto` 验证选路与降级，并打印首 token 延迟、总耗时、命中厂商与回复内容。上游 key 必须已由管理员在渠道管理里录入平台 key 池；smoke 账号本身不持有任何上游凭据。
+`cmd/smoke` 会对运行中的实例完成一遍真实链路：注册一次性账号 → 创建 API Key → 通过 `/v1/models` 读取上游 API Key 池当前暴露的模型 → 对每家厂商各发一次流式请求 → 再发一次 `auto` 验证选路与降级，并打印首 token 延迟、总耗时、命中厂商与回复内容。上游 key 必须已由管理员在渠道管理里录入上游 API Key 池；smoke 账号本身不持有任何上游凭据。
 
 ```bash
-# 先启动服务并让管理员接入渠道与平台 key（docker compose up -d 或 go run ./cmd/freetoken serve）
+# 先启动服务并让管理员接入渠道与上游 API Key（docker compose up -d 或 go run ./cmd/freetoken serve）
 ./scripts/smoke.sh
 ```
 
-- 模型池里没有任何可用模型时脚本会提示先让管理员添加平台 key。
+- 模型池里没有任何可用模型时脚本会提示先让管理员添加上游 API Key。
 - 可用参数：`-console`、`-api`、`-email`、`-password`（默认每次注册一个 `smoke<时间戳>@example.com` 的一次性账号）。
 
 ## 计费、钱包与模型广场（阶段 C）
 
-平台对 **平台 key 池中的模型** 计费：四个价格全为 0 的免费模型不碰钱包；有任一非零价格的模型按实际用量从钱包预扣并结算。平台上的所有模型都由管理员接入上游渠道，不存在用户自带 key 的路径。
+平台对 **上游 API Key 池中的模型** 计费：四个价格全为 0 的免费模型不碰钱包；有任一非零价格的模型按实际用量从钱包预扣并结算。平台上的所有模型都由管理员接入上游渠道，不存在用户自带 key 的路径。
 
-- **平台资格**：一个模型可被平台路由/售卖的条件 = 模型启用 + 所属渠道启用 + 渠道至少有一个可用平台 key（未吊销、启用、状态不是 `invalid`/`disabled`）+ 渠道 ToS 不是 `forbidden` + 用户套餐允许平台调用（`PlatformAllowed()`）。`is_free` 仅作为“免费层/展示”语义用于模型广场标记；是否收费只看四个价格是否全为 0（`Pricing.Free()`）。管理员停用模型或渠道、或吊销最后一个平台 key 后，该模型从 `/v1/models`、`/api/square` 消失，调用返回 404 / 400 `no_candidates`。
+- **平台资格**：一个模型可被平台路由/售卖的条件 = 模型启用 + 所属渠道启用 + 渠道至少有一个可用上游 API Key（未吊销、启用、状态不是 `invalid`/`disabled`）+ 渠道 ToS 不是 `forbidden` + 用户套餐允许平台调用（`PlatformAllowed()`）。`is_free` 仅作为“免费层/展示”语义用于模型广场标记；是否收费只看四个价格是否全为 0（`Pricing.Free()`）。管理员停用模型或渠道、或吊销最后一个上游 API Key 后，该模型从 `/v1/models`、`/api/square` 消失，调用返回 404 / 400 `no_candidates`。
 
 - **定价与折扣**：模型有四个原价字段：`price_input_micro` / `price_output_micro` / `price_cache_read_micro` / `price_cache_write_micro`（单位：微元 / 百万 tokens，1 元 = 1,000,000 微元；全为 0 表示不计费）。缓存价 `0` 表示“不单独设缓存价”，缓存 token 回退按输入价计费。折扣统一用倍率 `discount_bps`（1..10000，10000 = 1.0000 原价，8000 = 0.80）。解析优先级（命中即停，不叠乘）：**特殊折扣（用户 × 模型，未过期）> 分组折扣（分组启用）> 模型折扣 > 10000 原价**。实际费用 `cost = ceil((uncached×pin + cacheRead×pcacheRead + cacheWrite×pcacheWrite + out×pout) × bps / 10^10)` 微元，其中 `uncached = in − cacheRead − cacheWrite`（缓存 token 是输入 token 的子集，折扣作用于整个小计）。
 - **缓存 token 计量**：适配器把各协议的 prompt-cache 字段归一到 `upstream.Usage.CacheReadTokens` / `CacheWriteTokens`：OpenAI 兼容协议读 `usage.prompt_tokens_details.cached_tokens`（流式与一次性响应都解析；兼容 `prompt_cache_hit_tokens`），Gemini 读 `usageMetadata.cachedContentTokenCount` 并在转发的 OpenAI 形状 `usage` 里补回 `prompt_tokens_details.cached_tokens`；Anthropic 的 `cache_read_input_tokens` / `cache_creation_input_tokens` 待接入该协议适配器时沿用同一对字段。`usage_events` 记录 `cache_read_tokens` / `cache_write_tokens` 及价格快照 `cache_read_price_micro` / `cache_write_price_micro`。
@@ -182,9 +188,9 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 当前已实现（阶段 A + B + C）：
 
 - **渠道管理 Channels**：渠道管理的本质就是接入上游大模型资源（品牌厂商或第三方中转）。新建/编辑上游厂商（`id`、名称、协议 openai/anthropic/gemini、HTTPS base URL、docs/ToS 链接、ToS 状态、免费额度说明、启停）；保存后即时刷新出站域名白名单，新渠道立刻可被路由；禁用厂商立即从 `/v1/models` 与候选中移除。
-  - **新建渠道向导（3 步）**：① 填渠道信息与 API 地址 → `POST /api/admin/providers` 建渠道；② 录入平台 key（`POST /api/admin/providers/{id}/keys`，ToS forbidden 会被拒绝）；③ 点 **Fetch models from /models** 拉取上游模型（使用已保存的平台 key），勾选列表或直接在 **Manual model ids** 文本框手填（一行一个或逗号分隔），设置优先级/输入输出价/`is_free` 后批量创建模型。即使拉取失败也可只靠手工模型 id 完成接入。已有渠道仍可在下方 **Platform keys** 与 **Fetch models from upstream** 卡片中管理 key 与补拉模型。
-- **平台 key 池 Platform keys**：管理员为渠道录入平台持有的上游 key（独立加密域存储，界面只显示 `••••` 尾号），这是平台所有模型请求的唯一供给。候选选择：`平台 key 轮询（最久未用优先）→ 失败冷却后切换下一个 key/渠道`。平台流量同时受三层配额约束——key 自身按模型计的 RPM/RPD/TPM/TPD、用户套餐的平台配额、以及 ToS 状态为 `forbidden` 的厂商拒绝入池。支持逐个 key 的探活（Test）、启停、改名与吊销；坏 key（上游 401/403）会被自动标记 `invalid` 并剔除出轮询，429 标记 `rate_limited` 并冷却，池内剩余 key 继续服务。Overview 显示用户当日平台用量。没有全局开关：平台 key 池就是唯一供给，吊销/停用 key 或停用渠道即可下线对应模型。
-- **模型管理 Models**：模型广场的数据源；按厂商/分组/关键词筛选，新增/编辑模型的**对外模型 ID（Public ID / 别名，表格新增 Public ID 列，可按别名搜索）**、显示名、能力（chat/tools/vision/embedding）、上下文、优先级、上游配额（RPM/RPD/TPM/TPD）、是否免费（仅展示/定价提示）、启停、定价与折扣、所属分组（见上一节）；`Fetch models from upstream` 可用临时 key 或已登记的平台 key 拉取上游 `/models` 并逐个加入。
+  - **新建渠道向导（3 步）**：① 填渠道信息与 API 地址 → `POST /api/admin/providers` 建渠道；② 录入上游 API Key（`POST /api/admin/providers/{id}/keys`，ToS forbidden 会被拒绝）；③ 点 **Fetch models from /models** 拉取上游模型（使用已保存的上游 API Key），勾选列表或直接在 **Manual model ids** 文本框手填（一行一个或逗号分隔），设置优先级/输入输出价/`is_free` 后批量创建模型。即使拉取失败也可只靠手工模型 id 完成接入。已有渠道仍可在下方 **Upstream API keys** 与 **Fetch models from upstream** 卡片中管理 key 与补拉模型。
+- **上游 API Key 池 Upstream API keys**：管理员为渠道录入平台持有的上游 key（独立加密域存储，界面只显示 `••••` 尾号），这是平台所有模型请求的唯一供给。候选选择：`上游 API Key 轮询（最久未用优先）→ 失败冷却后切换下一个 key/渠道`。平台流量同时受三层配额约束——key 自身按模型计的 RPM/RPD/TPM/TPD、用户套餐的平台配额、以及 ToS 状态为 `forbidden` 的厂商拒绝入池。支持逐个 key 的探活（Test）、启停、改名与吊销；坏 key（上游 401/403）会被自动标记 `invalid` 并剔除出轮询，429 标记 `rate_limited` 并冷却，池内剩余 key 继续服务。Overview 显示用户当日平台用量。没有全局开关：上游 API Key 池就是唯一供给，吊销/停用 key 或停用渠道即可下线对应模型。
+- **模型管理 Models**：模型广场的数据源；按厂商/分组/关键词筛选，新增/编辑模型的**对外模型 ID（Public ID / 别名，表格新增 Public ID 列，可按别名搜索）**、显示名、能力（chat/tools/vision/embedding）、上下文、优先级、上游配额（RPM/RPD/TPM/TPD）、是否免费（仅展示/定价提示）、启停、定价与折扣、所属分组（见上一节）；`Fetch models from upstream` 可用临时 key 或已登记的上游 API Key 拉取上游 `/models` 并逐个加入。
 - **模型分组 Groups / 特殊折扣 Discounts / 用户管理 Users**：见上一节“计费、钱包与模型广场（阶段 C）”。
 - **审计日志 Audit**：最近 100 条管理员操作（`admin.provider.*` / `admin.model.*` / `admin.group.*` / `admin.discount.*` / `admin.user.*` 等）。
 - **种子不覆盖管理员编辑**：`providers` / `models` 新增 `origin` 与 `admin_locked`；管理员改过或新建的行在启动 seed 时保持原样，未改动的内置行仍随代码更新。
@@ -218,11 +224,11 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 ```
 cmd/freetoken/          单二进制入口：serve / migrate / seed / admin / genkey
 cmd/devdb/              无 Docker 本地开发用的 PostgreSQL 18 启动器
-cmd/smoke/              真实上游冒烟工具（经平台 key 池，按 /v1/models 逐厂商检查）
+cmd/smoke/              真实上游冒烟工具（经上游 API Key 池，按 /v1/models 逐厂商检查）
 internal/config/        环境变量加载与强校验
 internal/db/            pgx 连接、内嵌 SQL 迁移、用量分区维护
-internal/store/         所有 SQL 访问（用户/会话/平台 key/token/配额/用量/审计/分组/定价/钱包）
-internal/vault/         KEK → 平台子密钥 → 平台 key AES-256-GCM 信封加密
+internal/store/         所有 SQL 访问（用户/会话/上游 API Key/token/配额/用量/审计/分组/定价/钱包）
+internal/vault/         KEK → 平台子密钥 → 上游 API Key AES-256-GCM 信封加密
 internal/auth/          argon2id 口令、邮箱与密码校验、token 生成与哈希
 internal/catalog/       厂商/模型类型 + Top 10 种子（37 个模型）
 internal/upstream/      openai / gemini 协议适配器（SSE 归一化）
@@ -240,11 +246,11 @@ docs/                   选型安全审计报告、技术方案 v1（BYOK 架构
 
 ## 安全设计要点
 
-- **平台 key 加密**：`FREETOKEN_MASTER_KEY`（KEK）只存在环境变量；平台 key 由 KEK 派生的平台子密钥（`freetoken/platform-credential/v1`）以 AES-256-GCM 加密入库，AAD 绑定 `platformKeyID|providerID`，密文搬移到其他 key/厂商无法解密；接口只返回 `••••` 尾号，明文永不落库。
+- **上游 API Key 加密**：`FREETOKEN_MASTER_KEY`（KEK）只存在环境变量；上游 API Key 由 KEK 派生的平台子密钥（`freetoken/platform-credential/v1`）以 AES-256-GCM 加密入库，AAD 绑定 `platformKeyID|providerID`，密文搬移到其他 key/厂商无法解密；接口只返回 `••••` 尾号，明文永不落库。
 - **口令与会话**：argon2id（m=65536, t=1, p=4）+ 弱口令黑名单；未知账号登录也执行一次哈希以均衡耗时；会话 token 只存 SHA-256，Cookie 为 `HttpOnly + Secure + SameSite=Lax`。
 - **CSRF**：控制面所有写操作要求 `X-Requested-With: freetoken`，并校验 `Origin` 与 Host/允许列表一致。
 - **SSRF 防护**：出站仅允许已登记渠道的域名；自定义 `DialContext` 在 DNS 解析后校验 IP，拒绝回环、私网、链路本地、云元数据、CGNAT、NAT64/6to4 映射地址；禁止跟随重定向。
-- **降级边界**：仅在首字节返回前对 429/5xx/超时重试下一个候选；401/403 把平台 key 标记 `invalid` 并剔除出轮询；流式响应一旦开始输出不再重试。
+- **降级边界**：仅在首字节返回前对 429/5xx/超时重试下一个候选；401/403 把上游 API Key 标记 `invalid` 并剔除出轮询；流式响应一旦开始输出不再重试。
 - **多租户隔离**：所有 token/用量/钱包查询都带 `user_id` 条件；跨用户访问返回 404。上游 key 仅管理员可见（且只显示尾号），普通用户没有任何上游凭据入口。
 - **配置强校验**：生产环境禁止非回环控制面、禁止 `FREETOKEN_COOKIE_SECURE=false`、禁止私网出站、拒绝非 Postgres 连接串与弱/全零主密钥。
 
@@ -255,16 +261,16 @@ go test ./... -timeout 8m
 ```
 
 - 纯单元测试：`config`、`vault`、`auth`、`upstream`、`egress`
-- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、平台 key 加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、平台 key 标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）、`TestPlatformServableDecoupled`（付费模型 `is_free=false` 走平台 key 池并被钱包结算、停用模型后不可见/404、管理员 PATCH 切换持久化）、`TestPlatformPool`（平台 key CRUD/加密/ToS 403/探活/坏 key failover/审计）、`TestModelPublicAlias`（对外模型 ID：同别名多渠道 `/v1/models` 只列一次、按优先级路由与停用/改优先级降级、上游 429 跨渠道降级、`provider/model_key` 直连、别名校验与清除、模型广场仅发布有 `public_id` 的模型且不泄漏渠道/上游 key）、`TestEndToEndPlatformFlow`（完整平台模式链路，含 `cmd/smoke`）。
+- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、上游 API Key 加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、上游 API Key 标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）、`TestPlatformServableDecoupled`（付费模型 `is_free=false` 走上游 API Key 池并被钱包结算、停用模型后不可见/404、管理员 PATCH 切换持久化）、`TestPlatformPool`（上游 API Key CRUD/加密/ToS 403/探活/坏 key failover/审计）、`TestModelPublicAlias`（对外模型 ID：同别名多渠道 `/v1/models` 只列一次、按优先级路由与停用/改优先级降级、上游 429 跨渠道降级、`provider/model_id` 直连、别名校验与清除、模型广场仅发布有 `public_id` 的模型且不泄漏渠道/上游 key）、`TestEndToEndPlatformFlow`（完整平台模式链路，含 `cmd/smoke`）。
 - 首次运行 e2e 需要下载嵌入式 PostgreSQL 二进制，耗时约 1 分钟。
 
 ## 已知限制与路线图
 
 - 目录里的免费额度（RPM/RPD/TPM/TPD）是快照数据，需要定期复核；目前无后台自动刷新。
 - 目前仅实现 `openai` 与 `gemini` 协议适配器；`anthropic` 协议、`/v1/embeddings`、`/v1/models` 的完整 OpenAI 兼容字段尚未实现。
-- 对外模型 ID（`public_id` 别名）已支持同别名跨渠道归一化与降级，模型广场仅发布设置了 `public_id` 的模型；更细的别名级定价/别名级配额尚未实现（价格与折扣仍按底层 `provider/model_key` 模型行解析，同一别名下多渠道各自计价）。
+- 对外模型 ID（`public_id` 别名）已支持同别名跨渠道归一化与降级，模型广场仅发布设置了 `public_id` 的模型；更细的别名级定价/别名级配额尚未实现（价格与折扣仍按底层 `provider/model_id` 模型行解析，同一别名下多渠道各自计价）。
 - 支付/套餐升级（`payment_events` 表已建）尚未接入。
-- 管理后台已提供 Web 界面（渠道 / 平台 key / 模型 / 模型分组 / 特殊折扣 / 用户管理 / 审计）；计费已支持预扣结算与钱包流水，但**在线支付/套餐自助升级**尚未接入（`payment_events` 表已建，目前由管理员手工充值）。
+- 管理后台已提供 Web 界面（渠道 / 上游 API Key / 模型 / 模型分组 / 特殊折扣 / 用户管理 / 审计）；计费已支持预扣结算与钱包流水，但**在线支付/套餐自助升级**尚未接入（`payment_events` 表已建，目前由管理员手工充值）。
 - 中国区（`cn`）未开放，按计划首发只做海外区。
 
 ## 许可证
@@ -277,4 +283,4 @@ go test ./... -timeout 8m
 
 ## 更多背景
 
-更多背景见 [docs/开源Token聚合平台选型与安全审计.md](docs/开源Token聚合平台选型与安全审计.md)、[docs/开发方案-v2-管理后台与平台渠道.md](docs/开发方案-v2-管理后台与平台渠道.md) 与 [docs/BYOK聚合平台-技术方案-v1.md](docs/BYOK聚合平台-技术方案-v1.md)（后两者中的 BYOK / 自定义端点 / 功能开关设计已被“平台 key 池是唯一供给”的新架构取代，仅作历史参考）。
+更多背景见 [docs/开源Token聚合平台选型与安全审计.md](docs/开源Token聚合平台选型与安全审计.md)、[docs/开发方案-v2-管理后台与平台渠道.md](docs/开发方案-v2-管理后台与平台渠道.md) 与 [docs/BYOK聚合平台-技术方案-v1.md](docs/BYOK聚合平台-技术方案-v1.md)（后两者中的 BYOK / 自定义端点 / 功能开关设计已被“上游 API Key 池是唯一供给”的新架构取代，仅作历史参考）。
