@@ -59,8 +59,24 @@ func (s *Server) Router() http.Handler {
 		r.Post("/chat/completions", s.chatCompletions)
 	})
 
-	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
-		httpx.WriteError(w, http.StatusNotFound, "not_found", "route not found")
+	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+		p := req.URL.Path
+		s.logger.Warn("public api: unmatched route", "method", req.Method, "path", p)
+		// Tolerate the common Base URL conventions so both
+		// `http://host:8080` and `http://host:8080/v1` work regardless of
+		// whether the client appends its own `/v1`:
+		//   /v1/v1/chat/completions → client added /v1 twice
+		//   /chat/completions       → Base URL had no /v1
+		switch {
+		case strings.HasPrefix(p, "/v1/v1/"):
+			req.URL.Path = strings.TrimPrefix(p, "/v1")
+		case p == "/chat/completions" || p == "/models":
+			req.URL.Path = "/v1" + p
+		default:
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "route not found")
+			return
+		}
+		r.ServeHTTP(w, req)
 	})
 	r.MethodNotAllowed(func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
