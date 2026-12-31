@@ -397,17 +397,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_name", "name must be at most 60 characters")
 		return
 	}
-	limits := plans.For(u.Plan)
-	count, err := s.store.CountActiveTokens(r.Context(), u.ID)
-	if err != nil {
-		s.logger.Error("count tokens failed", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	if count >= limits.Tokens {
-		httpx.WriteError(w, http.StatusForbidden, "plan_limit", "API key limit reached for your plan; revoke an API key or upgrade")
-		return
-	}
+	// API keys are not capped: a user may create as many as they need.
 	plain, hash := auth.NewToken("ft_", 24)
 	t, err := s.store.CreateAPIToken(r.Context(), store.APIToken{
 		ID:          uuid.New(),

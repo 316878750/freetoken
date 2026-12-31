@@ -95,7 +95,7 @@ freetoken version
 
 ## 使用流程
 
-1. 打开控制台 <http://127.0.0.1:8081>，注册账号（免费版 `free`：1 个 token；更高档位见 `internal/plans`）。
+1. 打开控制台 <http://127.0.0.1:8081>，注册账号（默认 `free` 套餐；各档位的平台调用配额见 `internal/plans`，API Key 数量不设上限）。
 2. 进入 **API Keys** 创建 API Key（`ft_` 开头，明文只显示一次，库里只存 SHA-256），然后去 **模型广场 Models** 查看平台当前提供的模型与折后价格。
 3. 用该 token 调用 `/v1`（可选模型来自平台池；免费模型 0 价，付费模型从钱包余额预扣/结算）：
 
@@ -160,7 +160,7 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 - **用户侧 API**：`GET /api/square`（模型广场：仅列出设置了 `public_id` 的启用模型，字段为 `call_id`/`display_name`/`public_id` + 分组、原价/折后价含缓存价、折扣倍率与来源、余额状态 `ok`/`insufficient`/`free`；不返回渠道/上游 key 等路由信息；另含平台配额）；`GET /api/wallet`（钱包汇总 + 最近 100 条流水）；`GET /api/summary` 增加 `wallet` 块；`/api/usage` 事件含 `cost_micro`、折扣与价格快照、`cache_read_tokens` / `cache_write_tokens`。
 - **控制台页面**：
   - **OVERVIEW** 增加钱包卡片（余额 / 今日消费 / 累计消费 / 累计充值）；Quick start 卡片带 **Create API key** 按钮直达 API Keys 页。
-  - **API Keys**：用户创建/管理调用 `/v1` 的 API Key 入口——填写 Key 名称创建（`ft_` 前缀，明文只在创建时展示一次并可复制，服务端只存 SHA-256 哈希）、列表显示名称/前缀/创建时间/最后使用时间、Revoke 吊销（立即 401）；页面下方附 `curl` 调用示例（Base URL 自动指向 `:8080/v1`）。
+  - **API Keys**：用户创建/管理调用 `/v1` 的 API Key 入口——填写 Key 名称创建（`ft_` 前缀，明文只在创建时展示一次并可复制，服务端只存 SHA-256 哈希）、**数量不限**（不按套餐限制）、列表显示名称/前缀/创建时间/最后使用时间、Revoke 吊销（立即 401）；页面下方附 `curl` 调用示例（Base URL 自动指向 `:8080/v1`）。
   - **模型广场 Models**：只展示三列——**Model**（可调用的模型名称 `public_id`，下方为显示名/分组）、**Price / 1M**（折后输入/输出价、缓存读取/写入折后价（未单独设价显示 `cache = input`）、原价 `list`）、**Discount**（折扣倍率如 `0.80 ×` 与来源徽标 `special`/`group`/`model`，无折扣显示 `1.0000 (list)`）；不显示渠道、上游模型 key、能力、上下文、来源、余额列。按分组标签与模型名筛选。
   - **账单 Billing**：余额、今日消费、累计消费、累计充值四张卡片 + 钱包流水表（类型、金额、变动后余额、备注/模型/请求）。
   - **Usage** 表格增加 **Cache hit** 与 **Cost** 列（`¥x.xxxxxx` 格式，微元精确展示）。

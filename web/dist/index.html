@@ -474,7 +474,7 @@
     main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Overview" }), el("span", { class: "hint", text: "Region: " + state.user.region })));
 
     main.appendChild(el("div", { class: "grid stats" },
-      stat("API keys", sm.tokens + " / " + sm.limits.tokens, "Keys for calling /v1"),
+      stat("API keys", sm.tokens, "Keys for calling /v1 · unlimited"),
       stat("Requests (7d)", usage.requests, "Across all providers"),
       stat("Tokens (7d)", (usage.input_tokens + usage.output_tokens).toLocaleString(), usage.input_tokens.toLocaleString() + " in · " + usage.output_tokens.toLocaleString() + " out"),
       stat("Errors (7d)", usage.errors, "Failed attempts")
@@ -693,7 +693,7 @@
   function renderKeys(main) {
     main.appendChild(el("div", { class: "page-head" },
       el("h1", { text: "API Keys" }),
-      el("span", { class: "hint", text: "Create a key and send it as \"Authorization: Bearer ft_...\" to /v1" })
+      el("span", { class: "hint", text: "Create as many keys as you need and send one as \"Authorization: Bearer ft_...\" to /v1" })
     ));
 
     if (state.newToken) {
@@ -754,7 +754,7 @@
       );
     });
     main.appendChild(el("div", { class: "card" },
-      el("h2", { text: "Your API keys (" + state.tokens.length + " / " + state.summary.limits.tokens + ")" }),
+      el("h2", { text: "Your API keys (" + state.tokens.length + ")" }),
       state.tokens.length ? el("div", { class: "table-wrap" }, el("table", null,
         el("thead", null, el("tr", null, el("th", { text: "Name" }), el("th", { text: "Key" }), el("th", { text: "Created" }), el("th", { text: "Last used" }), el("th", null))),
         el("tbody", null, rows)

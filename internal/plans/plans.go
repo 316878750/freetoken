@@ -2,9 +2,9 @@
 // scale, never tokens.
 package plans
 
-// Limits is the resource envelope of a plan.
+// Limits is the resource envelope of a plan. The number of API keys a user
+// may hold is not limited.
 type Limits struct {
-	Tokens int `json:"tokens"`
 	// Platform anti-abuse limits. PlatformRPD <= 0 disables the platform
 	// gateway for the plan; other zero values mean unlimited.
 	PlatformRPM int `json:"platform_rpm"`
@@ -17,10 +17,10 @@ type Limits struct {
 func (l Limits) PlatformAllowed() bool { return l.PlatformRPD > 0 }
 
 var byPlan = map[string]Limits{
-	"free": {Tokens: 1, PlatformRPM: 10, PlatformRPD: 100, PlatformTPM: 20_000, PlatformTPD: 100_000},
-	"plus": {Tokens: 5, PlatformRPM: 30, PlatformRPD: 1_000, PlatformTPM: 100_000, PlatformTPD: 1_000_000},
-	"pro":  {Tokens: 20, PlatformRPM: 60, PlatformRPD: 5_000, PlatformTPM: 500_000, PlatformTPD: 5_000_000},
-	"team": {Tokens: 100, PlatformRPM: 120, PlatformRPD: 20_000, PlatformTPM: 1_000_000, PlatformTPD: 20_000_000},
+	"free": {PlatformRPM: 10, PlatformRPD: 100, PlatformTPM: 20_000, PlatformTPD: 100_000},
+	"plus": {PlatformRPM: 30, PlatformRPD: 1_000, PlatformTPM: 100_000, PlatformTPD: 1_000_000},
+	"pro":  {PlatformRPM: 60, PlatformRPD: 5_000, PlatformTPM: 500_000, PlatformTPD: 5_000_000},
+	"team": {PlatformRPM: 120, PlatformRPD: 20_000, PlatformTPM: 1_000_000, PlatformTPD: 20_000_000},
 }
 
 // For returns the limits of a plan, defaulting to free.

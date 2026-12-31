@@ -375,6 +375,13 @@ func TestEndToEndPlatformFlow(t *testing.T) {
 	if !strings.HasPrefix(token, "ft_") {
 		t.Fatalf("unexpected token %q", token)
 	}
+	// API keys are not capped: a free-plan user can hold several keys.
+	for _, extra := range []string{"phone", "ci"} {
+		status, body = e.do(http.MethodPost, e.console.URL+"/api/tokens", map[string]any{"name": extra}, csrfHeader)
+		if status != http.StatusCreated {
+			t.Fatalf("create extra API key %s: %d %s", extra, status, body)
+		}
+	}
 
 	// Unauthenticated public access is rejected.
 	status, _ = e.do(http.MethodGet, e.public.URL+"/v1/models", nil, nil)
@@ -573,14 +580,28 @@ func TestEndToEndPlatformFlow(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(string(body), "laptop") {
 		t.Fatalf("list tokens: %d %s", status, body)
 	}
-	tokenID := decodeMap(t, body)["tokens"].([]any)[0].(map[string]any)["id"].(string)
-	status, _ = e.do(http.MethodDelete, e.console.URL+"/api/tokens/"+tokenID, nil, csrfHeader)
+	var laptopID string
+	for _, raw := range decodeMap(t, body)["tokens"].([]any) {
+		entry := raw.(map[string]any)
+		if entry["name"] == "laptop" {
+			laptopID = entry["id"].(string)
+		}
+	}
+	if laptopID == "" {
+		t.Fatalf("laptop key missing from list: %s", body)
+	}
+	status, _ = e.do(http.MethodDelete, e.console.URL+"/api/tokens/"+laptopID, nil, csrfHeader)
 	if status != http.StatusNoContent {
 		t.Fatalf("revoke token: %d", status)
 	}
 	status, _ = e.do(http.MethodGet, e.public.URL+"/v1/models", nil, map[string]string{"Authorization": "Bearer " + token})
 	if status != http.StatusUnauthorized {
 		t.Fatalf("revoked token: expected 401, got %d", status)
+	}
+	// Revoking one key leaves the others untouched.
+	status, body = e.do(http.MethodGet, e.console.URL+"/api/tokens", nil, nil)
+	if status != http.StatusOK || strings.Contains(string(body), "laptop") || !strings.Contains(string(body), "phone") || !strings.Contains(string(body), "ci") {
+		t.Fatalf("list keys after revoke: %d %s", status, body)
 	}
 
 	// --- cmd/smoke drives the same flow end to end -----------------------------
