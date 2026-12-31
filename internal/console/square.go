@@ -12,11 +12,16 @@ import (
 
 // squareModel is one model card on the user-facing model square.
 type squareModel struct {
-	ID            int64         `json:"id"`
-	ProviderID    string        `json:"provider_id"`
-	ProviderName  string        `json:"provider_name"`
-	ModelKey      string        `json:"model_key"`
-	QualifiedID   string        `json:"qualified_id"`
+	ID           int64  `json:"id"`
+	ProviderID   string `json:"provider_id"`
+	ProviderName string `json:"provider_name"`
+	ModelKey     string `json:"model_key"`
+	QualifiedID  string `json:"qualified_id"`
+	// PublicID is the caller-facing alias (empty = none) and CallID is the id
+	// to pass as `model` in /v1 calls: the alias when set, else the qualified
+	// id.
+	PublicID      string        `json:"public_id,omitempty"`
+	CallID        string        `json:"call_id"`
 	DisplayName   string        `json:"display_name"`
 	Capabilities  any           `json:"capabilities"`
 	ContextWindow int           `json:"context_window,omitempty"`
@@ -137,6 +142,8 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 			ProviderName:  name,
 			ModelKey:      m.ModelKey,
 			QualifiedID:   m.QualifiedID(),
+			PublicID:      m.PublicID,
+			CallID:        m.CallID(),
 			DisplayName:   m.DisplayName,
 			Capabilities:  m.Capabilities,
 			ContextWindow: m.ContextWindow,

@@ -16,7 +16,7 @@
  开发者 ── Bearer ft_... ──▶ :8080  /v1/models  /v1/chat/completions
                                       │
                                       ├─ 鉴权（token hash）→ 配额预占（RPM/RPD/TPM）
-                                      ├─ 路由：auto / provider/model / model_key
+                                      ├─ 路由：auto / 对外模型 ID(public_id) / provider/model / model_key
                                       ├─ 候选：平台 key 池（有可用平台 key 的渠道 + 启用模型：0 价免费 / 付费钱包计费）
                                       ├─ 解密平台 key（KEK → 平台子密钥 → AES-256-GCM）
                                       ├─ 出站防护（域名 allowlist、DNS 校验、禁重定向）
@@ -106,7 +106,13 @@ curl -N http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"auto","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
 
-# 指定厂商/模型（provider/model_key）
+# 按对外模型 ID 调用（管理员设置的 public_id，别名；多渠道同名时按优先级自动降级）
+curl http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer ft_..." \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"Hello"}]}'
+
+# 指定厂商/模型（provider/model_key，始终可用）
 curl http://localhost:8080/v1/chat/completions \
   -H "Authorization: Bearer ft_..." \
   -H "Content-Type: application/json" \
@@ -117,6 +123,17 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 ```
 
 响应头会带上 `X-Request-Id`、`X-Provider`、`X-Model`、`X-Fallback-Count`，便于排查实际命中的厂商与降级次数。
+
+## 对外模型 ID（public_id / 模型别名）
+
+`models.public_id`（迁移 `0009`）是**面向调用方的模型 ID**，由管理员在“模型管理 Models”里设置（可选，最长 128 字符，不能含空白/控制字符，`auto` 为保留字）：
+
+- **暴露**：设置了 `public_id` 的模型在 `GET /v1/models` 中以别名出现（`owned_by: "freetoken"`），多个渠道共用同一别名时只出现一次；未设置的仍以 `provider/model_key` 出现。
+- **解析顺序**（`/v1/chat/completions` 的 `model` 字段）：`auto`（全部启用模型，按目录顺序）→ 精确的 `provider/model_key`（即使该模型有别名也仍可单独指定某条渠道）→ 精确的 `public_id`（同别名的所有启用模型）→ 裸 `model_key`（跨渠道同上游 key）。
+- **同别名多渠道降级**：同一 `public_id` 下的模型按 `priority` 升序（小者优先）→ `provider_id` → `model_key` 依次尝试，遇 429/5xx/404/无效 key 自动切到下一个候选，`X-Fallback-Count` 记录切换次数；每个候选按各自的价格/折扣/平台 key 计费结算。
+- **上游 key 不变**：发给上游的 `model_key` 不会被别名改写；别名只影响对外名称与路由分组。
+- **模型广场**：`GET /api/square` 的每个条目带 `public_id`（未设置时省略）与 `call_id`（应传给 `model` 的 ID：有别名取别名，否则取 `provider/model_key`）；控制台在 Model 列优先展示 `call_id` 并标注 `public id` 徽标，搜索也匹配别名。
+- **校验**：`POST /api/admin/models` 与 `PATCH /api/admin/models/{id}` 接受 `public_id`（PATCH 传空串即清除别名）；非法值返回 `400 invalid_public_id`；创建/更新写审计（`public_id` 字段）。
 
 ## 真实上游冒烟（Groq / Cerebras / OpenRouter）
 
@@ -140,10 +157,10 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 - **缓存 token 计量**：适配器把各协议的 prompt-cache 字段归一到 `upstream.Usage.CacheReadTokens` / `CacheWriteTokens`：OpenAI 兼容协议读 `usage.prompt_tokens_details.cached_tokens`（流式与一次性响应都解析；兼容 `prompt_cache_hit_tokens`），Gemini 读 `usageMetadata.cachedContentTokenCount` 并在转发的 OpenAI 形状 `usage` 里补回 `prompt_tokens_details.cached_tokens`；Anthropic 的 `cache_read_input_tokens` / `cache_creation_input_tokens` 待接入该协议适配器时沿用同一对字段。`usage_events` 记录 `cache_read_tokens` / `cache_write_tokens` 及价格快照 `cache_read_price_micro` / `cache_write_price_micro`。
 - **预扣与结算**：付费平台请求在转发前按“提示词估算 + max_tokens（默认 1024）”预扣一笔 `hold`（`HoldWallet` 条件扣减，余额不足返回 **402 `insufficient_balance`**）；请求结束后按实际 token 结算（`SettleWallet`，多退少补，余额可为负并写 `consume` 流水、累加 `total_spent_micro`）；上游失败或客户端断开且没有 usage 时全额退回（`ReleaseHold`）；进程崩溃遗留超过 15 分钟的 hold 在启动时回收。
 - **注册赠送**：`FREETOKEN_SIGNUP_BONUS_MICRO`（默认 0，允许 0–1,000,000,000,000 微元，即最高 ¥1,000,000）开启后，新注册用户自动建钱包并写入 `signup_bonus` 流水。
-- **用户侧 API**：`GET /api/square`（模型广场：启用模型 + 分组、原价/折后价含缓存价、折扣来源、可用来源（固定为平台）、余额状态 `ok`/`insufficient`/`free`、平台配额）；`GET /api/wallet`（钱包汇总 + 最近 100 条流水）；`GET /api/summary` 增加 `wallet` 块；`/api/usage` 事件含 `cost_micro`、折扣与价格快照、`cache_read_tokens` / `cache_write_tokens`。
+- **用户侧 API**：`GET /api/square`（模型广场：启用模型 + 分组、`public_id`/`call_id`、原价/折后价含缓存价、折扣来源、可用来源（固定为平台）、余额状态 `ok`/`insufficient`/`free`、平台配额）；`GET /api/wallet`（钱包汇总 + 最近 100 条流水）；`GET /api/summary` 增加 `wallet` 块；`/api/usage` 事件含 `cost_micro`、折扣与价格快照、`cache_read_tokens` / `cache_write_tokens`。
 - **控制台页面**：
   - **OVERVIEW** 增加钱包卡片（余额 / 今日消费 / 累计消费 / 累计充值）。
-  - **模型广场 Models**：按分组标签与关键词筛选；显示每百万 tokens 折后价与划掉的原价、缓存读取/写入折后价（未单独设价显示 `cache = input`）、折扣倍率与来源、可用来源徽标；付费模型余额不足时提示 **insufficient balance** 并提供“Top up”跳转。
+  - **模型广场 Models**：按分组标签与关键词筛选（含 `public_id`）；Model 列优先显示可调用的 `call_id`（别名，带 `public id` 徽标，下方标注 upstream 模型 key）；显示每百万 tokens 折后价与划掉的原价、缓存读取/写入折后价（未单独设价显示 `cache = input`）、折扣倍率与来源、可用来源徽标；付费模型余额不足时提示 **insufficient balance** 并提供“Top up”跳转。
   - **账单 Billing**：余额、今日消费、累计消费、累计充值四张卡片 + 钱包流水表（类型、金额、变动后余额、备注/模型/请求）。
   - **Usage** 表格增加 **Cache hit** 与 **Cost** 列（`¥x.xxxxxx` 格式，微元精确展示）。
 - **管理员页面（阶段 C 新增）**：
@@ -166,7 +183,7 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 - **渠道管理 Channels**：渠道管理的本质就是接入上游大模型资源（品牌厂商或第三方中转）。新建/编辑上游厂商（`id`、名称、协议 openai/anthropic/gemini、HTTPS base URL、docs/ToS 链接、ToS 状态、免费额度说明、启停）；保存后即时刷新出站域名白名单，新渠道立刻可被路由；禁用厂商立即从 `/v1/models` 与候选中移除。
   - **新建渠道向导（3 步）**：① 填渠道信息与 API 地址 → `POST /api/admin/providers` 建渠道；② 录入平台 key（`POST /api/admin/providers/{id}/keys`，ToS forbidden 会被拒绝）；③ 点 **Fetch models from /models** 拉取上游模型（使用已保存的平台 key），勾选列表或直接在 **Manual model ids** 文本框手填（一行一个或逗号分隔），设置优先级/输入输出价/`is_free` 后批量创建模型。即使拉取失败也可只靠手工模型 id 完成接入。已有渠道仍可在下方 **Platform keys** 与 **Fetch models from upstream** 卡片中管理 key 与补拉模型。
 - **平台 key 池 Platform keys**：管理员为渠道录入平台持有的上游 key（独立加密域存储，界面只显示 `••••` 尾号），这是平台所有模型请求的唯一供给。候选选择：`平台 key 轮询（最久未用优先）→ 失败冷却后切换下一个 key/渠道`。平台流量同时受三层配额约束——key 自身按模型计的 RPM/RPD/TPM/TPD、用户套餐的平台配额、以及 ToS 状态为 `forbidden` 的厂商拒绝入池。支持逐个 key 的探活（Test）、启停、改名与吊销；坏 key（上游 401/403）会被自动标记 `invalid` 并剔除出轮询，429 标记 `rate_limited` 并冷却，池内剩余 key 继续服务。Overview 显示用户当日平台用量。没有全局开关：平台 key 池就是唯一供给，吊销/停用 key 或停用渠道即可下线对应模型。
-- **模型管理 Models**：模型广场的数据源；按厂商/分组/关键词筛选，新增/编辑模型的显示名、能力（chat/tools/vision/embedding）、上下文、优先级、上游配额（RPM/RPD/TPM/TPD）、是否免费（仅展示/定价提示）、启停、定价与折扣、所属分组（见上一节）；`Fetch models from upstream` 可用临时 key 或已登记的平台 key 拉取上游 `/models` 并逐个加入。
+- **模型管理 Models**：模型广场的数据源；按厂商/分组/关键词筛选，新增/编辑模型的**对外模型 ID（Public ID / 别名，表格新增 Public ID 列，可按别名搜索）**、显示名、能力（chat/tools/vision/embedding）、上下文、优先级、上游配额（RPM/RPD/TPM/TPD）、是否免费（仅展示/定价提示）、启停、定价与折扣、所属分组（见上一节）；`Fetch models from upstream` 可用临时 key 或已登记的平台 key 拉取上游 `/models` 并逐个加入。
 - **模型分组 Groups / 特殊折扣 Discounts / 用户管理 Users**：见上一节“计费、钱包与模型广场（阶段 C）”。
 - **审计日志 Audit**：最近 100 条管理员操作（`admin.provider.*` / `admin.model.*` / `admin.group.*` / `admin.discount.*` / `admin.user.*` 等）。
 - **种子不覆盖管理员编辑**：`providers` / `models` 新增 `origin` 与 `admin_locked`；管理员改过或新建的行在启动 seed 时保持原样，未改动的内置行仍随代码更新。
@@ -237,14 +254,14 @@ go test ./... -timeout 8m
 ```
 
 - 纯单元测试：`config`、`vault`、`auth`、`upstream`、`egress`
-- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、平台 key 加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、平台 key 标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）、`TestPlatformServableDecoupled`（付费模型 `is_free=false` 走平台 key 池并被钱包结算、停用模型后不可见/404、管理员 PATCH 切换持久化）、`TestPlatformPool`（平台 key CRUD/加密/ToS 403/探活/坏 key failover/审计）、`TestEndToEndPlatformFlow`（完整平台模式链路，含 `cmd/smoke`）。
+- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、平台 key 加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、平台 key 标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）、`TestPlatformServableDecoupled`（付费模型 `is_free=false` 走平台 key 池并被钱包结算、停用模型后不可见/404、管理员 PATCH 切换持久化）、`TestPlatformPool`（平台 key CRUD/加密/ToS 403/探活/坏 key failover/审计）、`TestModelPublicAlias`（对外模型 ID：同别名多渠道 `/v1/models` 只列一次、按优先级路由与停用/改优先级降级、上游 429 跨渠道降级、`provider/model_key` 直连、别名校验与清除、模型广场 `public_id`/`call_id`）、`TestEndToEndPlatformFlow`（完整平台模式链路，含 `cmd/smoke`）。
 - 首次运行 e2e 需要下载嵌入式 PostgreSQL 二进制，耗时约 1 分钟。
 
 ## 已知限制与路线图
 
 - 目录里的免费额度（RPM/RPD/TPM/TPD）是快照数据，需要定期复核；目前无后台自动刷新。
 - 目前仅实现 `openai` 与 `gemini` 协议适配器；`anthropic` 协议、`/v1/embeddings`、`/v1/models` 的完整 OpenAI 兼容字段尚未实现。
-- 模型 ID 目前与上游 `model_key` 一一对应（`provider/model`）；跨渠道的模型归一化 / 自定义对外模型 ID 重定向属于下一阶段。
+- 对外模型 ID（`public_id` 别名）已支持同别名跨渠道归一化与降级；更细的别名级定价/别名级配额尚未实现（价格与折扣仍按底层 `provider/model_key` 模型行解析）。
 - 支付/套餐升级（`payment_events` 表已建）尚未接入。
 - 管理后台已提供 Web 界面（渠道 / 平台 key / 模型 / 模型分组 / 特殊折扣 / 用户管理 / 审计）；计费已支持预扣结算与钱包流水，但**在线支付/套餐自助升级**尚未接入（`payment_events` 表已建，目前由管理员手工充值）。
 - 中国区（`cn`）未开放，按计划首发只做海外区。

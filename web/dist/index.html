@@ -566,7 +566,7 @@
     });
     main.appendChild(el("div", { class: "tabs", style: "flex-wrap:wrap" }, tabs));
 
-    var qIn = el("input", { type: "text", placeholder: "Search by model / provider / display name", value: state.squareQuery || "" });
+    var qIn = el("input", { type: "text", placeholder: "Search by public id / model / provider / display name", value: state.squareQuery || "" });
     var qBtn = el("button", { class: "btn", type: "button", text: "Search", onclick: function () { state.squareQuery = qIn.value.trim(); renderShell(); } });
     main.appendChild(el("div", { class: "card" },
       el("div", { class: "row" }, el("div", { class: "field", style: "flex:2 1 260px" }, el("label", { text: "Search" }), qIn), qBtn)
@@ -575,7 +575,7 @@
     var q = (state.squareQuery || "").toLowerCase();
     var list = models.filter(function (m) {
       if (state.squareGroup && String(m.group_id) !== state.squareGroup) return false;
-      if (q && (m.model_key + " " + (m.display_name || "") + " " + m.provider_id + " " + (m.qualified_id || "")).toLowerCase().indexOf(q) < 0) return false;
+      if (q && (m.model_key + " " + (m.display_name || "") + " " + m.provider_id + " " + (m.qualified_id || "") + " " + (m.public_id || "") + " " + (m.call_id || "")).toLowerCase().indexOf(q) < 0) return false;
       return true;
     });
     list = list.slice().sort(function (a, b) {
@@ -617,8 +617,9 @@
       var insufficient = m.balance_state === "insufficient";
       return el("tr", null,
         el("td", null,
-          el("div", { class: "mono", style: "font-size:12px", text: m.model_key }),
-          el("div", { class: "muted", style: "font-size:11px", text: (m.display_name || m.model_key) + (m.group_id ? " · " + (m.group_name || ("#" + m.group_id)) : "") })
+          el("div", { class: "mono", style: "font-size:12px" }, m.call_id || m.qualified_id || m.model_key, m.public_id ? badge("public id", "ok") : null),
+          el("div", { class: "muted", style: "font-size:11px", text: (m.display_name || m.model_key) + (m.group_id ? " · " + (m.group_name || ("#" + m.group_id)) : "") }),
+          m.public_id ? el("div", { class: "muted mono", style: "font-size:11px", text: "upstream " + m.model_key }) : null
         ),
         el("td", null, el("div", {}, m.provider_name || m.provider_id), el("div", { class: "muted mono", style: "font-size:11px", text: m.qualified_id || (m.provider_id + "/" + m.model_key) })),
         el("td", { class: "muted", style: "font-size:12px", text: caps }),
@@ -632,7 +633,7 @@
     });
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Models (" + list.length + " of " + models.length + ")" }),
-      el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Prices are in CNY per 1M tokens. Effective price = list price × your discount (special > group > model > list). Call /v1 with model \"auto\" or \"provider/model\"." }),
+      el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Prices are in CNY per 1M tokens. Effective price = list price × your discount (special > group > model > list). Call /v1 with model \"auto\", a public id (shown first in the Model column), or \"provider/model\"." }),
       list.length ? el("div", { class: "table-wrap" }, el("table", null,
         el("thead", null, el("tr", null,
           el("th", { text: "Model" }), el("th", { text: "Provider" }), el("th", { text: "Capabilities" }), el("th", { text: "Context" }),
@@ -1057,7 +1058,7 @@
       );
       card.appendChild(createForm);
       drawDiscovered();
-      card.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Step 3 of 3: fetch model ids from the upstream /models endpoint (using the saved platform key) and/or type them manually. Models are created with the chosen pricing; set all four prices to 0 to serve them free, otherwise calls are billed to the user's wallet." }));
+      card.appendChild(el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Step 3 of 3: fetch model ids from the upstream /models endpoint (using the saved platform key) and/or type them manually. Models are created with the chosen pricing; set all four prices to 0 to serve them free, otherwise calls are billed to the user's wallet. Public IDs (caller-facing aliases) can be set per model afterwards in 模型管理 Models." }));
     }
     main.appendChild(card);
   }
@@ -1368,6 +1369,7 @@
 
     var provSel = el("select", { disabled: !!editing }, providerOptions(editing ? editing.provider_id : state.adminModelFilter, false));
     var keyIn = el("input", { type: "text", placeholder: "model_key", maxlength: "200", disabled: !!editing, value: editing ? editing.model_key : "" });
+    var publicIdIn = el("input", { type: "text", placeholder: "e.g. gpt-4o (empty = provider/model_key)", maxlength: "128", value: editing ? (editing.public_id || "") : "" });
     var nameIn = el("input", { type: "text", placeholder: "Display name", maxlength: "120", value: editing ? editing.display_name : "" });
     var ctxIn = el("input", { type: "number", min: "0", max: "10000000", value: editing && editing.context_window ? String(editing.context_window) : "" });
     var prioIn = el("input", { type: "number", value: editing ? String(editing.priority) : "100" });
@@ -1408,6 +1410,7 @@
         try {
           var body = {
             display_name: nameIn.value.trim(),
+            public_id: publicIdIn.value.trim(),
             capabilities: { chat: chatCb.input.checked, tools: toolsCb.input.checked, vision: visionCb.input.checked, embedding: embedCb.input.checked },
             context_window: num(ctxIn.value),
             is_free: freeCb.input.checked,
@@ -1439,6 +1442,7 @@
       el("div", { class: "form-grid" },
         fieldWrap("Provider", provSel),
         fieldWrap("Model key", keyIn),
+        fieldWrap("Public ID (caller-facing alias, optional)", publicIdIn),
         fieldWrap("Display name", nameIn),
         fieldWrap("Context window", ctxIn),
         fieldWrap("Priority (lower first)", prioIn)
@@ -1459,7 +1463,7 @@
         fieldWrap("Discount (1 = list, 0.80 = 8折)", rateIn),
         fieldWrap("Model group", groupSel)
       ),
-      el("p", { class: "muted", style: "margin:8px 0 0;font-size:12px", text: "Pricing: free when all four prices are 0, otherwise every call is billed to the user's wallet. \"Free tier model\" is only a display/pricing hint for the model square. Set all prices to 0 for an unbilled model. Cache prices: 0 means no separate cache price — cached tokens fall back to the input price (e.g. a prompt-cache read costs the same as a fresh input token). Discount applies to the whole subtotal. Effective discount priority: special discount > group discount (if enabled) > model discount > list price. Group and special discounts override the model-level value without multiplying." }),
+      el("p", { class: "muted", style: "margin:8px 0 0;font-size:12px", text: "Public ID: the model name callers pass as \"model\" and see in GET /v1/models. Leave it empty to expose the model as provider/model_key. Give several models (across channels or model variants) the same public ID to serve them under one name — requests try them by priority (lower first), then provider, then model key, falling back to the next on rate limits or errors. \"auto\" is reserved. The upstream model_key sent to the provider is never changed. Pricing: free when all four prices are 0, otherwise every call is billed to the user's wallet. \"Free tier model\" is only a display/pricing hint for the model square. Set all prices to 0 for an unbilled model. Cache prices: 0 means no separate cache price — cached tokens fall back to the input price (e.g. a prompt-cache read costs the same as a fresh input token). Discount applies to the whole subtotal. Effective discount priority: special discount > group discount (if enabled) > model discount > list price. Group and special discounts override the model-level value without multiplying." }),
       el("div", { class: "row", style: "margin-top:12px;align-items:center" },
         el("div", { class: "checks" }, chatCb.wrap, toolsCb.wrap, visionCb.wrap, embedCb.wrap, freeCb.wrap, enabledCb.wrap),
         el("div", { style: "flex:1" }),
@@ -1475,7 +1479,7 @@
     }));
     filterGroup.value = state.adminModelGroup || "";
     filterGroup.addEventListener("change", function () { state.adminModelGroup = filterGroup.value; renderShell(); });
-    var filterQ = el("input", { type: "text", placeholder: "Filter by model key / name", value: state.adminModelQuery || "" });
+    var filterQ = el("input", { type: "text", placeholder: "Filter by model key / public id / name", value: state.adminModelQuery || "" });
     filterQ.addEventListener("change", function () { state.adminModelQuery = filterQ.value.trim(); renderShell(); });
     main.appendChild(el("div", { class: "card" },
       el("div", { class: "row" },
@@ -1492,7 +1496,7 @@
       if (state.adminModelFilter && m.provider_id !== state.adminModelFilter) return false;
       if (state.adminModelGroup === "none" && m.group_id) return false;
       if (state.adminModelGroup && state.adminModelGroup !== "none" && String(m.group_id || "") !== state.adminModelGroup) return false;
-      if (q && m.model_key.toLowerCase().indexOf(q) < 0 && (m.display_name || "").toLowerCase().indexOf(q) < 0) return false;
+      if (q && m.model_key.toLowerCase().indexOf(q) < 0 && (m.display_name || "").toLowerCase().indexOf(q) < 0 && (m.public_id || "").toLowerCase().indexOf(q) < 0) return false;
       return true;
     });
     var rows = list.map(function (m) {
@@ -1528,6 +1532,7 @@
       return el("tr", null,
         el("td", { class: "mono", text: m.provider_id }),
         el("td", null, el("div", { class: "mono", style: "font-size:12px", text: m.model_key }), el("div", { class: "muted", style: "font-size:11px", text: m.display_name })),
+        el("td", null, m.public_id ? el("span", { class: "mono", style: "font-size:12px", text: m.public_id }) : el("span", { class: "muted", text: "—" })),
         el("td", null, tagsCell),
         el("td", { class: "muted", style: "font-size:12px", text: capsText(m.capabilities) }),
         el("td", { class: "mono", text: m.context_window ? (m.context_window / 1024).toFixed(0) + "k" : "—" }),
@@ -1544,7 +1549,7 @@
       el("h2", { text: "Models (" + list.length + ")" }),
       list.length ? el("div", { class: "table-wrap" }, el("table", null,
         el("thead", null, el("tr", null,
-          el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Tags" }), el("th", { text: "Capabilities" }), el("th", { text: "Context" }),
+          el("th", { text: "Provider" }), el("th", { text: "Model" }), el("th", { text: "Public ID" }), el("th", { text: "Tags" }), el("th", { text: "Capabilities" }), el("th", { text: "Context" }),
           el("th", { text: "List price / 1M" }), el("th", { text: "Discount" }), el("th", { text: "Group" }), el("th", { text: "Priority" }),
           el("th", { text: "Upstream quota" }), el("th", { text: "Status" }), el("th", null)
         )),

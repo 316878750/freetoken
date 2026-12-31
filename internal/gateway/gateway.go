@@ -166,6 +166,15 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 	return out, nil
 }
 
+// resolveModels maps a requested model name to candidate models. Resolution
+// order:
+//  1. "auto" (or empty) → every enabled model, in catalog order (priority).
+//  2. exact `provider/model_key` → that single model (always works, even when
+//     the model also has a public alias).
+//  3. exact public alias (`models.public_id`) → every enabled model sharing
+//     the alias, in catalog order, so one public name falls back across
+//     channels.
+//  4. bare `model_key` → every enabled model with that upstream key.
 func resolveModels(requested string, models []catalog.Model) []catalog.Model {
 	req := strings.TrimSpace(requested)
 	if req == "" || strings.EqualFold(req, "auto") {
@@ -178,6 +187,15 @@ func resolveModels(requested string, models []catalog.Model) []catalog.Model {
 				return []catalog.Model{m}
 			}
 		}
+	}
+	var aliased []catalog.Model
+	for _, m := range models {
+		if m.PublicID != "" && m.PublicID == req {
+			aliased = append(aliased, m)
+		}
+	}
+	if len(aliased) > 0 {
+		return aliased
 	}
 	var out []catalog.Model
 	for _, m := range models {

@@ -105,6 +105,7 @@ func validateOptionalURL(raw string) string {
 	return ""
 }
 
+// validateModelKey checks an upstream model key.
 func validateModelKey(key string) string {
 	if key == "" || utf8.RuneCountInString(key) > 200 {
 		return "model_key is required and must be at most 200 characters"
@@ -112,6 +113,27 @@ func validateModelKey(key string) string {
 	for _, r := range key {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return "model_key must not contain whitespace or control characters"
+		}
+	}
+	return ""
+}
+
+// validatePublicID checks a caller-facing model alias. Empty is allowed: the
+// model is then addressed as `provider/model_key`. "auto" is reserved for
+// automatic model selection.
+func validatePublicID(alias string) string {
+	if alias == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(alias) > 128 {
+		return "public_id must be at most 128 characters"
+	}
+	if strings.EqualFold(alias, "auto") {
+		return `public_id "auto" is reserved for automatic model selection`
+	}
+	for _, r := range alias {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "public_id must not contain whitespace or control characters"
 		}
 	}
 	return ""
@@ -435,7 +457,7 @@ func (s *Server) handleAdminListModels(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		if q != "" && !strings.Contains(strings.ToLower(m.ModelKey), q) && !strings.Contains(strings.ToLower(m.DisplayName), q) {
+		if q != "" && !strings.Contains(strings.ToLower(m.ModelKey), q) && !strings.Contains(strings.ToLower(m.DisplayName), q) && !strings.Contains(strings.ToLower(m.PublicID), q) {
 			continue
 		}
 		out = append(out, m)
@@ -445,6 +467,7 @@ func (s *Server) handleAdminListModels(w http.ResponseWriter, r *http.Request) {
 
 type modelPatch struct {
 	DisplayName   *string               `json:"display_name"`
+	PublicID      *string               `json:"public_id"`
 	Capabilities  *catalog.Capabilities `json:"capabilities"`
 	ContextWindow *int                  `json:"context_window"`
 	IsFree        *bool                 `json:"is_free"`
@@ -482,6 +505,10 @@ func normalizeModel(m *catalog.Model) (code, msg string) {
 	if e := validateModelKey(m.ModelKey); e != "" {
 		return "invalid_model_key", e
 	}
+	m.PublicID = strings.TrimSpace(m.PublicID)
+	if e := validatePublicID(m.PublicID); e != "" {
+		return "invalid_public_id", e
+	}
 	m.DisplayName = strings.TrimSpace(m.DisplayName)
 	if m.DisplayName == "" {
 		m.DisplayName = m.ModelKey
@@ -506,6 +533,7 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		ProviderID           string                `json:"provider_id"`
 		ModelKey             string                `json:"model_key"`
+		PublicID             *string               `json:"public_id"`
 		DisplayName          string                `json:"display_name"`
 		Capabilities         *catalog.Capabilities `json:"capabilities"`
 		ContextWindow        *int                  `json:"context_window"`
@@ -549,6 +577,9 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.Capabilities != nil {
 		m.Capabilities = *req.Capabilities
+	}
+	if req.PublicID != nil {
+		m.PublicID = *req.PublicID
 	}
 	if req.ContextWindow != nil {
 		m.ContextWindow = *req.ContextWindow
@@ -616,7 +647,7 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	u := userFrom(r.Context())
-	s.audit(r, u.ID, "admin.model.create", "model", strconv.FormatInt(created.ID, 10), map[string]any{"provider_id": created.ProviderID, "model_key": created.ModelKey})
+	s.audit(r, u.ID, "admin.model.create", "model", strconv.FormatInt(created.ID, 10), map[string]any{"provider_id": created.ProviderID, "model_key": created.ModelKey, "public_id": created.PublicID})
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"model": created})
 }
 
@@ -643,6 +674,9 @@ func (s *Server) handleAdminUpdateModel(w http.ResponseWriter, r *http.Request) 
 	}
 	if patch.DisplayName != nil {
 		existing.DisplayName = *patch.DisplayName
+	}
+	if patch.PublicID != nil {
+		existing.PublicID = *patch.PublicID
 	}
 	if patch.Capabilities != nil {
 		existing.Capabilities = *patch.Capabilities
@@ -720,7 +754,7 @@ func (s *Server) handleAdminUpdateModel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	u := userFrom(r.Context())
-	s.audit(r, u.ID, "admin.model.update", "model", strconv.FormatInt(updated.ID, 10), map[string]any{"provider_id": updated.ProviderID, "model_key": updated.ModelKey, "enabled": updated.Enabled})
+	s.audit(r, u.ID, "admin.model.update", "model", strconv.FormatInt(updated.ID, 10), map[string]any{"provider_id": updated.ProviderID, "model_key": updated.ModelKey, "public_id": updated.PublicID, "enabled": updated.Enabled})
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"model": updated})
 }
 

@@ -43,10 +43,14 @@ type Quota struct {
 
 // Model is a provider/model pair exposed through the gateway.
 type Model struct {
-	ID            int64          `json:"id"`
-	ProviderID    string         `json:"provider_id"`
-	ModelKey      string         `json:"model_key"`
-	DisplayName   string         `json:"display_name"`
+	ID          int64  `json:"id"`
+	ProviderID  string `json:"provider_id"`
+	ModelKey    string `json:"model_key"`
+	DisplayName string `json:"display_name"`
+	// PublicID is the caller-facing alias (empty = none). Models sharing an
+	// alias are exposed once on /v1/models and tried in priority order, so a
+	// single public name can fall back across channels.
+	PublicID      string         `json:"public_id,omitempty"`
 	Capabilities  Capabilities   `json:"capabilities"`
 	ContextWindow int            `json:"context_window,omitempty"`
 	IsFree        bool           `json:"is_free"`
@@ -76,3 +80,12 @@ type Model struct {
 // QualifiedID returns the stable `provider/model_key` identifier used by the
 // public /v1/models endpoint.
 func (m Model) QualifiedID() string { return m.ProviderID + "/" + m.ModelKey }
+
+// CallID returns the id callers pass as `model`: the public alias when one is
+// configured, otherwise the qualified `provider/model_key` id.
+func (m Model) CallID() string {
+	if m.PublicID != "" {
+		return m.PublicID
+	}
+	return m.QualifiedID()
+}

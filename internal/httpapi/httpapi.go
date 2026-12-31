@@ -118,6 +118,9 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	}
 	// Providers backed by the platform key pool expose their enabled models.
 	// Priced models are billed to the wallet, free models cost nothing.
+	// A model with a public alias (public_id) is listed under the alias, once
+	// per alias even when several channels serve it; models without an alias
+	// are listed as `provider/model_key`.
 	pids, err := s.store.ListPlatformProviderIDs(r.Context())
 	if err != nil {
 		s.logger.Error("list platform providers failed", "error", err)
@@ -129,16 +132,25 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		platformProviders[pid] = true
 	}
 	data := make([]map[string]any, 0)
+	seen := make(map[string]bool)
 	for _, m := range models {
 		if !platformProviders[m.ProviderID] {
 			continue
 		}
+		id, ownedBy, root := m.QualifiedID(), m.ProviderID, m.ModelKey
+		if m.PublicID != "" {
+			id, ownedBy, root = m.PublicID, "freetoken", m.PublicID
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
 		data = append(data, map[string]any{
-			"id":       m.QualifiedID(),
+			"id":       id,
 			"object":   "model",
 			"created":  0,
-			"owned_by": m.ProviderID,
-			"root":     m.ModelKey,
+			"owned_by": ownedBy,
+			"root":     root,
 		})
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
