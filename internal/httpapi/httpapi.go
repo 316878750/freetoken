@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -20,6 +21,13 @@ import (
 	"github.com/316878750/freetoken/internal/store"
 	"github.com/316878750/freetoken/internal/upstream"
 )
+
+// debugSSE reports whether temporary SSE diagnostics are enabled. Set
+// FREETOKEN_DEBUG_SSE=1 to log request params, upstream stream headers and
+// dump the relayed bytes to .workbuddy-ai/tmp/sse_dump_latest.txt.
+func debugSSE() bool {
+	return os.Getenv("FREETOKEN_DEBUG_SSE") == "1"
+}
 
 type ctxKey struct{}
 
@@ -195,6 +203,16 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_request", "request does not match the chat completions schema")
 		return
 	}
+	if debugSSE() {
+		reqParams := map[string]any{}
+		for _, k := range []string{"stream", "temperature", "top_p", "stream_options", "tool_choice", "reasoning_effort", "max_tokens", "tools"} {
+			if v, ok := raw[k]; ok {
+				reqParams[k] = json.RawMessage(v)
+			}
+		}
+		s.logger.Warn("debug: chat request", "ua", r.Header.Get("User-Agent"),
+			"accept_enc", r.Header.Get("Accept-Encoding"), "body_bytes", len(body), "params", reqParams)
+	}
 	if len(chat.Messages) == 0 {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_request", "messages is required")
 		return
@@ -237,6 +255,14 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cc *callContext, outcome *gateway.Outcome) {
 	defer outcome.Response.Body.Close()
 
+	debug := debugSSE()
+	var dump []byte
+	if debug {
+		s.logger.Warn("debug: upstream stream response",
+			"content_type", outcome.Response.ContentType,
+			"upstream_status", outcome.Response.StatusCode)
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -246,11 +272,19 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cc *callCon
 
 	status, errCode := "ok", ""
 	buf := make([]byte, 32*1024)
+	total := 0
 	for {
 		n, rerr := outcome.Response.Body.Read(buf)
 		if n > 0 {
+			total += n
+			if debug && len(dump) < 256*1024 {
+				dump = append(dump, buf[:n]...)
+			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				status, errCode = "aborted", "client_disconnected"
+				if debug {
+					s.logger.Warn("debug: client disconnected mid-stream", "relayed_bytes", total)
+				}
 				break
 			}
 			if flusher != nil {
@@ -268,6 +302,11 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cc *callCon
 			}
 			break
 		}
+	}
+	if debug {
+		dumpPath := ".workbuddy-ai/tmp/sse_dump_latest.txt"
+		_ = os.WriteFile(dumpPath, dump, 0o644)
+		s.logger.Warn("debug: stream finished", "status", status, "err_code", errCode, "relayed_bytes", total)
 	}
 
 	usage := upstream.Usage{}

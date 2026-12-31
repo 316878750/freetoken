@@ -129,7 +129,7 @@ func (s *openAIStream) Read(p []byte) (int, error) {
 		line, err := s.br.ReadBytes('\n')
 		if len(line) > 0 {
 			s.observe(line)
-			s.buf = append(s.buf[:0], line...)
+			s.buf = s.normalizeLine(s.buf[:0], line)
 		}
 		if err != nil {
 			s.done = true
@@ -143,6 +143,28 @@ func (s *openAIStream) Read(p []byte) (int, error) {
 	n := copy(p, s.buf)
 	s.buf = s.buf[n:]
 	return n, nil
+}
+
+// normalizeLine re-frames one upstream SSE line so the relayed stream always
+// uses canonical framing: every `data:` line becomes its own event terminated
+// by a blank line. Some relays omit the blank line between events, which makes
+// spec-compliant clients (per the SSE spec consecutive data lines are one
+// event joined with \n) see a single event with two JSON payloads and fail
+// with "malformed server-sent event JSON". Blank lines and standalone
+// keep-alive comments are dropped; event/id/retry fields are kept so they
+// still attach to the following data line.
+func (s *openAIStream) normalizeLine(dst, line []byte) []byte {
+	trimmed := bytes.TrimRight(line, "\r\n")
+	if len(trimmed) == 0 || trimmed[0] == ':' {
+		return dst
+	}
+	dst = append(dst, trimmed...)
+	if bytes.HasPrefix(trimmed, []byte("data:")) {
+		dst = append(dst, '\n', '\n')
+	} else {
+		dst = append(dst, '\n')
+	}
+	return dst
 }
 
 func (s *openAIStream) observe(line []byte) {
