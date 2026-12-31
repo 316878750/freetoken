@@ -87,7 +87,7 @@
   .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, .35); }
   .badge.bad { color: var(--danger); border-color: rgba(248, 113, 113, .35); }
 
-  .main { padding: 26px 32px 48px; max-width: 1120px; }
+  .main { padding: 26px 32px 48px; }
   .page-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
   .page-head h1 { margin: 0; font-size: 20px; }
   .page-head .hint { color: var(--muted); font-size: 13px; }
@@ -617,7 +617,18 @@
       if (m.group_id) sub.push(m.group_name || ("#" + m.group_id));
       return el("tr", null,
         el("td", null,
-          el("div", { class: "mono", style: "font-size:12px", text: nm }),
+          el("div", { style: "display:flex;align-items:center;gap:6px" },
+            el("span", { class: "mono", style: "font-size:12px", text: nm }),
+            el("button", {
+              type: "button", class: "btn small", title: "Copy model id",
+              style: "padding:0 6px;font-size:11px;line-height:18px",
+              text: "⧉",
+              onclick: function () {
+                if (navigator.clipboard) navigator.clipboard.writeText(nm).then(function () { toast("Copied \"" + nm + "\""); });
+                else toast("Clipboard not available in this browser", true);
+              }
+            })
+          ),
           el("div", { class: "muted", style: "font-size:11px", text: sub.length ? sub.join(" · ") : "—" })
         ),
         el("td", null, priceCell(m)),
