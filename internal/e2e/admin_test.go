@@ -265,12 +265,36 @@ func TestAdminCatalog(t *testing.T) {
 		t.Fatalf("cerebras should not be locked: %+v", unlocked)
 	}
 
+	// --- delete model ---------------------------------------------------------
+	status, _ = e.do(http.MethodDelete, e.console.URL+"/api/admin/models/"+itoa64(modelID), nil, csrfHeader)
+	if status != http.StatusNoContent {
+		t.Fatalf("delete model: expected 204, got %d", status)
+	}
+	status, _ = e.do(http.MethodDelete, e.console.URL+"/api/admin/models/"+itoa64(modelID), nil, csrfHeader)
+	if status != http.StatusNotFound {
+		t.Fatalf("delete missing model: expected 404, got %d", status)
+	}
+	status, body = e.do(http.MethodGet, e.console.URL+"/api/admin/models?provider_id=mockrelay", nil, nil)
+	if status != http.StatusOK || strings.Contains(string(body), `"model_id":"mock-model"`) {
+		t.Fatalf("deleted model still listed: %d %s", status, body)
+	}
+	// The model_id is freed: the same id can be created again.
+	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/models", map[string]any{
+		"provider_id": "mockrelay", "model_id": "mock-model", "display_name": "Mock Model",
+		"capabilities":   map[string]any{"chat": true, "tools": true},
+		"context_window": 32768, "is_free": true, "priority": 5,
+		"quota": map[string]any{"rpm": 30, "rpd": 1000},
+	}, csrfHeader)
+	if status != http.StatusCreated {
+		t.Fatalf("recreate deleted model: %d %s", status, body)
+	}
+
 	// --- audit log ----------------------------------------------------------
 	status, body = e.do(http.MethodGet, e.console.URL+"/api/admin/audit?limit=50", nil, nil)
 	if status != http.StatusOK {
 		t.Fatalf("audit: %d %s", status, body)
 	}
-	for _, want := range []string{"admin.provider.create", "admin.model.create", "admin.provider.update", "admin.model.update"} {
+	for _, want := range []string{"admin.provider.create", "admin.model.create", "admin.model.delete", "admin.provider.update", "admin.model.update"} {
 		if !strings.Contains(string(body), want) {
 			t.Fatalf("audit log missing %q: %s", want, body)
 		}

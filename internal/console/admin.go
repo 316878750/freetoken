@@ -53,6 +53,7 @@ func (s *Server) mountAdminRoutes(r chi.Router) {
 		r.Get("/models", s.handleAdminListModels)
 		r.Post("/models", s.handleAdminCreateModel)
 		r.Patch("/models/{id}", s.handleAdminUpdateModel)
+		r.Delete("/models/{id}", s.handleAdminDeleteModel)
 		r.Get("/model-groups", s.handleAdminListModelGroups)
 		r.Post("/model-groups", s.handleAdminCreateModelGroup)
 		r.Patch("/model-groups/{id}", s.handleAdminUpdateModelGroup)
@@ -704,6 +705,35 @@ func (s *Server) handleAdminUpdateModel(w http.ResponseWriter, r *http.Request) 
 	u := userFrom(r.Context())
 	s.audit(r, u.ID, "admin.model.update", "model", strconv.FormatInt(updated.ID, 10), map[string]any{"provider_id": updated.ProviderID, "model_id": updated.ModelID, "public_id": updated.PublicID, "enabled": updated.Enabled})
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"model": updated})
+}
+
+// handleAdminDeleteModel permanently removes a model. Its special discounts
+// are removed with it (ON DELETE CASCADE); usage and wallet history keep
+// their numeric catalog_model_id references.
+func (s *Server) handleAdminDeleteModel(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil || id <= 0 {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "model id must be a positive integer")
+		return
+	}
+	m, err := s.store.GetModelByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "model not found")
+			return
+		}
+		s.logger.Error("load model failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	if err := s.store.DeleteModel(r.Context(), id); err != nil {
+		s.logger.Error("delete model failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	u := userFrom(r.Context())
+	s.audit(r, u.ID, "admin.model.delete", "model", strconv.FormatInt(id, 10), map[string]any{"provider_id": m.ProviderID, "model_id": m.ModelID})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // ---------------------------------------------------------------- audit

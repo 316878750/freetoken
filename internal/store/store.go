@@ -340,6 +340,19 @@ func (s *Store) GetModelByID(ctx context.Context, id int64) (catalog.Model, erro
 	return scanModel(s.pool.QueryRow(ctx, modelSelect+` where m.id = $1`, id))
 }
 
+// DeleteModel removes a model row. Its special discounts cascade away with it;
+// usage and wallet history keep their numeric model references.
+func (s *Store) DeleteModel(ctx context.Context, id int64) error {
+	tag, err := s.pool.Exec(ctx, `delete from models where id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func marshalModelJSON(m catalog.Model) (caps, quota, quirks string, err error) {
 	capsRaw, err := json.Marshal(m.Capabilities)
 	if err != nil {
