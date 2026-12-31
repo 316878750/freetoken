@@ -79,8 +79,9 @@ func TestBillingPlatformModel(t *testing.T) {
 	}
 
 	// --- pricing: groq llama-3.3-70b priced at ¥2 in / ¥4 out per 1M ---------
+	// The public id publishes the model on the model square under a clean name.
 	res, err := e.pool.Exec(ctx, `update models set price_input_micro = 2000000, price_output_micro = 4000000,
-		price_cache_read_micro = 500000, price_cache_write_micro = 0
+		price_cache_read_micro = 500000, price_cache_write_micro = 0, public_id = 'llama-3.3-70b'
 		where provider_id = 'groq' and model_key = 'llama-3.3-70b-versatile'`)
 	if err != nil || res.RowsAffected() != 1 {
 		t.Fatalf("set price: %v rows=%d", err, res.RowsAffected())
@@ -97,10 +98,19 @@ func TestBillingPlatformModel(t *testing.T) {
 	}
 	davAuth := map[string]string{"Authorization": "Bearer " + decodeMap(t, body)["token"].(string)}
 
-	// --- /api/square: prices + my discounted price + available sources ----------
+	// --- /api/square: public name + prices + my discounted price ----------------
 	status, body = dav.do(http.MethodGet, e.console.URL+"/api/square", nil, nil)
 	if status != http.StatusOK {
 		t.Fatalf("square: %d %s", status, body)
+	}
+	if !strings.Contains(string(body), `"call_id":"llama-3.3-70b"`) || !strings.Contains(string(body), `"public_id":"llama-3.3-70b"`) {
+		t.Fatalf("square missing public model name: %s", body)
+	}
+	// Upstream routing details (provider, upstream model key) stay hidden.
+	for _, leak := range []string{"groq/llama-3.3-70b-versatile", `"provider_id"`, `"model_key"`, `"qualified_id"`, `"provider_name"`} {
+		if strings.Contains(string(body), leak) {
+			t.Fatalf("square leaks upstream detail %s: %s", leak, body)
+		}
 	}
 	if !strings.Contains(string(body), `"effective_input_micro":1600000`) {
 		t.Fatalf("square missing discounted price 1600000: %s", body)

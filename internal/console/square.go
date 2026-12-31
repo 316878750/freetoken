@@ -10,28 +10,20 @@ import (
 	"github.com/316878750/freetoken/internal/store"
 )
 
-// squareModel is one model card on the user-facing model square.
+// squareModel is one entry on the user-facing model square. It exposes only
+// what callers need to pick and call a model: the callable name, display
+// name, group, effective prices and discount, and the balance state. Upstream
+// routing details (channel, upstream model key, qualified id) are never
+// included.
 type squareModel struct {
-	ID           int64  `json:"id"`
-	ProviderID   string `json:"provider_id"`
-	ProviderName string `json:"provider_name"`
-	ModelKey     string `json:"model_key"`
-	QualifiedID  string `json:"qualified_id"`
-	// PublicID is the caller-facing alias (empty = none) and CallID is the id
-	// to pass as `model` in /v1 calls: the alias when set, else the qualified
-	// id.
-	PublicID      string        `json:"public_id,omitempty"`
-	CallID        string        `json:"call_id"`
-	DisplayName   string        `json:"display_name"`
-	Capabilities  any           `json:"capabilities"`
-	ContextWindow int           `json:"context_window,omitempty"`
-	IsFree        bool          `json:"is_free"`
-	GroupID       *int64        `json:"group_id,omitempty"`
-	GroupName     string        `json:"group_name,omitempty"`
-	Pricing       store.Pricing `json:"pricing"`
-	Effective     squarePricing `json:"effective"`
-	Sources       []string      `json:"sources"`
-	Balance       string        `json:"balance_state"` // ok | insufficient | free
+	ID          int64         `json:"id"`
+	CallID      string        `json:"call_id"`
+	DisplayName string        `json:"display_name"`
+	PublicID    string        `json:"public_id,omitempty"`
+	GroupID     *int64        `json:"group_id,omitempty"`
+	GroupName   string        `json:"group_name,omitempty"`
+	Effective   squarePricing `json:"effective"`
+	Balance     string        `json:"balance_state"` // ok | insufficient | free
 }
 
 type squarePricing struct {
@@ -48,8 +40,9 @@ type squarePricing struct {
 	Free                     bool   `json:"free"`
 }
 
-// handleSquare returns the model square: every enabled model with the user's
-// effective pricing, discount source and the routes available to them.
+// handleSquare returns the model square: every model with a public id (alias)
+// that the user can call, with the user's effective pricing and discount
+// source. Upstream channel details stay server-side.
 func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	providers, err := s.store.ListProviders(r.Context())
@@ -58,13 +51,11 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	providerByID := make(map[string]string, len(providers))
 	providerEnabled := make(map[string]bool, len(providers))
 	for _, p := range providers {
 		if p.TosStatus == "forbidden" {
 			continue
 		}
-		providerByID[p.ID] = p.Name
 		providerEnabled[p.ID] = p.Enabled
 	}
 	models, err := s.store.ListModels(r.Context())
@@ -109,8 +100,12 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]squareModel, 0, len(models))
 	for _, m := range models {
-		name, ok := providerByID[m.ProviderID]
-		if !ok || !providerEnabled[m.ProviderID] {
+		if !providerEnabled[m.ProviderID] {
+			continue
+		}
+		// The model square only publishes models with a caller-facing public
+		// id: upstream provider/model keys never appear on the square.
+		if m.PublicID == "" {
 			continue
 		}
 		pricing, err := s.store.ResolvePricing(r.Context(), u.ID, m.ID)
@@ -122,34 +117,22 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 			return
 		}
-		sources := make([]string, 0, 1)
 		canPlatform := plans.For(u.Plan).PlatformAllowed() && platformProviders[m.ProviderID] && m.Enabled
-		if canPlatform {
-			sources = append(sources, "platform")
-		}
-		balanceState := "free"
-		if canPlatform && !pricing.Free() && wallet.BalanceMicro < pricing.HoldMicro(0, 0) {
-			balanceState = "insufficient"
-		} else if canPlatform {
-			balanceState = "ok"
-		}
-		if len(sources) == 0 {
+		if !canPlatform {
 			continue
 		}
+		balanceState := "ok"
+		if pricing.Free() {
+			balanceState = "free"
+		} else if wallet.BalanceMicro < pricing.HoldMicro(0, 0) {
+			balanceState = "insufficient"
+		}
 		item := squareModel{
-			ID:            m.ID,
-			ProviderID:    m.ProviderID,
-			ProviderName:  name,
-			ModelKey:      m.ModelKey,
-			QualifiedID:   m.QualifiedID(),
-			PublicID:      m.PublicID,
-			CallID:        m.CallID(),
-			DisplayName:   m.DisplayName,
-			Capabilities:  m.Capabilities,
-			ContextWindow: m.ContextWindow,
-			IsFree:        m.IsFree,
-			GroupID:       m.GroupID,
-			Pricing:       pricing,
+			ID:          m.ID,
+			CallID:      m.CallID(),
+			DisplayName: m.DisplayName,
+			PublicID:    m.PublicID,
+			GroupID:     m.GroupID,
 			Effective: squarePricing{
 				InputPriceMicro:          pricing.InputPriceMicro,
 				OutputPriceMicro:         pricing.OutputPriceMicro,
@@ -163,7 +146,6 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 				DiscountSource:           pricing.DiscountSource,
 				Free:                     pricing.Free(),
 			},
-			Sources: sources,
 			Balance: balanceState,
 		}
 		if m.GroupID != nil {

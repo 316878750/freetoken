@@ -53,8 +53,9 @@ func TestPlatformServableDecoupled(t *testing.T) {
 	}
 
 	// Paid model: is_free=false, priced in/out, on a channel with a platform key.
+	// It carries a public id so it is published on the model square.
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/models", map[string]any{
-		"provider_id": "relayco", "model_key": "mock-model", "display_name": "Relay Paid",
+		"provider_id": "relayco", "model_key": "mock-model", "public_id": "relay-paid", "display_name": "Relay Paid",
 		"is_free": false, "priority": 5,
 		"price_input_micro": 2_000_000, "price_output_micro": 4_000_000,
 		"capabilities": map[string]any{"chat": true},
@@ -101,22 +102,26 @@ func TestPlatformServableDecoupled(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("models: %d %s", status, body)
 	}
-	if !strings.Contains(string(body), "relayco/mock-model") {
+	if !strings.Contains(string(body), `"id":"relay-paid"`) {
 		t.Fatalf("paid platform model missing from /v1/models: %s", body)
 	}
-	if strings.Contains(string(body), "relayco/mock-model-mini") {
-		t.Fatalf("disabled model should not be listed: %s", body)
+	if strings.Contains(string(body), "relayco/mock-model") || strings.Contains(string(body), "relay-paid-mini") {
+		t.Fatalf("qualified ids of aliased / disabled models should not be listed: %s", body)
 	}
 
-	// /api/square shows the paid model with platform source and insufficient balance.
+	// /api/square publishes the paid model under its public id only, and hides
+	// the disabled one.
 	status, body = user.do(http.MethodGet, e.console.URL+"/api/square", nil, nil)
 	if status != http.StatusOK {
 		t.Fatalf("square: %d %s", status, body)
 	}
-	if !strings.Contains(string(body), `"qualified_id":"relayco/mock-model"`) {
+	if !strings.Contains(string(body), `"call_id":"relay-paid"`) || !strings.Contains(string(body), `"public_id":"relay-paid"`) {
 		t.Fatalf("square missing paid platform model: %s", body)
 	}
-	if strings.Contains(string(body), `"qualified_id":"relayco/mock-model-mini"`) {
+	if strings.Contains(string(body), "relayco/") || strings.Contains(string(body), "mock-model") {
+		t.Fatalf("square must not expose upstream provider/model keys: %s", body)
+	}
+	if strings.Contains(string(body), "relay-paid-mini") || strings.Contains(string(body), "mock-model-mini") {
 		t.Fatalf("square should hide the disabled model: %s", body)
 	}
 	if !strings.Contains(string(body), `"balance_state":"insufficient"`) {
@@ -178,7 +183,7 @@ func TestPlatformServableDecoupled(t *testing.T) {
 		t.Fatalf("patch did not persist enabled=false: %s", body)
 	}
 	status, body = user.do(http.MethodGet, e.public.URL+"/v1/models", nil, auth)
-	if status != http.StatusOK || strings.Contains(string(body), "relayco/mock-model\"") {
+	if status != http.StatusOK || strings.Contains(string(body), `"id":"relay-paid"`) {
 		t.Fatalf("disabled model still listed: %d %s", status, body)
 	}
 	status, body = user.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
