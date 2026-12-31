@@ -15,53 +15,43 @@ func SeedProviders() []Provider {
 	return []Provider{
 		{
 			ID: "groq", Name: "Groq", Protocol: "openai", BaseURL: "https://api.groq.com/openai/v1",
-			DocsURL: "https://console.groq.com/docs", TosURL: "https://groq.com/terms-of-service/",
-			TosStatus: "allowed", FreeTierNote: "Free tier with per-model RPM/RPD/TPM/TPD limits on open models.", Enabled: true,
+			FreeTierNote: "Free tier with per-model RPM/RPD/TPM/TPD limits on open models.", Enabled: true,
 		},
 		{
 			ID: "cerebras", Name: "Cerebras", Protocol: "openai", BaseURL: "https://api.cerebras.ai/v1",
-			DocsURL: "https://inference-docs.cerebras.ai/", TosURL: "https://www.cerebras.ai/terms-of-service",
-			TosStatus: "allowed", FreeTierNote: "Free tier on select open models; rate limits per model.", Enabled: true,
+			FreeTierNote: "Free tier on select open models; rate limits per model.", Enabled: true,
 		},
 		{
 			ID: "openrouter", Name: "OpenRouter", Protocol: "openai", BaseURL: "https://openrouter.ai/api/v1",
-			DocsURL: "https://openrouter.ai/docs", TosURL: "https://openrouter.ai/terms",
-			TosStatus: "allowed", FreeTierNote: "Models suffixed :free have daily request caps; higher caps after a one-time credit purchase.", Enabled: true,
+			FreeTierNote: "Models suffixed :free have daily request caps; higher caps after a one-time credit purchase.", Enabled: true,
 		},
 		{
 			ID: "gemini", Name: "Google Gemini", Protocol: "gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta",
-			DocsURL: "https://ai.google.dev/gemini-api/docs", TosURL: "https://ai.google.dev/gemini-api/terms",
-			TosStatus: "caution", FreeTierNote: "Free tier rate limits per model; terms restrict some consumer and resale uses.", Enabled: true,
+			FreeTierNote: "Free tier rate limits per model; terms restrict some consumer and resale uses.", Enabled: true,
 		},
 		{
 			ID: "mistral", Name: "Mistral AI", Protocol: "openai", BaseURL: "https://api.mistral.ai/v1",
-			DocsURL: "https://docs.mistral.ai/", TosURL: "https://mistral.ai/terms/",
-			TosStatus: "allowed", FreeTierNote: "Free Experiment plan with rate limits; no resale of API keys.", Enabled: true,
+			FreeTierNote: "Free Experiment plan with rate limits; no resale of API keys.", Enabled: true,
 		},
 		{
 			ID: "nvidia", Name: "NVIDIA NIM", Protocol: "openai", BaseURL: "https://integrate.api.nvidia.com/v1",
-			DocsURL: "https://docs.api.nvidia.com/", TosURL: "https://www.nvidia.com/en-us/agreements/terms-of-service/",
-			TosStatus: "caution", FreeTierNote: "Free evaluation access (40 RPM); trial terms say evaluation, not production.", Enabled: true,
+			FreeTierNote: "Free evaluation access (40 RPM); trial terms say evaluation, not production.", Enabled: true,
 		},
 		{
 			ID: "github", Name: "GitHub Models", Protocol: "openai", BaseURL: "https://models.github.ai/inference",
-			DocsURL: "https://docs.github.com/en/github-models", TosURL: "https://docs.github.com/en/site-policy/github-terms/github-terms-of-service",
-			TosStatus: "caution", FreeTierNote: "Free with a GitHub personal access token; low rate limits, playground/evaluation oriented.", Enabled: true,
+			FreeTierNote: "Free with a GitHub personal access token; low rate limits, playground/evaluation oriented.", Enabled: true,
 		},
 		{
 			ID: "huggingface", Name: "Hugging Face Router", Protocol: "openai", BaseURL: "https://router.huggingface.co/v1",
-			DocsURL: "https://huggingface.co/docs/inference-providers", TosURL: "https://huggingface.co/terms-of-service",
-			TosStatus: "caution", FreeTierNote: "Monthly included credits across inference providers; overage may require a paid plan.", Enabled: true,
+			FreeTierNote: "Monthly included credits across inference providers; overage may require a paid plan.", Enabled: true,
 		},
 		{
 			ID: "sambanova", Name: "SambaNova", Protocol: "openai", BaseURL: "https://api.sambanova.ai/v1",
-			DocsURL: "https://docs.sambanova.ai/", TosURL: "https://sambanova.ai/terms-of-use",
-			TosStatus: "caution", FreeTierNote: "Free developer tier with rate limits on open models.", Enabled: true,
+			FreeTierNote: "Free developer tier with rate limits on open models.", Enabled: true,
 		},
 		{
 			ID: "zai", Name: "Z.ai (GLM)", Protocol: "openai", BaseURL: "https://api.z.ai/api/paas/v4",
-			DocsURL: "https://docs.z.ai/", TosURL: "https://z.ai/terms-of-use",
-			TosStatus: "caution", FreeTierNote: "Flash models are free with concurrency limits; review the anti-traffic-redirect clause.", Enabled: true,
+			FreeTierNote: "Flash models are free with concurrency limits; review the anti-traffic-redirect clause.", Enabled: true,
 		},
 	}
 }
@@ -140,19 +130,16 @@ func SeedModels() []Model {
 func Seed(ctx context.Context, pool *pgxpool.Pool) error {
 	for _, p := range SeedProviders() {
 		if _, err := pool.Exec(ctx, `
-			insert into providers (id, name, protocol, base_url, docs_url, tos_url, tos_status, free_tier_note, enabled)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			insert into providers (id, name, protocol, base_url, free_tier_note, enabled)
+			values ($1, $2, $3, $4, $5, $6)
 			on conflict (id) do update set
 				name = excluded.name,
 				protocol = excluded.protocol,
 				base_url = excluded.base_url,
-				docs_url = excluded.docs_url,
-				tos_url = excluded.tos_url,
-				tos_status = excluded.tos_status,
 				free_tier_note = excluded.free_tier_note,
 				updated_at = now()
 			where providers.origin = 'seed' and providers.admin_locked = false`,
-			p.ID, p.Name, p.Protocol, p.BaseURL, p.DocsURL, p.TosURL, p.TosStatus, p.FreeTierNote, p.Enabled); err != nil {
+			p.ID, p.Name, p.Protocol, p.BaseURL, p.FreeTierNote, p.Enabled); err != nil {
 			return fmt.Errorf("seed provider %s: %w", p.ID, err)
 		}
 	}

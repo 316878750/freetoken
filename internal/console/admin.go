@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -85,24 +84,6 @@ func validateProviderID(id string) string {
 
 func validProtocol(p string) bool {
 	return p == "openai" || p == "anthropic" || p == "gemini"
-}
-
-func validTosStatus(s string) bool {
-	return s == "allowed" || s == "caution" || s == "forbidden"
-}
-
-func validateOptionalURL(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	if utf8.RuneCountInString(raw) > 300 {
-		return "url must be at most 300 characters"
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return "must be an http(s) URL"
-	}
-	return ""
 }
 
 // validateModelID checks an upstream model ID.
@@ -203,9 +184,6 @@ type providerPatch struct {
 	Name         *string `json:"name"`
 	Protocol     *string `json:"protocol"`
 	BaseURL      *string `json:"base_url"`
-	DocsURL      *string `json:"docs_url"`
-	TosURL       *string `json:"tos_url"`
-	TosStatus    *string `json:"tos_status"`
 	FreeTierNote *string `json:"free_tier_note"`
 	Enabled      *bool   `json:"enabled"`
 }
@@ -224,21 +202,6 @@ func (s *Server) normalizeProvider(p *catalog.Provider) (code, msg string) {
 		return "invalid_base_url", err.Error()
 	}
 	p.BaseURL = base
-	p.DocsURL = strings.TrimSpace(p.DocsURL)
-	if e := validateOptionalURL(p.DocsURL); e != "" {
-		return "invalid_docs_url", "docs_url " + e
-	}
-	p.TosURL = strings.TrimSpace(p.TosURL)
-	if e := validateOptionalURL(p.TosURL); e != "" {
-		return "invalid_tos_url", "tos_url " + e
-	}
-	p.TosStatus = strings.ToLower(strings.TrimSpace(p.TosStatus))
-	if p.TosStatus == "" {
-		p.TosStatus = "caution"
-	}
-	if !validTosStatus(p.TosStatus) {
-		return "invalid_tos_status", "tos_status must be allowed, caution or forbidden"
-	}
 	p.FreeTierNote = strings.TrimSpace(p.FreeTierNote)
 	if utf8.RuneCountInString(p.FreeTierNote) > 500 {
 		return "invalid_free_tier_note", "free_tier_note must be at most 500 characters"
@@ -256,9 +219,6 @@ func (s *Server) handleAdminCreateProvider(w http.ResponseWriter, r *http.Reques
 		Name         string `json:"name"`
 		Protocol     string `json:"protocol"`
 		BaseURL      string `json:"base_url"`
-		DocsURL      string `json:"docs_url"`
-		TosURL       string `json:"tos_url"`
-		TosStatus    string `json:"tos_status"`
 		FreeTierNote string `json:"free_tier_note"`
 		Enabled      *bool  `json:"enabled"`
 	}
@@ -271,9 +231,6 @@ func (s *Server) handleAdminCreateProvider(w http.ResponseWriter, r *http.Reques
 		Name:         req.Name,
 		Protocol:     req.Protocol,
 		BaseURL:      req.BaseURL,
-		DocsURL:      req.DocsURL,
-		TosURL:       req.TosURL,
-		TosStatus:    req.TosStatus,
 		FreeTierNote: req.FreeTierNote,
 		Enabled:      true,
 	}
@@ -334,15 +291,6 @@ func (s *Server) handleAdminUpdateProvider(w http.ResponseWriter, r *http.Reques
 	if patch.BaseURL != nil {
 		existing.BaseURL = *patch.BaseURL
 	}
-	if patch.DocsURL != nil {
-		existing.DocsURL = *patch.DocsURL
-	}
-	if patch.TosURL != nil {
-		existing.TosURL = *patch.TosURL
-	}
-	if patch.TosStatus != nil {
-		existing.TosStatus = *patch.TosStatus
-	}
 	if patch.FreeTierNote != nil {
 		existing.FreeTierNote = *patch.FreeTierNote
 	}
@@ -369,7 +317,7 @@ func (s *Server) handleAdminUpdateProvider(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	u := userFrom(r.Context())
-	s.audit(r, u.ID, "admin.provider.update", "provider", updated.ID, map[string]any{"enabled": updated.Enabled, "tos_status": updated.TosStatus})
+	s.audit(r, u.ID, "admin.provider.update", "provider", updated.ID, map[string]any{"enabled": updated.Enabled})
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"provider": updated})
 }
 
@@ -818,10 +766,6 @@ func (s *Server) handleAdminCreateUpstreamAPIKey(w http.ResponseWriter, r *http.
 		}
 		s.logger.Error("load provider failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return
-	}
-	if provider.TosStatus == "forbidden" {
-		httpx.WriteError(w, http.StatusForbidden, "provider_not_allowed", "this provider forbids platform-side key pooling; set its ToS status to allowed or caution first")
 		return
 	}
 	var req struct {

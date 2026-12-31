@@ -37,7 +37,7 @@ func TestPlatformServableDecoupled(t *testing.T) {
 	// A third-party channel with its own upstream API key and a PAID model.
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/providers", map[string]any{
 		"id": "relayco", "name": "Relay Co", "protocol": "openai",
-		"base_url": e.mock.URL + "/custom/v1", "tos_status": "allowed",
+		"base_url": e.mock.URL + "/custom/v1",
 	}, csrfHeader)
 	if status != http.StatusCreated {
 		t.Fatalf("create provider: %d %s", status, body)

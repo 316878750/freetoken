@@ -176,11 +176,11 @@ func (s *Store) RevokeSession(ctx context.Context, tokenHash []byte) error {
 
 // ---------------------------------------------------------------- catalog
 
-const providerColumns = `id, name, protocol, base_url, coalesce(docs_url, ''), coalesce(tos_url, ''), tos_status, free_tier_note, enabled, origin, admin_locked`
+const providerColumns = `id, name, protocol, base_url, free_tier_note, enabled, origin, admin_locked`
 
 func scanProvider(row pgx.Row) (catalog.Provider, error) {
 	var p catalog.Provider
-	err := row.Scan(&p.ID, &p.Name, &p.Protocol, &p.BaseURL, &p.DocsURL, &p.TosURL, &p.TosStatus, &p.FreeTierNote, &p.Enabled, &p.Origin, &p.AdminLocked)
+	err := row.Scan(&p.ID, &p.Name, &p.Protocol, &p.BaseURL, &p.FreeTierNote, &p.Enabled, &p.Origin, &p.AdminLocked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Provider{}, ErrNotFound
 	}
@@ -226,10 +226,10 @@ func (s *Store) GetProviderAny(ctx context.Context, id string) (catalog.Provider
 
 // CreateProvider inserts an administrator-created provider.
 func (s *Store) CreateProvider(ctx context.Context, p catalog.Provider) (catalog.Provider, error) {
-	row := s.pool.QueryRow(ctx, `insert into providers (id, name, protocol, base_url, docs_url, tos_url, tos_status, free_tier_note, enabled, origin, admin_locked)
-		values ($1, $2, $3, $4, nullif($5, ''), nullif($6, ''), $7, $8, $9, 'admin', true)
+	row := s.pool.QueryRow(ctx, `insert into providers (id, name, protocol, base_url, free_tier_note, enabled, origin, admin_locked)
+		values ($1, $2, $3, $4, $5, $6, 'admin', true)
 		returning `+providerColumns,
-		p.ID, p.Name, p.Protocol, p.BaseURL, p.DocsURL, p.TosURL, p.TosStatus, p.FreeTierNote, p.Enabled)
+		p.ID, p.Name, p.Protocol, p.BaseURL, p.FreeTierNote, p.Enabled)
 	out, err := scanProvider(row)
 	if isUniqueViolation(err) {
 		return catalog.Provider{}, ErrConflict
@@ -241,11 +241,11 @@ func (s *Store) CreateProvider(ctx context.Context, p catalog.Provider) (catalog
 // boot seed stops overwriting it.
 func (s *Store) UpdateProvider(ctx context.Context, p catalog.Provider) (catalog.Provider, error) {
 	row := s.pool.QueryRow(ctx, `update providers set
-			name = $2, protocol = $3, base_url = $4, docs_url = nullif($5, ''), tos_url = nullif($6, ''),
-			tos_status = $7, free_tier_note = $8, enabled = $9, admin_locked = true, updated_at = now()
+			name = $2, protocol = $3, base_url = $4, free_tier_note = $5, enabled = $6,
+			admin_locked = true, updated_at = now()
 		where id = $1
 		returning `+providerColumns,
-		p.ID, p.Name, p.Protocol, p.BaseURL, p.DocsURL, p.TosURL, p.TosStatus, p.FreeTierNote, p.Enabled)
+		p.ID, p.Name, p.Protocol, p.BaseURL, p.FreeTierNote, p.Enabled)
 	return scanProvider(row)
 }
 

@@ -74,7 +74,6 @@ func TestAdminCatalog(t *testing.T) {
 		{"id": "badurl", "name": "x", "protocol": "openai", "base_url": "ftp://example.com/v1"},
 		{"id": "baduserinfo", "name": "x", "protocol": "openai", "base_url": "https://user:pass@example.com/v1"},
 		{"id": "badquery", "name": "x", "protocol": "openai", "base_url": "https://example.com/v1?x=1"},
-		{"id": "badtos", "name": "x", "protocol": "openai", "base_url": e.mock.URL + "/custom/v1", "tos_status": "maybe"},
 	}
 	for _, req := range badProviders {
 		status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/providers", req, csrfHeader)
@@ -86,8 +85,7 @@ func TestAdminCatalog(t *testing.T) {
 	// --- create provider + model -------------------------------------------
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/providers", map[string]any{
 		"id": "mockrelay", "name": "Mock Relay", "protocol": "openai",
-		"base_url": e.mock.URL + "/custom/v1/", "tos_status": "allowed",
-		"docs_url": "https://docs.example.com", "free_tier_note": "e2e relay",
+		"base_url": e.mock.URL + "/custom/v1/", "free_tier_note": "e2e relay",
 	}, csrfHeader)
 	if status != http.StatusCreated {
 		t.Fatalf("create provider: %d %s", status, body)

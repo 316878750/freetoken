@@ -139,7 +139,7 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 	var out []Candidate
 	for _, m := range resolved {
 		p, ok := providerByID[m.ProviderID]
-		if !ok || p.TosStatus == "forbidden" {
+		if !ok {
 			continue
 		}
 		if !supportsRequest(m, chat) {

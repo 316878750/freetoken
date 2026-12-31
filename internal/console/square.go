@@ -53,9 +53,6 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 	}
 	providerEnabled := make(map[string]bool, len(providers))
 	for _, p := range providers {
-		if p.TosStatus == "forbidden" {
-			continue
-		}
 		providerEnabled[p.ID] = p.Enabled
 	}
 	models, err := s.store.ListModels(r.Context())

@@ -12,9 +12,6 @@ type Provider struct {
 	Name         string `json:"name"`
 	Protocol     string `json:"protocol"` // openai | gemini | anthropic
 	BaseURL      string `json:"base_url"`
-	DocsURL      string `json:"docs_url,omitempty"`
-	TosURL       string `json:"tos_url,omitempty"`
-	TosStatus    string `json:"tos_status"` // allowed | caution | forbidden
 	FreeTierNote string `json:"free_tier_note,omitempty"`
 	Enabled      bool   `json:"enabled"`
 	// Origin is "seed" for built-in providers and "admin" for providers created

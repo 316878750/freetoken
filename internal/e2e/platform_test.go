@@ -13,8 +13,8 @@ import (
 )
 
 // TestPlatformPool exercises the upstream API key pool: admin key CRUD, encryption
-// at rest, ToS gating, user routing through the pool (the only supplier),
-// invalid key handling and audit entries.
+// at rest, user routing through the pool (the only supplier), invalid key
+// handling and audit entries.
 func TestPlatformPool(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
@@ -86,26 +86,6 @@ func TestPlatformPool(t *testing.T) {
 	}, csrfHeader)
 	if status != http.StatusNotFound {
 		t.Fatalf("unknown provider key: expected 404, got %d", status)
-	}
-
-	// --- ToS forbidden providers reject upstream API keys -------------------------
-	status, body = e.do(http.MethodPatch, e.console.URL+"/api/admin/providers/cerebras", map[string]any{
-		"tos_status": "forbidden",
-	}, csrfHeader)
-	if status != http.StatusOK {
-		t.Fatalf("mark cerebras forbidden: %d %s", status, body)
-	}
-	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/providers/cerebras/keys", map[string]any{
-		"api_key": cerebrasKey,
-	}, csrfHeader)
-	if status != http.StatusForbidden || !strings.Contains(string(body), "provider_not_allowed") {
-		t.Fatalf("forbidden provider key: expected 403 provider_not_allowed, got %d %s", status, body)
-	}
-	status, _ = e.do(http.MethodPatch, e.console.URL+"/api/admin/providers/cerebras", map[string]any{
-		"tos_status": "allowed",
-	}, csrfHeader)
-	if status != http.StatusOK {
-		t.Fatalf("restore cerebras: %d", status)
 	}
 
 	// --- test endpoint probes the upstream ------------------------------------

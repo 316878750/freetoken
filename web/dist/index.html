@@ -522,19 +522,17 @@
     var counts = {};
     models.forEach(function (m) { counts[m.provider_id] = (counts[m.provider_id] || 0) + 1; });
     var rows = providers.map(function (p) {
-      var kind = p.tos_status === "allowed" ? "ok" : (p.tos_status === "caution" ? "warn" : "bad");
       return el("tr", null,
         el("td", { text: p.name }),
         el("td", { class: "mono", text: p.id }),
         el("td", { class: "mono", text: p.protocol }),
-        el("td", { text: String(counts[p.id] || 0) }),
-        el("td", null, badge(p.tos_status, kind))
+        el("td", { text: String(counts[p.id] || 0) })
       );
     });
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Supported providers" }),
       el("div", { class: "table-wrap" }, el("table", null,
-        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "ID" }), el("th", { text: "Protocol" }), el("th", { text: "Models" }), el("th", { text: "ToS status" }))),
+        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "ID" }), el("th", { text: "Protocol" }), el("th", { text: "Models" }))),
         el("tbody", null, rows)
       ))
     ));
@@ -878,9 +876,6 @@
       var nameIn = el("input", { type: "text", placeholder: "Display name", maxlength: "80" });
       var protoIn = el("select", null, ["openai", "anthropic", "gemini"].map(function (p) { return el("option", { value: p, text: p }); }));
       var baseIn = el("input", { type: "url", placeholder: "https://api.example.com/v1", spellcheck: "false" });
-      var docsIn = el("input", { type: "url", placeholder: "https://docs.example.com (optional)", spellcheck: "false" });
-      var tosUrlIn = el("input", { type: "url", placeholder: "https://example.com/terms (optional)", spellcheck: "false" });
-      var tosIn = el("select", null, ["allowed", "caution", "forbidden"].map(function (t) { return el("option", { value: t, text: t, selected: t === "caution" ? "selected" : null }); }));
       var noteIn = el("input", { type: "text", placeholder: "Free tier note (optional)", maxlength: "500" });
       var enabledCb = checkWrap("Enabled", true);
       var nextBtn = el("button", { class: "btn primary", type: "submit", text: "Create channel & continue →" });
@@ -891,7 +886,6 @@
           try {
             var body = {
               id: idIn.value.trim(), name: nameIn.value.trim(), protocol: protoIn.value, base_url: baseIn.value.trim(),
-              docs_url: docsIn.value.trim(), tos_url: tosUrlIn.value.trim(), tos_status: tosIn.value,
               free_tier_note: noteIn.value.trim(), enabled: enabledCb.input.checked
             };
             var res = await api("/api/admin/providers", { method: "POST", body: body });
@@ -907,9 +901,6 @@
           fieldWrap("Name", nameIn),
           fieldWrap("Protocol", protoIn),
           fieldWrap("API Base URL (HTTPS)", baseIn),
-          fieldWrap("Docs URL", docsIn),
-          fieldWrap("ToS URL", tosUrlIn),
-          fieldWrap("ToS status", tosIn),
           fieldWrap("Free tier note", noteIn)
         ),
         el("div", { class: "row", style: "margin-top:12px;align-items:center" },
@@ -949,7 +940,7 @@
           addBtn
         ),
         el("div", { class: "row", style: "margin-top:12px;align-items:center" },
-          el("span", { class: "muted", style: "font-size:12px;flex:1", text: prov.tos_status === "forbidden" ? "This channel is marked ToS forbidden — upstream API keys will be rejected." : "The key is stored encrypted and used by the upstream API key pool for this channel." }),
+          el("span", { class: "muted", style: "font-size:12px;flex:1", text: "The key is stored encrypted and used by the upstream API key pool for this channel." }),
           backBtn, skipBtn
         )
       );
@@ -1071,7 +1062,7 @@
   function renderAdminChannels(main) {
     var editing = state.adminEdit.provider;
     var st = state.admin.stats;
-    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "渠道管理 Channels" }), el("span", { class: "hint", text: "Upstream providers: protocol, base URL, ToS status and upstream API keys" })));
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "渠道管理 Channels" }), el("span", { class: "hint", text: "Upstream providers: protocol, base URL and upstream API keys" })));
     if (st) {
       main.appendChild(el("div", { class: "grid stats" },
         stat("Providers", st.enabled_providers + " / " + st.providers, "enabled / total"),
@@ -1088,11 +1079,6 @@
       return el("option", { value: p, text: p, selected: editing && editing.protocol === p ? "selected" : null });
     }));
     var baseIn = el("input", { type: "url", placeholder: "https://api.example.com/v1", spellcheck: "false", value: editing ? editing.base_url : "" });
-    var docsIn = el("input", { type: "url", placeholder: "https://docs.example.com", spellcheck: "false", value: editing ? (editing.docs_url || "") : "" });
-    var tosUrlIn = el("input", { type: "url", placeholder: "https://example.com/terms", spellcheck: "false", value: editing ? (editing.tos_url || "") : "" });
-    var tosIn = el("select", null, ["allowed", "caution", "forbidden"].map(function (t) {
-      return el("option", { value: t, text: t, selected: editing && editing.tos_status === t ? "selected" : null });
-    }));
     var noteIn = el("input", { type: "text", placeholder: "Free tier note", maxlength: "500", value: editing ? (editing.free_tier_note || "") : "" });
     var enabledCb = checkWrap("Enabled", editing ? editing.enabled : true);
     var saveBtn = el("button", { class: "btn primary", type: "submit", text: editing ? "Save changes" : "Add provider" });
@@ -1105,7 +1091,6 @@
         try {
           var body = {
             name: nameIn.value.trim(), protocol: protoIn.value, base_url: baseIn.value.trim(),
-            docs_url: docsIn.value.trim(), tos_url: tosUrlIn.value.trim(), tos_status: tosIn.value,
             free_tier_note: noteIn.value.trim(), enabled: enabledCb.input.checked
           };
           if (editing) {
@@ -1127,9 +1112,6 @@
         fieldWrap("Name", nameIn),
         fieldWrap("Protocol", protoIn),
         fieldWrap("Base URL (HTTPS)", baseIn),
-        fieldWrap("Docs URL", docsIn),
-        fieldWrap("ToS URL", tosUrlIn),
-        fieldWrap("ToS status", tosIn),
         fieldWrap("Free tier note", noteIn)
       ),
       el("div", { class: "row", style: "margin-top:12px;align-items:center" },
@@ -1146,7 +1128,6 @@
     ));
 
     var rows = state.admin.providers.map(function (p) {
-      var tosKind = p.tos_status === "allowed" ? "ok" : (p.tos_status === "caution" ? "warn" : "bad");
       var editBtn = el("button", { class: "btn small", text: "Edit", onclick: function () { state.adminEdit.provider = p; state.section = "admin-channels"; renderShell(); } });
       var modelsBtn = el("button", { class: "btn small", text: "Models (" + p.model_count + ")", onclick: function () { state.adminModelFilter = p.id; state.section = "admin-models"; renderShell(); } });
       var keysBtn = p.id === "custom" ? null : el("button", {
@@ -1173,7 +1154,6 @@
         el("td", null, el("div", null, p.name, " ", p.id === "custom" ? badge("placeholder", "warn") : null), el("div", { class: "muted mono", style: "font-size:11px", text: p.id })),
         el("td", { class: "mono", text: p.protocol }),
         el("td", { class: "mono", style: "font-size:11px;word-break:break-all;max-width:260px", text: p.base_url }),
-        el("td", null, badge(p.tos_status, tosKind)),
         el("td", null, p.enabled ? badge("enabled", "ok") : badge("disabled", "warn")),
         el("td", { class: "mono", text: String(p.model_count) }),
         el("td", null, keysCell),
@@ -1183,7 +1163,7 @@
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Providers (" + state.admin.providers.length + ")" }),
       el("div", { class: "table-wrap" }, el("table", null,
-        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "Protocol" }), el("th", { text: "Base URL" }), el("th", { text: "ToS" }), el("th", { text: "Status" }), el("th", { text: "Models" }), el("th", { text: "Upstream keys" }), el("th", null))),
+        el("thead", null, el("tr", null, el("th", { text: "Provider" }), el("th", { text: "Protocol" }), el("th", { text: "Base URL" }), el("th", { text: "Status" }), el("th", { text: "Models" }), el("th", { text: "Upstream keys" }), el("th", null))),
         el("tbody", null, rows)
       ))
     ));
@@ -1210,7 +1190,7 @@
   function renderAdminUpstreamAPIKeys(main) {
     var provs = state.admin.providers.filter(function (p) { return p.id !== "custom"; });
     var provSel = el("select", null, provs.map(function (p) {
-      return el("option", { value: p.id, text: p.name + " (" + p.id + ")" + (p.tos_status === "forbidden" ? " — forbidden" : ""), selected: state.adminKeys.providerId === p.id ? "selected" : null });
+      return el("option", { value: p.id, text: p.name + " (" + p.id + ")", selected: state.adminKeys.providerId === p.id ? "selected" : null });
     }));
     provSel.value = state.adminKeys.providerId && provs.some(function (p) { return p.id === state.adminKeys.providerId; }) ? state.adminKeys.providerId : (provs[0] ? provs[0].id : "");
     state.adminKeys.providerId = provSel.value;
@@ -1304,7 +1284,7 @@
 
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "上游 API Keys（Upstream API keys）" }),
-      el("p", { class: "muted", style: "margin:0 0 12px;font-size:12px", text: "Shared upstream API keys used by platform-servable models (free at zero price, otherwise billed to the user's wallet). Rotated least-recently-used; per-key and per-user platform quotas apply. Providers marked ToS forbidden reject pool keys." }),
+      el("p", { class: "muted", style: "margin:0 0 12px;font-size:12px", text: "Shared upstream API keys used by platform-servable models (free at zero price, otherwise billed to the user's wallet). Rotated least-recently-used; per-key and per-user platform quotas apply." }),
       form,
       listWrap
     ));
