@@ -12,8 +12,8 @@ import (
 
 // TestPlatformServableDecoupled verifies that platform-pool eligibility is
 // decoupled from is_free: a paid third-party model (is_free=false) on a
-// channel with a platform key is listed on /v1/models and /api/square, routes
-// through the platform key pool and settles against the user's wallet, while
+// channel with a upstream API key is listed on /v1/models and /api/square, routes
+// through the upstream API key pool and settles against the user's wallet, while
 // disabling the model (or its channel) removes it from listing and routing.
 func TestPlatformServableDecoupled(t *testing.T) {
 	e := setup(t)
@@ -34,7 +34,7 @@ func TestPlatformServableDecoupled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A third-party channel with its own platform key and a PAID model.
+	// A third-party channel with its own upstream API key and a PAID model.
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/providers", map[string]any{
 		"id": "relayco", "name": "Relay Co", "protocol": "openai",
 		"base_url": e.mock.URL + "/custom/v1", "tos_status": "allowed",
@@ -46,16 +46,16 @@ func TestPlatformServableDecoupled(t *testing.T) {
 		"api_key": customKey, "label": "relay-pool",
 	}, csrfHeader)
 	if status != http.StatusCreated {
-		t.Fatalf("create platform key: %d %s", status, body)
+		t.Fatalf("create upstream API key: %d %s", status, body)
 	}
 	if err := e.gw.RefreshEgressAllowlist(ctx); err != nil {
 		t.Fatal(err)
 	}
 
-	// Paid model: is_free=false, priced in/out, on a channel with a platform key.
+	// Paid model: is_free=false, priced in/out, on a channel with a upstream API key.
 	// It carries a public id so it is published on the model square.
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/models", map[string]any{
-		"provider_id": "relayco", "model_key": "mock-model", "public_id": "relay-paid", "display_name": "Relay Paid",
+		"provider_id": "relayco", "model_id": "mock-model", "public_id": "relay-paid", "display_name": "Relay Paid",
 		"is_free": false, "priority": 5,
 		"price_input_micro": 2_000_000, "price_output_micro": 4_000_000,
 		"capabilities": map[string]any{"chat": true},
@@ -70,7 +70,7 @@ func TestPlatformServableDecoupled(t *testing.T) {
 	}
 	// A disabled model on the same channel is not exposed by the platform pool.
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/models", map[string]any{
-		"provider_id": "relayco", "model_key": "mock-model-mini", "display_name": "Relay Hidden",
+		"provider_id": "relayco", "model_id": "mock-model-mini", "display_name": "Relay Hidden",
 		"is_free": true, "priority": 6, "enabled": false,
 	}, csrfHeader)
 	if status != http.StatusCreated {
@@ -119,7 +119,7 @@ func TestPlatformServableDecoupled(t *testing.T) {
 		t.Fatalf("square missing paid platform model: %s", body)
 	}
 	if strings.Contains(string(body), "relayco/") || strings.Contains(string(body), "mock-model") {
-		t.Fatalf("square must not expose upstream provider/model keys: %s", body)
+		t.Fatalf("square must not expose upstream provider/model IDs: %s", body)
 	}
 	if strings.Contains(string(body), "relay-paid-mini") || strings.Contains(string(body), "mock-model-mini") {
 		t.Fatalf("square should hide the disabled model: %s", body)

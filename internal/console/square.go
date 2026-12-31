@@ -13,7 +13,7 @@ import (
 // squareModel is one entry on the user-facing model square. It exposes only
 // what callers need to pick and call a model: the callable name, display
 // name, group, effective prices and discount, and the balance state. Upstream
-// routing details (channel, upstream model key, qualified id) are never
+// routing details (channel, upstream model ID, qualified id) are never
 // included.
 type squareModel struct {
 	ID          int64         `json:"id"`
@@ -104,7 +104,7 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		// The model square only publishes models with a caller-facing public
-		// id: upstream provider/model keys never appear on the square.
+		// id: upstream provider/model IDs never appear on the square.
 		if m.PublicID == "" {
 			continue
 		}

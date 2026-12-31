@@ -45,7 +45,7 @@ type Quota struct {
 type Model struct {
 	ID          int64  `json:"id"`
 	ProviderID  string `json:"provider_id"`
-	ModelKey    string `json:"model_key"`
+	ModelID     string `json:"model_id"`
 	DisplayName string `json:"display_name"`
 	// PublicID is the caller-facing alias (empty = none). Models sharing an
 	// alias are exposed once on /v1/models and tried in priority order, so a
@@ -77,12 +77,12 @@ type Model struct {
 	AdminLocked bool   `json:"admin_locked,omitempty"`
 }
 
-// QualifiedID returns the stable `provider/model_key` identifier used by the
+// QualifiedID returns the stable `provider/model_id` identifier used by the
 // public /v1/models endpoint.
-func (m Model) QualifiedID() string { return m.ProviderID + "/" + m.ModelKey }
+func (m Model) QualifiedID() string { return m.ProviderID + "/" + m.ModelID }
 
 // CallID returns the id callers pass as `model`: the public alias when one is
-// configured, otherwise the qualified `provider/model_key` id.
+// configured, otherwise the qualified `provider/model_id` id.
 func (m Model) CallID() string {
 	if m.PublicID != "" {
 		return m.PublicID

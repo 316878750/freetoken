@@ -16,7 +16,7 @@ import (
 
 // OpenAIAdapter handles every OpenAI-compatible provider (Groq, Cerebras,
 // OpenRouter, Mistral, NVIDIA NIM, GitHub Models, Hugging Face, SambaNova,
-// Z.ai, ...). Requests are forwarded as-is apart from the model key, so
+// Z.ai, ...). Requests are forwarded as-is apart from the model ID, so
 // provider-specific fields (tools, response_format, reasoning, ...) survive.
 type OpenAIAdapter struct{}
 
@@ -33,7 +33,7 @@ func (a *OpenAIAdapter) Chat(ctx context.Context, client *http.Client, req Reque
 		}
 		body[k] = val
 	}
-	body["model"] = req.Model.ModelKey
+	body["model"] = req.Model.ModelID
 	body["stream"] = req.Stream
 
 	raw, err := json.Marshal(body)

@@ -27,7 +27,7 @@ type WalletLedgerEntry struct {
 	Kind              string     `json:"kind"` // signup_bonus | recharge | adjust | consume | refund
 	AmountMicro       int64      `json:"amount_micro"`
 	BalanceAfterMicro int64      `json:"balance_after_micro"`
-	ModelID           *int64     `json:"model_id,omitempty"`
+	CatalogModelID    *int64     `json:"catalog_model_id,omitempty"`
 	RequestID         *uuid.UUID `json:"request_id,omitempty"`
 	Note              string     `json:"note,omitempty"`
 	CreatedBy         *int64     `json:"created_by,omitempty"`
@@ -209,7 +209,7 @@ func (s *Store) SettleWallet(ctx context.Context, requestID uuid.UUID, userID, a
 		if modelID <= 0 {
 			modelIDArg = nil
 		}
-		if _, err := tx.Exec(ctx, `insert into wallet_ledger (user_id, kind, amount_micro, balance_after_micro, model_id, request_id)
+		if _, err := tx.Exec(ctx, `insert into wallet_ledger (user_id, kind, amount_micro, balance_after_micro, catalog_model_id, request_id)
 			values ($1, 'consume', $2, $3, $4, $5)`, userID, -actualCostMicro, balance, modelIDArg, requestID); err != nil {
 			return err
 		}
@@ -284,7 +284,7 @@ func (s *Store) ListWalletLedger(ctx context.Context, userID int64, limit int) (
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `select id, user_id, kind, amount_micro, balance_after_micro, model_id, request_id, note, created_by, created_at
+	rows, err := s.pool.Query(ctx, `select id, user_id, kind, amount_micro, balance_after_micro, catalog_model_id, request_id, note, created_by, created_at
 		from wallet_ledger where user_id = $1 order by created_at desc, id desc limit $2`, userID, limit)
 	if err != nil {
 		return nil, err
@@ -293,7 +293,7 @@ func (s *Store) ListWalletLedger(ctx context.Context, userID int64, limit int) (
 	var out []WalletLedgerEntry
 	for rows.Next() {
 		var e WalletLedgerEntry
-		if err := rows.Scan(&e.ID, &e.UserID, &e.Kind, &e.AmountMicro, &e.BalanceAfterMicro, &e.ModelID, &e.RequestID, &e.Note, &e.CreatedBy, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.UserID, &e.Kind, &e.AmountMicro, &e.BalanceAfterMicro, &e.CatalogModelID, &e.RequestID, &e.Note, &e.CreatedBy, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

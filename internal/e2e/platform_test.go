@@ -12,7 +12,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// TestPlatformPool exercises the platform key pool: admin key CRUD, encryption
+// TestPlatformPool exercises the upstream API key pool: admin key CRUD, encryption
 // at rest, ToS gating, user routing through the pool (the only supplier),
 // invalid key handling and audit entries.
 func TestPlatformPool(t *testing.T) {
@@ -43,16 +43,16 @@ func TestPlatformPool(t *testing.T) {
 		t.Fatalf("register carol: %d %s", status, body)
 	}
 
-	// --- admin adds a platform key on groq -----------------------------------
+	// --- admin adds a upstream API key on groq -----------------------------------
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/providers/groq/keys", map[string]any{
 		"api_key": groqKey, "label": "groq-pool-1",
 	}, csrfHeader)
 	if status != http.StatusCreated {
-		t.Fatalf("create platform key: %d %s", status, body)
+		t.Fatalf("create upstream API key: %d %s", status, body)
 	}
 	keyView := decodeMap(t, body)["key"].(map[string]any)
 	if strings.Contains(string(body), groqKey) {
-		t.Fatalf("platform key response leaked the plaintext key: %s", body)
+		t.Fatalf("upstream API key response leaked the plaintext key: %s", body)
 	}
 	if keyView["key_hint"] != "••••3456" {
 		t.Fatalf("unexpected key hint: %v", keyView["key_hint"])
@@ -61,15 +61,15 @@ func TestPlatformPool(t *testing.T) {
 
 	// Ciphertext is sealed with the platform subkey and never contains plaintext.
 	var ciphertext, nonce []byte
-	if err := e.pool.QueryRow(ctx, `select key_ciphertext, key_nonce from platform_keys where id = $1`, keyID).Scan(&ciphertext, &nonce); err != nil {
-		t.Fatalf("load platform key row: %v", err)
+	if err := e.pool.QueryRow(ctx, `select key_ciphertext, key_nonce from upstream_api_keys where id = $1`, keyID).Scan(&ciphertext, &nonce); err != nil {
+		t.Fatalf("load upstream API key row: %v", err)
 	}
 	if bytes.Contains(ciphertext, []byte(groqKey)) {
-		t.Fatal("platform key ciphertext contains plaintext")
+		t.Fatal("upstream API key ciphertext contains plaintext")
 	}
-	plain, err := e.v.DecryptPlatformKey(keyID, "groq", nonce, ciphertext)
+	plain, err := e.v.DecryptUpstreamAPIKey(keyID, "groq", nonce, ciphertext)
 	if err != nil || plain != groqKey {
-		t.Fatalf("platform key decrypt roundtrip failed: %q %v", plain, err)
+		t.Fatalf("upstream API key decrypt roundtrip failed: %q %v", plain, err)
 	}
 
 	// Duplicate fingerprint for the same provider conflicts.
@@ -77,7 +77,7 @@ func TestPlatformPool(t *testing.T) {
 		"api_key": groqKey,
 	}, csrfHeader)
 	if status != http.StatusConflict {
-		t.Fatalf("duplicate platform key: expected 409, got %d %s", status, body)
+		t.Fatalf("duplicate upstream API key: expected 409, got %d %s", status, body)
 	}
 
 	// Unknown provider.
@@ -88,7 +88,7 @@ func TestPlatformPool(t *testing.T) {
 		t.Fatalf("unknown provider key: expected 404, got %d", status)
 	}
 
-	// --- ToS forbidden providers reject platform keys -------------------------
+	// --- ToS forbidden providers reject upstream API keys -------------------------
 	status, body = e.do(http.MethodPatch, e.console.URL+"/api/admin/providers/cerebras", map[string]any{
 		"tos_status": "forbidden",
 	}, csrfHeader)
@@ -111,7 +111,7 @@ func TestPlatformPool(t *testing.T) {
 	// --- test endpoint probes the upstream ------------------------------------
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/keys/"+keyID+"/test", map[string]any{}, csrfHeader)
 	if status != http.StatusOK || !strings.Contains(string(body), `"status":"ok"`) {
-		t.Fatalf("test platform key: %d %s", status, body)
+		t.Fatalf("test upstream API key: %d %s", status, body)
 	}
 
 	// --- carol sees pooled models and routes through the platform -------------
@@ -176,12 +176,12 @@ func TestPlatformPool(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(string(body), "Hello from openrouter") {
 		t.Fatalf("openrouter failover chat: %d %s", status, body)
 	}
-	badKey, err := e.st.GetPlatformKey(ctx, mustUUID(t, badKeyID))
+	badKey, err := e.st.GetUpstreamAPIKey(ctx, mustUUID(t, badKeyID))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if badKey.Status != "invalid" {
-		t.Fatalf("bad platform key status = %q, want invalid", badKey.Status)
+		t.Fatalf("bad upstream API key status = %q, want invalid", badKey.Status)
 	}
 
 	// --- admin key list, summary, update, revoke --------------------------------
@@ -189,26 +189,26 @@ func TestPlatformPool(t *testing.T) {
 		"label": "broken relay",
 	}, csrfHeader)
 	if status != http.StatusOK {
-		t.Fatalf("update platform key label: %d %s", status, body)
+		t.Fatalf("update upstream API key label: %d %s", status, body)
 	}
 
 	status, body = e.do(http.MethodGet, e.console.URL+"/api/admin/providers/openrouter/keys", nil, nil)
 	if status != http.StatusOK {
-		t.Fatalf("list platform keys: %d %s", status, body)
+		t.Fatalf("list upstream API keys: %d %s", status, body)
 	}
 	keys := decodeMap(t, body)["keys"].([]any)
 	if len(keys) != 2 {
-		t.Fatalf("openrouter platform keys = %d, want 2", len(keys))
+		t.Fatalf("openrouter upstream API keys = %d, want 2", len(keys))
 	}
 
 	status, body = e.do(http.MethodGet, e.console.URL+"/api/admin/providers", nil, nil)
-	if status != http.StatusOK || !strings.Contains(string(body), `"platform_keys"`) {
-		t.Fatalf("provider list missing platform_keys summary: %d %s", status, body)
+	if status != http.StatusOK || !strings.Contains(string(body), `"upstream_api_keys"`) {
+		t.Fatalf("provider list missing upstream_api_keys summary: %d %s", status, body)
 	}
 
 	status, _ = e.do(http.MethodDelete, e.console.URL+"/api/admin/keys/"+keyID, nil, csrfHeader)
 	if status != http.StatusNoContent {
-		t.Fatalf("revoke platform key: %d", status)
+		t.Fatalf("revoke upstream API key: %d", status)
 	}
 	status, body = carol.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
 		"model": "groq/llama-3.3-70b-versatile", "messages": []map[string]any{{"role": "user", "content": "hi"}},

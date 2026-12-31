@@ -63,20 +63,20 @@ type APIToken struct {
 
 // UsageEvent is one completed or failed upstream attempt.
 type UsageEvent struct {
-	ID            int64      `json:"id"`
-	UserID        int64      `json:"-"`
-	APITokenID    *uuid.UUID `json:"api_token_id,omitempty"`
-	PlatformKeyID *uuid.UUID `json:"-"`
-	ProviderID    string     `json:"provider_id"`
-	ModelKey      string     `json:"model_key"`
-	RequestID     uuid.UUID  `json:"request_id"`
-	InputTokens   int        `json:"input_tokens"`
-	OutputTokens  int        `json:"output_tokens"`
-	LatencyMS     int        `json:"latency_ms"`
-	Status        string     `json:"status"`
-	ErrorCode     string     `json:"error_code,omitempty"`
+	ID               int64      `json:"id"`
+	UserID           int64      `json:"-"`
+	APITokenID       *uuid.UUID `json:"api_token_id,omitempty"`
+	UpstreamAPIKeyID *uuid.UUID `json:"-"`
+	ProviderID       string     `json:"provider_id"`
+	ModelID          string     `json:"model_id"`
+	RequestID        uuid.UUID  `json:"request_id"`
+	InputTokens      int        `json:"input_tokens"`
+	OutputTokens     int        `json:"output_tokens"`
+	LatencyMS        int        `json:"latency_ms"`
+	Status           string     `json:"status"`
+	ErrorCode        string     `json:"error_code,omitempty"`
 	// Billing snapshot (free models have all prices and cost at zero).
-	ModelID          *int64 `json:"-"`
+	CatalogModelID   *int64 `json:"-"`
 	CostMicro        int64  `json:"cost_micro,omitempty"`
 	DiscountBps      int    `json:"discount_bps,omitempty"`
 	InputPriceMicro  int64  `json:"input_price_micro,omitempty"`
@@ -249,13 +249,13 @@ func (s *Store) UpdateProvider(ctx context.Context, p catalog.Provider) (catalog
 	return scanProvider(row)
 }
 
-const modelSelect = `select m.id, m.provider_id, m.model_key, m.public_id, m.display_name, m.capabilities, coalesce(m.context_window, 0), m.is_free, m.quota, m.quirks, m.priority, m.enabled, m.group_id, m.price_input_micro, m.price_output_micro, m.price_cache_read_micro, m.price_cache_write_micro, m.discount_bps, m.origin, m.admin_locked
+const modelSelect = `select m.id, m.provider_id, m.model_id, m.public_id, m.display_name, m.capabilities, coalesce(m.context_window, 0), m.is_free, m.quota, m.quirks, m.priority, m.enabled, m.group_id, m.price_input_micro, m.price_output_micro, m.price_cache_read_micro, m.price_cache_write_micro, m.discount_bps, m.origin, m.admin_locked
 	from models m join providers p on p.id = m.provider_id`
 
 func scanModel(row pgx.Row) (catalog.Model, error) {
 	var m catalog.Model
 	var caps, quota, quirks []byte
-	err := row.Scan(&m.ID, &m.ProviderID, &m.ModelKey, &m.PublicID, &m.DisplayName, &caps, &m.ContextWindow, &m.IsFree, &quota, &quirks, &m.Priority, &m.Enabled, &m.GroupID, &m.PriceInputMicro, &m.PriceOutputMicro, &m.PriceCacheReadMicro, &m.PriceCacheWriteMicro, &m.DiscountBps, &m.Origin, &m.AdminLocked)
+	err := row.Scan(&m.ID, &m.ProviderID, &m.ModelID, &m.PublicID, &m.DisplayName, &caps, &m.ContextWindow, &m.IsFree, &quota, &quirks, &m.Priority, &m.Enabled, &m.GroupID, &m.PriceInputMicro, &m.PriceOutputMicro, &m.PriceCacheReadMicro, &m.PriceCacheWriteMicro, &m.DiscountBps, &m.Origin, &m.AdminLocked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Model{}, ErrNotFound
 	}
@@ -276,7 +276,7 @@ func scanModel(row pgx.Row) (catalog.Model, error) {
 
 // ListModels returns every enabled model whose provider is enabled.
 func (s *Store) ListModels(ctx context.Context) ([]catalog.Model, error) {
-	rows, err := s.pool.Query(ctx, modelSelect+` where m.enabled and p.enabled order by m.priority asc, m.provider_id asc, m.model_key asc`)
+	rows, err := s.pool.Query(ctx, modelSelect+` where m.enabled and p.enabled order by m.priority asc, m.provider_id asc, m.model_id asc`)
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +295,7 @@ func (s *Store) ListModels(ctx context.Context) ([]catalog.Model, error) {
 // ListAllModels returns every model including disabled ones and models of
 // disabled providers (admin view).
 func (s *Store) ListAllModels(ctx context.Context) ([]catalog.Model, error) {
-	rows, err := s.pool.Query(ctx, modelSelect+` order by m.provider_id asc, m.priority asc, m.model_key asc`)
+	rows, err := s.pool.Query(ctx, modelSelect+` order by m.provider_id asc, m.priority asc, m.model_id asc`)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +314,7 @@ func (s *Store) ListAllModels(ctx context.Context) ([]catalog.Model, error) {
 // ListModelsByProvider returns every model of one provider including disabled
 // ones (admin view).
 func (s *Store) ListModelsByProvider(ctx context.Context, providerID string) ([]catalog.Model, error) {
-	rows, err := s.pool.Query(ctx, modelSelect+` where m.provider_id = $1 order by m.priority asc, m.model_key asc`, providerID)
+	rows, err := s.pool.Query(ctx, modelSelect+` where m.provider_id = $1 order by m.priority asc, m.model_id asc`, providerID)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +332,7 @@ func (s *Store) ListModelsByProvider(ctx context.Context, providerID string) ([]
 
 // GetModel returns one enabled model by provider and key.
 func (s *Store) GetModel(ctx context.Context, providerID, modelKey string) (catalog.Model, error) {
-	return scanModel(s.pool.QueryRow(ctx, modelSelect+` where m.provider_id = $1 and m.model_key = $2 and m.enabled and p.enabled`, providerID, modelKey))
+	return scanModel(s.pool.QueryRow(ctx, modelSelect+` where m.provider_id = $1 and m.model_id = $2 and m.enabled and p.enabled`, providerID, modelKey))
 }
 
 // GetModelByID returns one model regardless of enabled flags (admin view).
@@ -382,10 +382,10 @@ func (s *Store) CreateModel(ctx context.Context, m catalog.Model) (catalog.Model
 		return catalog.Model{}, err
 	}
 	var id int64
-	err = s.pool.QueryRow(ctx, `insert into models (provider_id, model_key, public_id, display_name, capabilities, context_window, is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked)
+	err = s.pool.QueryRow(ctx, `insert into models (provider_id, model_id, public_id, display_name, capabilities, context_window, is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked)
 		values ($1, $2, $3, $4, $5::jsonb, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12, $13, $14, $15, $16, $17, 'admin', true)
 		returning id`,
-		m.ProviderID, m.ModelKey, m.PublicID, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps).Scan(&id)
+		m.ProviderID, m.ModelID, m.PublicID, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps).Scan(&id)
 	if isUniqueViolation(err) {
 		return catalog.Model{}, ErrConflict
 	}
@@ -399,7 +399,7 @@ func (s *Store) CreateModel(ctx context.Context, m catalog.Model) (catalog.Model
 }
 
 // UpdateModel updates an administrator-editable model and locks it so the boot
-// seed stops overwriting it. Provider and model_key are immutable.
+// seed stops overwriting it. Provider and model_id are immutable.
 func (s *Store) UpdateModel(ctx context.Context, m catalog.Model) (catalog.Model, error) {
 	if m.DiscountBps <= 0 || m.DiscountBps > 10000 {
 		m.DiscountBps = 10000
@@ -427,20 +427,20 @@ func (s *Store) UpdateModel(ctx context.Context, m catalog.Model) (catalog.Model
 			price_cache_read_micro = $14, price_cache_write_micro = $15, discount_bps = $16,
 			admin_locked = true
 		where id = $1
-		returning id, provider_id, model_key, public_id, display_name, capabilities, coalesce(context_window, 0), is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked`,
+		returning id, provider_id, model_id, public_id, display_name, capabilities, coalesce(context_window, 0), is_free, quota, quirks, priority, enabled, group_id, price_input_micro, price_output_micro, price_cache_read_micro, price_cache_write_micro, discount_bps, origin, admin_locked`,
 		m.ID, m.PublicID, m.DisplayName, caps, m.ContextWindow, m.IsFree, quota, quirks, m.Priority, m.Enabled, m.GroupID, m.PriceInputMicro, m.PriceOutputMicro, m.PriceCacheReadMicro, m.PriceCacheWriteMicro, m.DiscountBps)
 	out, err := scanModel(row)
 	if err != nil {
 		return catalog.Model{}, err
 	}
 	out.ProviderID = m.ProviderID
-	out.ModelKey = m.ModelKey
+	out.ModelID = m.ModelID
 	return out, nil
 }
 
-// FindModelsByKey returns enabled models matching model_key across providers.
+// FindModelsByKey returns enabled models matching model_id across providers.
 func (s *Store) FindModelsByKey(ctx context.Context, modelKey string) ([]catalog.Model, error) {
-	rows, err := s.pool.Query(ctx, modelSelect+` where m.model_key = $1 and m.enabled and p.enabled order by m.priority asc, m.provider_id asc`, modelKey)
+	rows, err := s.pool.Query(ctx, modelSelect+` where m.model_id = $1 and m.enabled and p.enabled order by m.priority asc, m.provider_id asc`, modelKey)
 	if err != nil {
 		return nil, err
 	}
@@ -539,19 +539,19 @@ func (s *Store) TouchToken(ctx context.Context, id uuid.UUID) error {
 
 // InsertUsageEvent appends one usage record.
 func (s *Store) InsertUsageEvent(ctx context.Context, e UsageEvent) error {
-	_, err := s.pool.Exec(ctx, `insert into usage_events (user_id, api_token_id, platform_key_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, error_code, model_id, cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_tokens, cache_write_tokens, cache_read_price_micro, cache_write_price_micro)
+	_, err := s.pool.Exec(ctx, `insert into usage_events (user_id, api_token_id, upstream_api_key_id, provider_id, model_id, request_id, input_tokens, output_tokens, latency_ms, status, error_code, catalog_model_id, cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_tokens, cache_write_tokens, cache_read_price_micro, cache_write_price_micro)
 		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nullif($11, ''), $12, $13, $14, $15, $16, $17, $18, $19, $20)`,
-		e.UserID, e.APITokenID, e.PlatformKeyID, e.ProviderID, e.ModelKey, e.RequestID, e.InputTokens, e.OutputTokens, e.LatencyMS, e.Status, e.ErrorCode, e.ModelID, e.CostMicro, e.DiscountBps, e.InputPriceMicro, e.OutputPriceMicro, e.CacheReadTokens, e.CacheWriteTokens, e.CacheReadPriceMicro, e.CacheWritePriceMicro)
+		e.UserID, e.APITokenID, e.UpstreamAPIKeyID, e.ProviderID, e.ModelID, e.RequestID, e.InputTokens, e.OutputTokens, e.LatencyMS, e.Status, e.ErrorCode, e.CatalogModelID, e.CostMicro, e.DiscountBps, e.InputPriceMicro, e.OutputPriceMicro, e.CacheReadTokens, e.CacheWriteTokens, e.CacheReadPriceMicro, e.CacheWritePriceMicro)
 	return err
 }
 
-// ListUsageEvents returns recent usage events for a user. The platform key id
+// ListUsageEvents returns recent usage events for a user. The upstream API key id
 // is intentionally not returned to end users.
 func (s *Store) ListUsageEvents(ctx context.Context, userID int64, since time.Time, limit int) ([]UsageEvent, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.pool.Query(ctx, `select id, user_id, api_token_id, provider_id, model_key, request_id, input_tokens, output_tokens, latency_ms, status, coalesce(error_code, ''), model_id, cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_tokens, cache_write_tokens, cache_read_price_micro, cache_write_price_micro, created_at
+	rows, err := s.pool.Query(ctx, `select id, user_id, api_token_id, provider_id, model_id, request_id, input_tokens, output_tokens, latency_ms, status, coalesce(error_code, ''), catalog_model_id, cost_micro, discount_bps, input_price_micro, output_price_micro, cache_read_tokens, cache_write_tokens, cache_read_price_micro, cache_write_price_micro, created_at
 		from usage_events where user_id = $1 and created_at >= $2 order by created_at desc limit $3`, userID, since, limit)
 	if err != nil {
 		return nil, err
@@ -560,7 +560,7 @@ func (s *Store) ListUsageEvents(ctx context.Context, userID int64, since time.Ti
 	var out []UsageEvent
 	for rows.Next() {
 		var e UsageEvent
-		if err := rows.Scan(&e.ID, &e.UserID, &e.APITokenID, &e.ProviderID, &e.ModelKey, &e.RequestID, &e.InputTokens, &e.OutputTokens, &e.LatencyMS, &e.Status, &e.ErrorCode, &e.ModelID, &e.CostMicro, &e.DiscountBps, &e.InputPriceMicro, &e.OutputPriceMicro, &e.CacheReadTokens, &e.CacheWriteTokens, &e.CacheReadPriceMicro, &e.CacheWritePriceMicro, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.UserID, &e.APITokenID, &e.ProviderID, &e.ModelID, &e.RequestID, &e.InputTokens, &e.OutputTokens, &e.LatencyMS, &e.Status, &e.ErrorCode, &e.CatalogModelID, &e.CostMicro, &e.DiscountBps, &e.InputPriceMicro, &e.OutputPriceMicro, &e.CacheReadTokens, &e.CacheWriteTokens, &e.CacheReadPriceMicro, &e.CacheWritePriceMicro, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

@@ -1,13 +1,13 @@
 // Package vault implements envelope encryption for upstream provider API
-// keys held by the platform key pool.
+// keys held by the upstream API key pool.
 //
 // Layout:
 //
 //	master key (KEK, from KMS/env, never persisted)
-//	  └─ platform key ciphertext (AES-256-GCM), AAD binds platform key id and provider
+//	  └─ upstream API key ciphertext (AES-256-GCM), AAD binds upstream API key id and provider
 //
 // The KEK is never written to the database. Losing the KEK makes every stored
-// platform key unrecoverable, so it must be backed up separately from the
+// upstream API key unrecoverable, so it must be backed up separately from the
 // database.
 package vault
 
@@ -57,25 +57,25 @@ func New(masterKey []byte) (*Vault, error) {
 	return &Vault{platformAEAD: platformAEAD, fpKey: fpKey}, nil
 }
 
-// EncryptPlatformKey encrypts a platform-held upstream API key. The AAD binds
-// the ciphertext to the platform key id and provider so it cannot be moved to
+// EncryptUpstreamAPIKey encrypts a platform-held upstream API key. The AAD binds
+// the ciphertext to the upstream API key id and provider so it cannot be moved to
 // another key or provider row.
-func (v *Vault) EncryptPlatformKey(keyID, providerID, plaintext string) (nonce, ciphertext []byte, err error) {
+func (v *Vault) EncryptUpstreamAPIKey(keyID, providerID, plaintext string) (nonce, ciphertext []byte, err error) {
 	nonce = make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, nil, fmt.Errorf("vault: nonce: %w", err)
 	}
-	aad := platformKeyAAD(keyID, providerID)
+	aad := upstreamAPIKeyAAD(keyID, providerID)
 	ciphertext = v.platformAEAD.Seal(nil, nonce, []byte(plaintext), aad)
 	return nonce, ciphertext, nil
 }
 
-// DecryptPlatformKey reverses EncryptPlatformKey.
-func (v *Vault) DecryptPlatformKey(keyID, providerID string, nonce, ciphertext []byte) (string, error) {
+// DecryptUpstreamAPIKey reverses EncryptUpstreamAPIKey.
+func (v *Vault) DecryptUpstreamAPIKey(keyID, providerID string, nonce, ciphertext []byte) (string, error) {
 	if len(nonce) != nonceSize {
 		return "", ErrDecrypt
 	}
-	aad := platformKeyAAD(keyID, providerID)
+	aad := upstreamAPIKeyAAD(keyID, providerID)
 	plain, err := v.platformAEAD.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
 		return "", ErrDecrypt
@@ -109,6 +109,6 @@ func derive(master []byte, label string) []byte {
 	return m.Sum(nil)
 }
 
-func platformKeyAAD(keyID, providerID string) []byte {
+func upstreamAPIKeyAAD(keyID, providerID string) []byte {
 	return []byte("platform|" + keyID + "|" + providerID)
 }

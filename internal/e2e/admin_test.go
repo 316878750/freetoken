@@ -105,7 +105,7 @@ func TestAdminCatalog(t *testing.T) {
 	}
 
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/models", map[string]any{
-		"provider_id": "mockrelay", "model_key": "mock-model", "display_name": "Mock Model",
+		"provider_id": "mockrelay", "model_id": "mock-model", "display_name": "Mock Model",
 		"capabilities":   map[string]any{"chat": true, "tools": true},
 		"context_window": 32768, "is_free": true, "priority": 5,
 		"quota": map[string]any{"rpm": 30, "rpd": 1000},
@@ -120,17 +120,17 @@ func TestAdminCatalog(t *testing.T) {
 	}
 	// Duplicate model conflicts.
 	status, _ = e.do(http.MethodPost, e.console.URL+"/api/admin/models", map[string]any{
-		"provider_id": "mockrelay", "model_key": "mock-model",
+		"provider_id": "mockrelay", "model_id": "mock-model",
 	}, csrfHeader)
 	if status != http.StatusConflict {
 		t.Fatalf("duplicate model: expected 409, got %d", status)
 	}
-	// Invalid model key.
+	// Invalid model ID.
 	status, _ = e.do(http.MethodPost, e.console.URL+"/api/admin/models", map[string]any{
-		"provider_id": "mockrelay", "model_key": "bad key",
+		"provider_id": "mockrelay", "model_id": "bad key",
 	}, csrfHeader)
 	if status != http.StatusBadRequest {
-		t.Fatalf("invalid model key: expected 400, got %d", status)
+		t.Fatalf("invalid model ID: expected 400, got %d", status)
 	}
 
 	// --- discover models using a temporary key -----------------------------
@@ -147,7 +147,7 @@ func TestAdminCatalog(t *testing.T) {
 		"api_key": customKey, "label": "relay",
 	}, csrfHeader)
 	if status != http.StatusCreated {
-		t.Fatalf("admin add mockrelay platform key: %d %s", status, body)
+		t.Fatalf("admin add mockrelay upstream API key: %d %s", status, body)
 	}
 	status, body = bob.do(http.MethodPost, e.console.URL+"/api/tokens", map[string]any{"name": "bob"}, csrfHeader)
 	if status != http.StatusCreated {

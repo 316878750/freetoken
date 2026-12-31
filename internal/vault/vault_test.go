@@ -36,29 +36,29 @@ func TestFingerprintAndHint(t *testing.T) {
 	}
 }
 
-func TestPlatformKeyRoundTripAndAAD(t *testing.T) {
+func TestUpstreamAPIKeyRoundTripAndAAD(t *testing.T) {
 	v := newTestVault(t)
 	const secret = "platform-super-secret-key"
-	nonce, ct, err := v.EncryptPlatformKey("key-1", "groq", secret)
+	nonce, ct, err := v.EncryptUpstreamAPIKey("key-1", "groq", secret)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(ct, []byte(secret)) {
 		t.Fatal("ciphertext contains plaintext")
 	}
-	got, err := v.DecryptPlatformKey("key-1", "groq", nonce, ct)
+	got, err := v.DecryptUpstreamAPIKey("key-1", "groq", nonce, ct)
 	if err != nil || got != secret {
 		t.Fatalf("roundtrip failed: %q %v", got, err)
 	}
-	if _, err := v.DecryptPlatformKey("key-2", "groq", nonce, ct); err == nil {
+	if _, err := v.DecryptUpstreamAPIKey("key-2", "groq", nonce, ct); err == nil {
 		t.Fatal("expected failure for different key id")
 	}
-	if _, err := v.DecryptPlatformKey("key-1", "cerebras", nonce, ct); err == nil {
+	if _, err := v.DecryptUpstreamAPIKey("key-1", "cerebras", nonce, ct); err == nil {
 		t.Fatal("expected failure for different provider")
 	}
 	tampered := append([]byte(nil), ct...)
 	tampered[0] ^= 0xff
-	if _, err := v.DecryptPlatformKey("key-1", "groq", nonce, tampered); err == nil {
+	if _, err := v.DecryptUpstreamAPIKey("key-1", "groq", nonce, tampered); err == nil {
 		t.Fatal("expected failure for tampered ciphertext")
 	}
 }

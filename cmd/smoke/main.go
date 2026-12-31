@@ -1,11 +1,11 @@
 // Command smoke exercises the platform flow against a running freetoken
 // instance: it registers a throwaway account on the console API, mints a
-// platform token, lists the models exposed by the platform key pool, then
+// platform token, lists the models exposed by the upstream API key pool, then
 // sends one streaming chat completion per provider plus one "auto" request to
 // verify routing and fallback.
 //
 // The upstream keys are supplied by the platform administrator (channel
-// management -> platform keys); the smoke account never holds any upstream
+// management -> upstream API keys); the smoke account never holds any upstream
 // credential.
 //
 // Usage:
@@ -86,7 +86,7 @@ func main() {
 		fatalf("list models: %v", err)
 	}
 	if len(modelsByProvider) == 0 {
-		fatalf("the platform pool exposes no models; ask an administrator to add a platform key to a channel first")
+		fatalf("the platform pool exposes no models; ask an administrator to add a upstream API key to a channel first")
 	}
 
 	providers := orderedProviders(modelsByProvider)
@@ -229,7 +229,7 @@ func consoleJSON(ctx context.Context, client *http.Client, method, url string, p
 // ------------------------------------------------------------ data-plane calls
 
 // listModels returns one model id per provider from GET /v1/models. Only
-// providers backed by the platform key pool are listed by the server.
+// providers backed by the upstream API key pool are listed by the server.
 func listModels(client *http.Client, apiURL, token string) (map[string]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

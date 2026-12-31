@@ -44,12 +44,12 @@ func TestBillingPlatformModel(t *testing.T) {
 	if err := e.st.SetUserRole(ctx, admin.ID, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	// Admin adds a groq platform key and opens egress to the mock providers.
+	// Admin adds a groq upstream API key and opens egress to the mock providers.
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/providers/groq/keys", map[string]any{
 		"api_key": groqKey, "label": "groq-pool",
 	}, csrfHeader)
 	if status != http.StatusCreated {
-		t.Fatalf("create platform key: %d %s", status, body)
+		t.Fatalf("create upstream API key: %d %s", status, body)
 	}
 	if err := e.gw.RefreshEgressAllowlist(ctx); err != nil {
 		t.Fatal(err)
@@ -82,12 +82,12 @@ func TestBillingPlatformModel(t *testing.T) {
 	// The public id publishes the model on the model square under a clean name.
 	res, err := e.pool.Exec(ctx, `update models set price_input_micro = 2000000, price_output_micro = 4000000,
 		price_cache_read_micro = 500000, price_cache_write_micro = 0, public_id = 'llama-3.3-70b'
-		where provider_id = 'groq' and model_key = 'llama-3.3-70b-versatile'`)
+		where provider_id = 'groq' and model_id = 'llama-3.3-70b-versatile'`)
 	if err != nil || res.RowsAffected() != 1 {
 		t.Fatalf("set price: %v rows=%d", err, res.RowsAffected())
 	}
 	// A group discount on groq would need a group; set a model-level discount instead.
-	if _, err := e.pool.Exec(ctx, `update models set discount_bps = 8000 where provider_id = 'groq' and model_key = 'llama-3.3-70b-versatile'`); err != nil {
+	if _, err := e.pool.Exec(ctx, `update models set discount_bps = 8000 where provider_id = 'groq' and model_id = 'llama-3.3-70b-versatile'`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -106,8 +106,8 @@ func TestBillingPlatformModel(t *testing.T) {
 	if !strings.Contains(string(body), `"call_id":"llama-3.3-70b"`) || !strings.Contains(string(body), `"public_id":"llama-3.3-70b"`) {
 		t.Fatalf("square missing public model name: %s", body)
 	}
-	// Upstream routing details (provider, upstream model key) stay hidden.
-	for _, leak := range []string{"groq/llama-3.3-70b-versatile", `"provider_id"`, `"model_key"`, `"qualified_id"`, `"provider_name"`} {
+	// Upstream routing details (provider, upstream model ID) stay hidden.
+	for _, leak := range []string{"groq/llama-3.3-70b-versatile", `"provider_id"`, `"model_id"`, `"qualified_id"`, `"provider_name"`} {
 		if strings.Contains(string(body), leak) {
 			t.Fatalf("square leaks upstream detail %s: %s", leak, body)
 		}

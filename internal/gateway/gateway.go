@@ -1,6 +1,6 @@
 // Package gateway implements the data-plane brain: candidate resolution,
-// quota reservation, platform key decryption, upstream calls, fallback and
-// usage accounting. Every route is served by the platform key pool: callers
+// quota reservation, upstream API key decryption, upstream calls, fallback and
+// usage accounting. Every route is served by the upstream API key pool: callers
 // only hold a platform API token (ft_...).
 package gateway
 
@@ -35,11 +35,11 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
-// Candidate is one (provider, model, platform key) route option.
+// Candidate is one (provider, model, upstream API key) route option.
 type Candidate struct {
-	Provider    catalog.Provider
-	Model       catalog.Model
-	PlatformKey *store.PlatformKey
+	Provider       catalog.Provider
+	Model          catalog.Model
+	UpstreamAPIKey *store.UpstreamAPIKey
 	// Pricing is the resolved price for this candidate. Free models resolve to
 	// all-zero prices and never touch the wallet.
 	Pricing store.Pricing
@@ -48,21 +48,21 @@ type Candidate struct {
 // Attempt describes one tried candidate.
 type Attempt struct {
 	ProviderID string `json:"provider_id"`
-	ModelKey   string `json:"model_key"`
+	ModelID    string `json:"model_id"`
 	ErrorCode  string `json:"error_code,omitempty"`
 }
 
 // Outcome is a successful upstream call ready to be relayed to the client.
 type Outcome struct {
-	Response       *upstream.Response
-	Candidate      Candidate
-	RequestID      uuid.UUID
-	Started        time.Time
-	MinuteStart    time.Time
-	DayStart       time.Time
-	PromptEstimate int
-	Attempts       []Attempt
-	PlatformKeyID  *uuid.UUID
+	Response         *upstream.Response
+	Candidate        Candidate
+	RequestID        uuid.UUID
+	Started          time.Time
+	MinuteStart      time.Time
+	DayStart         time.Time
+	PromptEstimate   int
+	Attempts         []Attempt
+	UpstreamAPIKeyID *uuid.UUID
 	// Billing state.
 	Pricing     store.Pricing
 	HoldMicro   int64
@@ -95,7 +95,7 @@ func New(st *store.Store, v *vault.Vault, eg *egress.Guard, adapters upstream.Re
 	}
 }
 
-// Candidates resolves the requested model against the platform key pool.
+// Candidates resolves the requested model against the upstream API key pool.
 func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedModel string, chat upstream.ChatRequest) ([]Candidate, error) {
 	providers, err := g.store.ListProviders(ctx)
 	if err != nil {
@@ -110,9 +110,9 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 	for _, p := range providers {
 		providerByID[p.ID] = p
 	}
-	// Platform key pool: candidate keys per provider, only when the user's
+	// Upstream API key pool: candidate keys per provider, only when the user's
 	// plan allows platform usage.
-	platformKeys := make(map[string][]store.PlatformKey)
+	upstreamAPIKeys := make(map[string][]store.UpstreamAPIKey)
 	platformAllowed := plans.For(user.Plan).PlatformAllowed()
 	if platformAllowed {
 		providerIDs, err := g.store.ListPlatformProviderIDs(ctx)
@@ -120,12 +120,12 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 			return nil, err
 		}
 		for _, pid := range providerIDs {
-			keys, err := g.store.ListUsablePlatformKeys(ctx, pid)
+			keys, err := g.store.ListUsableUpstreamAPIKeys(ctx, pid)
 			if err != nil {
 				return nil, err
 			}
 			if len(keys) > 0 {
-				platformKeys[pid] = keys
+				upstreamAPIKeys[pid] = keys
 			}
 		}
 	}
@@ -145,23 +145,23 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 		if !supportsRequest(m, chat) {
 			continue
 		}
-		// Every candidate is a platform key. Free models cost nothing; priced
+		// Every candidate is a upstream API key. Free models cost nothing; priced
 		// models are held and settled against the user's wallet in
 		// Execute/Finish.
-		if platformAllowed && len(platformKeys[m.ProviderID]) > 0 {
+		if platformAllowed && len(upstreamAPIKeys[m.ProviderID]) > 0 {
 			pricing, err := g.store.ResolvePricing(ctx, user.ID, m.ID)
 			if err != nil {
 				return nil, err
 			}
-			for i := range platformKeys[m.ProviderID] {
-				key := platformKeys[m.ProviderID][i]
-				out = append(out, Candidate{Provider: p, Model: m, PlatformKey: &key, Pricing: pricing})
+			for i := range upstreamAPIKeys[m.ProviderID] {
+				key := upstreamAPIKeys[m.ProviderID][i]
+				out = append(out, Candidate{Provider: p, Model: m, UpstreamAPIKey: &key, Pricing: pricing})
 			}
 		}
 	}
 	if len(out) == 0 {
 		return nil, &Error{Status: http.StatusBadRequest, Code: "no_candidates",
-			Message: "no platform key is available for the requested model; pick a model listed by GET /v1/models"}
+			Message: "no upstream API key is available for the requested model; pick a model listed by GET /v1/models"}
 	}
 	return out, nil
 }
@@ -169,12 +169,12 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 // resolveModels maps a requested model name to candidate models. Resolution
 // order:
 //  1. "auto" (or empty) → every enabled model, in catalog order (priority).
-//  2. exact `provider/model_key` → that single model (always works, even when
+//  2. exact `provider/model_id` → that single model (always works, even when
 //     the model also has a public alias).
 //  3. exact public alias (`models.public_id`) → every enabled model sharing
 //     the alias, in catalog order, so one public name falls back across
 //     channels.
-//  4. bare `model_key` → every enabled model with that upstream key.
+//  4. bare `model_id` → every enabled model with that upstream key.
 func resolveModels(requested string, models []catalog.Model) []catalog.Model {
 	req := strings.TrimSpace(requested)
 	if req == "" || strings.EqualFold(req, "auto") {
@@ -183,7 +183,7 @@ func resolveModels(requested string, models []catalog.Model) []catalog.Model {
 	if i := strings.IndexByte(req, '/'); i > 0 {
 		pid, key := req[:i], req[i+1:]
 		for _, m := range models {
-			if m.ProviderID == pid && m.ModelKey == key {
+			if m.ProviderID == pid && m.ModelID == key {
 				return []catalog.Model{m}
 			}
 		}
@@ -199,7 +199,7 @@ func resolveModels(requested string, models []catalog.Model) []catalog.Model {
 	}
 	var out []catalog.Model
 	for _, m := range models {
-		if m.ModelKey == req {
+		if m.ModelID == req {
 			out = append(out, m)
 		}
 	}
@@ -286,7 +286,7 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 		}
 
 		// The user's platform quota is consumed once per request, before the
-		// first platform key is tried.
+		// first upstream API key is tried.
 		if !userPlatformConsumed {
 			ok, err := g.store.ConsumeUserPlatformRequest(ctx, user.ID, "minute", minuteStart, limits.PlatformRPM)
 			if err != nil {
@@ -339,12 +339,12 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 
 		// Per-key upstream quota windows.
 		{
-			ok, err := g.store.ConsumePlatformRequest(ctx, cand.PlatformKey.ID, cand.Model.ModelKey, "minute", minuteStart, q.RPM)
+			ok, err := g.store.ConsumePlatformRequest(ctx, cand.UpstreamAPIKey.ID, cand.Model.ModelID, "minute", minuteStart, q.RPM)
 			if err != nil {
 				return nil, attempts, err
 			}
 			if ok {
-				ok, err = g.store.ConsumePlatformRequest(ctx, cand.PlatformKey.ID, cand.Model.ModelKey, "day", dayStart, q.RPD)
+				ok, err = g.store.ConsumePlatformRequest(ctx, cand.UpstreamAPIKey.ID, cand.Model.ModelID, "day", dayStart, q.RPD)
 				if err != nil {
 					return nil, attempts, err
 				}
@@ -354,7 +354,7 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 				continue
 			}
 			if q.TPM > 0 {
-				ok, err = g.store.ReservePlatformTokens(ctx, cand.PlatformKey.ID, cand.Model.ModelKey, "minute", minuteStart, q.TPM, reserve)
+				ok, err = g.store.ReservePlatformTokens(ctx, cand.UpstreamAPIKey.ID, cand.Model.ModelID, "minute", minuteStart, q.TPM, reserve)
 				if err != nil {
 					return nil, attempts, err
 				}
@@ -364,7 +364,7 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 				}
 			}
 			if q.TPD > 0 {
-				ok, err = g.store.ReservePlatformTokens(ctx, cand.PlatformKey.ID, cand.Model.ModelKey, "day", dayStart, q.TPD, reserve)
+				ok, err = g.store.ReservePlatformTokens(ctx, cand.UpstreamAPIKey.ID, cand.Model.ModelID, "day", dayStart, q.TPD, reserve)
 				if err != nil {
 					return nil, attempts, err
 				}
@@ -375,9 +375,9 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			}
 		}
 
-		apiKey, err := g.decryptPlatformKey(cand.PlatformKey)
+		apiKey, err := g.decryptUpstreamAPIKey(cand.UpstreamAPIKey)
 		if err != nil {
-			_ = g.store.UpdatePlatformKeyStatus(ctx, cand.PlatformKey.ID, "invalid", "decrypt_failed")
+			_ = g.store.UpdateUpstreamAPIKeyStatus(ctx, cand.UpstreamAPIKey.ID, "invalid", "decrypt_failed")
 			g.cooldown.Set(key, 10*time.Minute)
 			attempts = append(attempts, attemptOf(cand, "key_decrypt_failed"))
 			continue
@@ -420,13 +420,13 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			if errors.As(callErr, &he) {
 				switch {
 				case he.StatusCode == http.StatusUnauthorized || he.StatusCode == http.StatusForbidden:
-					_ = g.store.UpdatePlatformKeyStatus(ctx, cand.PlatformKey.ID, "invalid", fmt.Sprintf("http_%d", he.StatusCode))
+					_ = g.store.UpdateUpstreamAPIKeyStatus(ctx, cand.UpstreamAPIKey.ID, "invalid", fmt.Sprintf("http_%d", he.StatusCode))
 					g.cooldown.Set(key, 10*time.Minute)
 					g.recordFailure(user, token, cand, requestID, promptEst, latency, "invalid_key", fmt.Sprintf("http_%d", he.StatusCode))
 					attempts = append(attempts, attemptOf(cand, "invalid_key"))
 					continue
 				case he.StatusCode == http.StatusTooManyRequests:
-					_ = g.store.UpdatePlatformKeyStatus(ctx, cand.PlatformKey.ID, "rate_limited", "http_429")
+					_ = g.store.UpdateUpstreamAPIKeyStatus(ctx, cand.UpstreamAPIKey.ID, "rate_limited", "http_429")
 					g.cooldown.Set(key, 60*time.Second)
 					g.recordFailure(user, token, cand, requestID, promptEst, latency, "rate_limited", "http_429")
 					attempts = append(attempts, attemptOf(cand, "rate_limited"))
@@ -459,24 +459,24 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			continue
 		}
 
-		keyID := cand.PlatformKey.ID
-		platformKeyID := &keyID
+		keyID := cand.UpstreamAPIKey.ID
+		upstreamAPIKeyID := &keyID
 		bg, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = g.store.TouchPlatformKeyUsed(bg, keyID)
+		_ = g.store.TouchUpstreamAPIKeyUsed(bg, keyID)
 		cancel()
 
 		return &Outcome{
-			Response:       resp,
-			Candidate:      cand,
-			RequestID:      requestID,
-			Started:        started,
-			MinuteStart:    minuteStart,
-			DayStart:       dayStart,
-			PromptEstimate: promptEst,
-			Attempts:       attempts,
-			PlatformKeyID:  platformKeyID,
-			Pricing:        cand.Pricing,
-			WalletHeld:     walletHeld,
+			Response:         resp,
+			Candidate:        cand,
+			RequestID:        requestID,
+			Started:          started,
+			MinuteStart:      minuteStart,
+			DayStart:         dayStart,
+			PromptEstimate:   promptEst,
+			Attempts:         attempts,
+			UpstreamAPIKeyID: upstreamAPIKeyID,
+			Pricing:          cand.Pricing,
+			WalletHeld:       walletHeld,
 		}, attempts, nil
 	}
 
@@ -528,9 +528,9 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 	bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	modelKey := o.Candidate.Model.ModelKey
-	_ = g.store.AddPlatformOutputTokens(bg, *o.PlatformKeyID, modelKey, "minute", o.MinuteStart, usage.CompletionTokens)
-	_ = g.store.AddPlatformOutputTokens(bg, *o.PlatformKeyID, modelKey, "day", o.DayStart, usage.CompletionTokens)
+	modelKey := o.Candidate.Model.ModelID
+	_ = g.store.AddPlatformOutputTokens(bg, *o.UpstreamAPIKeyID, modelKey, "minute", o.MinuteStart, usage.CompletionTokens)
+	_ = g.store.AddPlatformOutputTokens(bg, *o.UpstreamAPIKeyID, modelKey, "day", o.DayStart, usage.CompletionTokens)
 	_ = g.store.AddUserPlatformOutputTokens(bg, user.ID, "minute", o.MinuteStart, usage.CompletionTokens)
 	_ = g.store.AddUserPlatformOutputTokens(bg, user.ID, "day", o.DayStart, usage.CompletionTokens)
 
@@ -568,16 +568,16 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 	_ = g.store.InsertUsageEvent(bg, store.UsageEvent{
 		UserID:               user.ID,
 		APITokenID:           &tokenID,
-		PlatformKeyID:        o.PlatformKeyID,
+		UpstreamAPIKeyID:     o.UpstreamAPIKeyID,
 		ProviderID:           o.Candidate.Provider.ID,
-		ModelKey:             modelKey,
+		ModelID:              modelKey,
 		RequestID:            o.RequestID,
 		InputTokens:          usage.PromptTokens,
 		OutputTokens:         usage.CompletionTokens,
 		LatencyMS:            int(g.now().Sub(o.Started).Milliseconds()),
 		Status:               status,
 		ErrorCode:            errCode,
-		ModelID:              modelIDPtr,
+		CatalogModelID:       modelIDPtr,
 		CostMicro:            costMicro,
 		DiscountBps:          discountBps,
 		InputPriceMicro:      inPrice,
@@ -593,36 +593,36 @@ func (g *Gateway) recordFailure(user store.User, token store.APIToken, cand Cand
 	bg, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	tokenID := token.ID
-	var platformKeyPtr *uuid.UUID
-	if cand.PlatformKey != nil {
-		id := cand.PlatformKey.ID
-		platformKeyPtr = &id
+	var upstreamAPIKeyPtr *uuid.UUID
+	if cand.UpstreamAPIKey != nil {
+		id := cand.UpstreamAPIKey.ID
+		upstreamAPIKeyPtr = &id
 	}
 	_ = g.store.InsertUsageEvent(bg, store.UsageEvent{
-		UserID:        user.ID,
-		APITokenID:    &tokenID,
-		PlatformKeyID: platformKeyPtr,
-		ProviderID:    cand.Provider.ID,
-		ModelKey:      cand.Model.ModelKey,
-		RequestID:     requestID,
-		InputTokens:   promptEst,
-		OutputTokens:  0,
-		LatencyMS:     latency,
-		Status:        status,
-		ErrorCode:     errCode,
+		UserID:           user.ID,
+		APITokenID:       &tokenID,
+		UpstreamAPIKeyID: upstreamAPIKeyPtr,
+		ProviderID:       cand.Provider.ID,
+		ModelID:          cand.Model.ModelID,
+		RequestID:        requestID,
+		InputTokens:      promptEst,
+		OutputTokens:     0,
+		LatencyMS:        latency,
+		Status:           status,
+		ErrorCode:        errCode,
 	})
 }
 
-// decryptPlatformKey decrypts a platform-held upstream key (KEK-derived
+// decryptUpstreamAPIKey decrypts a platform-held upstream key (KEK-derived
 // platform sub-key).
-func (g *Gateway) decryptPlatformKey(k *store.PlatformKey) (string, error) {
-	return g.vault.DecryptPlatformKey(k.ID.String(), k.ProviderID, k.KeyNonce, k.KeyCiphertext)
+func (g *Gateway) decryptUpstreamAPIKey(k *store.UpstreamAPIKey) (string, error) {
+	return g.vault.DecryptUpstreamAPIKey(k.ID.String(), k.ProviderID, k.KeyNonce, k.KeyCiphertext)
 }
 
-// TestPlatformKey probes the provider's /models endpoint with a platform key
+// TestUpstreamAPIKey probes the provider's /models endpoint with a upstream API key
 // and updates the key status.
-func (g *Gateway) TestPlatformKey(ctx context.Context, key store.PlatformKey) (string, string) {
-	apiKey, err := g.decryptPlatformKey(&key)
+func (g *Gateway) TestUpstreamAPIKey(ctx context.Context, key store.UpstreamAPIKey) (string, string) {
+	apiKey, err := g.decryptUpstreamAPIKey(&key)
 	if err != nil {
 		return key.Status, "decrypt_failed"
 	}
@@ -645,7 +645,7 @@ func (g *Gateway) TestPlatformKey(ctx context.Context, key store.PlatformKey) (s
 	}
 	resp, err := g.egress.Client().Do(req)
 	if err != nil {
-		_ = g.store.UpdatePlatformKeyStatus(ctx, key.ID, key.Status, "unreachable")
+		_ = g.store.UpdateUpstreamAPIKeyStatus(ctx, key.ID, key.Status, "unreachable")
 		return key.Status, "unreachable"
 	}
 	defer resp.Body.Close()
@@ -653,15 +653,15 @@ func (g *Gateway) TestPlatformKey(ctx context.Context, key store.PlatformKey) (s
 
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
-		_ = g.store.UpdatePlatformKeyStatus(ctx, key.ID, "ok", "")
+		_ = g.store.UpdateUpstreamAPIKeyStatus(ctx, key.ID, "ok", "")
 		return "ok", ""
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		detail := upstreamErrorDetail(resp.StatusCode, body)
-		_ = g.store.UpdatePlatformKeyStatus(ctx, key.ID, "invalid", detail)
+		_ = g.store.UpdateUpstreamAPIKeyStatus(ctx, key.ID, "invalid", detail)
 		return "invalid", detail
 	default:
 		detail := upstreamErrorDetail(resp.StatusCode, body)
-		_ = g.store.UpdatePlatformKeyStatus(ctx, key.ID, key.Status, detail)
+		_ = g.store.UpdateUpstreamAPIKeyStatus(ctx, key.ID, key.Status, detail)
 		return key.Status, detail
 	}
 }
@@ -893,15 +893,15 @@ func sanitizeUpstreamMessage(body string) string {
 }
 
 func attemptOf(c Candidate, code string) Attempt {
-	return Attempt{ProviderID: c.Provider.ID, ModelKey: c.Model.ModelKey, ErrorCode: code}
+	return Attempt{ProviderID: c.Provider.ID, ModelID: c.Model.ModelID, ErrorCode: code}
 }
 
-// cooldownKeyFor namespaces the in-memory cooldown by platform key and model.
+// cooldownKeyFor namespaces the in-memory cooldown by upstream API key and model.
 func cooldownKeyFor(c Candidate) string {
-	return "pk:" + c.PlatformKey.ID.String() + "|" + c.Model.ModelKey
+	return "pk:" + c.UpstreamAPIKey.ID.String() + "|" + c.Model.ModelID
 }
 
-// Cooldown is an in-memory, per-(platform key, model) cool-down map. Single
+// Cooldown is an in-memory, per-(upstream API key, model) cool-down map. Single
 // instance deployments do not need to share it; a restart merely clears it.
 type Cooldown struct {
 	mu    sync.Mutex

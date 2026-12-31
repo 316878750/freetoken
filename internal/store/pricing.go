@@ -165,25 +165,25 @@ func (p Pricing) CostMicroWithCache(inputTokens, cacheReadTokens, cacheWriteToke
 
 // UserModelDiscount is a per-user override for one model. It may expire.
 type UserModelDiscount struct {
-	UserID      int64      `json:"user_id"`
-	ModelID     int64      `json:"model_id"`
-	DiscountBps int        `json:"discount_bps"`
-	Note        string     `json:"note,omitempty"`
-	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
-	CreatedBy   *int64     `json:"created_by,omitempty"`
-	CreatedAt   *time.Time `json:"created_at,omitempty"`
-	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
+	UserID         int64      `json:"user_id"`
+	CatalogModelID int64      `json:"catalog_model_id"`
+	DiscountBps    int        `json:"discount_bps"`
+	Note           string     `json:"note,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	CreatedBy      *int64     `json:"created_by,omitempty"`
+	CreatedAt      *time.Time `json:"created_at,omitempty"`
+	UpdatedAt      *time.Time `json:"updated_at,omitempty"`
 	// Joined for list views.
 	UserEmail  string `json:"user_email,omitempty"`
-	ModelKey   string `json:"model_key,omitempty"`
+	ModelID    string `json:"model_id,omitempty"`
 	ProviderID string `json:"provider_id,omitempty"`
 }
 
-const userDiscountColumns = `user_id, model_id, discount_bps, note, expires_at, created_by, created_at, updated_at`
+const userDiscountColumns = `user_id, catalog_model_id, discount_bps, note, expires_at, created_by, created_at, updated_at`
 
 func scanUserDiscount(row pgx.Row) (UserModelDiscount, error) {
 	var d UserModelDiscount
-	err := row.Scan(&d.UserID, &d.ModelID, &d.DiscountBps, &d.Note, &d.ExpiresAt, &d.CreatedBy, &d.CreatedAt, &d.UpdatedAt)
+	err := row.Scan(&d.UserID, &d.CatalogModelID, &d.DiscountBps, &d.Note, &d.ExpiresAt, &d.CreatedBy, &d.CreatedAt, &d.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return UserModelDiscount{}, ErrNotFound
 	}
@@ -196,10 +196,10 @@ func (s *Store) ListUserModelDiscounts(ctx context.Context, limit int) ([]UserMo
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	rows, err := s.pool.Query(ctx, `select d.user_id, d.model_id, d.discount_bps, d.note, d.expires_at, d.created_by, d.created_at, d.updated_at, u.email, m.model_key, m.provider_id
+	rows, err := s.pool.Query(ctx, `select d.user_id, d.catalog_model_id, d.discount_bps, d.note, d.expires_at, d.created_by, d.created_at, d.updated_at, u.email, m.model_id, m.provider_id
 		from user_model_discounts d
 		join users u on u.id = d.user_id
-		join models m on m.id = d.model_id
+		join models m on m.id = d.catalog_model_id
 		order by d.updated_at desc, d.user_id asc limit $1`, limit)
 	if err != nil {
 		return nil, err
@@ -208,7 +208,7 @@ func (s *Store) ListUserModelDiscounts(ctx context.Context, limit int) ([]UserMo
 	var out []UserModelDiscount
 	for rows.Next() {
 		var d UserModelDiscount
-		if err := rows.Scan(&d.UserID, &d.ModelID, &d.DiscountBps, &d.Note, &d.ExpiresAt, &d.CreatedBy, &d.CreatedAt, &d.UpdatedAt, &d.UserEmail, &d.ModelKey, &d.ProviderID); err != nil {
+		if err := rows.Scan(&d.UserID, &d.CatalogModelID, &d.DiscountBps, &d.Note, &d.ExpiresAt, &d.CreatedBy, &d.CreatedAt, &d.UpdatedAt, &d.UserEmail, &d.ModelID, &d.ProviderID); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -218,19 +218,19 @@ func (s *Store) ListUserModelDiscounts(ctx context.Context, limit int) ([]UserMo
 
 // UpsertUserModelDiscount inserts or updates the discount for (user, model).
 func (s *Store) UpsertUserModelDiscount(ctx context.Context, d UserModelDiscount) (UserModelDiscount, error) {
-	row := s.pool.QueryRow(ctx, `insert into user_model_discounts (user_id, model_id, discount_bps, note, expires_at, created_by)
+	row := s.pool.QueryRow(ctx, `insert into user_model_discounts (user_id, catalog_model_id, discount_bps, note, expires_at, created_by)
 		values ($1, $2, $3, $4, $5, $6)
-		on conflict (user_id, model_id) do update set
+		on conflict (user_id, catalog_model_id) do update set
 			discount_bps = excluded.discount_bps, note = excluded.note,
 			expires_at = excluded.expires_at, created_by = excluded.created_by, updated_at = now()
 		returning `+userDiscountColumns,
-		d.UserID, d.ModelID, d.DiscountBps, d.Note, d.ExpiresAt, d.CreatedBy)
+		d.UserID, d.CatalogModelID, d.DiscountBps, d.Note, d.ExpiresAt, d.CreatedBy)
 	return scanUserDiscount(row)
 }
 
 // DeleteUserModelDiscount removes a special discount.
 func (s *Store) DeleteUserModelDiscount(ctx context.Context, userID, modelID int64) error {
-	tag, err := s.pool.Exec(ctx, `delete from user_model_discounts where user_id = $1 and model_id = $2`, userID, modelID)
+	tag, err := s.pool.Exec(ctx, `delete from user_model_discounts where user_id = $1 and catalog_model_id = $2`, userID, modelID)
 	if err != nil {
 		return err
 	}
@@ -281,7 +281,7 @@ func (s *Store) ResolvePricing(ctx context.Context, userID int64, modelID int64)
 	// Special discount wins when present and unexpired.
 	var special *int
 	err = s.pool.QueryRow(ctx, `select discount_bps from user_model_discounts
-		where user_id = $1 and model_id = $2 and (expires_at is null or expires_at > now())`,
+		where user_id = $1 and catalog_model_id = $2 and (expires_at is null or expires_at > now())`,
 		userID, modelID).Scan(&special)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Pricing{}, err

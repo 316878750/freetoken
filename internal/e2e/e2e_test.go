@@ -1,6 +1,6 @@
 // Package e2e exercises the full stack against a real PostgreSQL instance
 // (embedded-postgres) and a mock OpenAI-compatible upstream: registration,
-// login, CSRF, admin-managed platform keys, platform tokens, streaming chat,
+// login, CSRF, admin-managed upstream API keys, platform tokens, streaming chat,
 // fallback, quota accounting, usage ledger and tenant isolation.
 package e2e
 
@@ -191,10 +191,10 @@ func setup(t *testing.T) *env {
 			t.Fatalf("rewrite provider %s: %v", id, err)
 		}
 	}
-	// Give Cerebras the same model key as Groq so a single logical request can
+	// Give Cerebras the same model ID as Groq so a single logical request can
 	// fall back between the two providers.
-	if _, err := pool.Exec(ctx, `update models set model_key = 'openai/gpt-oss-120b' where provider_id = 'cerebras' and model_key = 'gpt-oss-120b'`); err != nil {
-		t.Fatalf("align model key: %v", err)
+	if _, err := pool.Exec(ctx, `update models set model_id = 'openai/gpt-oss-120b' where provider_id = 'cerebras' and model_id = 'gpt-oss-120b'`); err != nil {
+		t.Fatalf("align model ID: %v", err)
 	}
 
 	masterKey := make([]byte, 32)
@@ -319,14 +319,14 @@ func TestEndToEndPlatformFlow(t *testing.T) {
 		t.Fatalf("csrf: expected 403, got %d", status)
 	}
 
-	// --- platform keys are supplied by an administrator ----------------------
-	// Alice is a normal user: she cannot create platform keys and has no
+	// --- upstream API keys are supplied by an administrator ----------------------
+	// Alice is a normal user: she cannot create upstream API keys and has no
 	// BYOK surface left to call.
 	status, _ = e.do(http.MethodPost, e.console.URL+"/api/admin/providers/groq/keys", map[string]any{
 		"api_key": groqKey,
 	}, csrfHeader)
 	if status != http.StatusForbidden {
-		t.Fatalf("non-admin platform key create: expected 403, got %d", status)
+		t.Fatalf("non-admin upstream API key create: expected 403, got %d", status)
 	}
 	for _, gone := range []string{"/api/credentials", "/api/endpoints"} {
 		status, _ = e.do(http.MethodGet, e.console.URL+gone, nil, nil)
@@ -336,7 +336,7 @@ func TestEndToEndPlatformFlow(t *testing.T) {
 	}
 
 	// Promote a throwaway operator account and let it wire groq, cerebras and
-	// openrouter into the platform key pool.
+	// openrouter into the upstream API key pool.
 	adminJar, _ := cookiejar.New(nil)
 	adminClient := &env{t: t, client: &http.Client{Jar: adminJar, Timeout: 30 * time.Second}}
 	status, body = adminClient.do(http.MethodPost, e.console.URL+"/api/auth/register", map[string]any{
@@ -359,10 +359,10 @@ func TestEndToEndPlatformFlow(t *testing.T) {
 			"api_key": kv.key, "label": kv.provider + "-pool",
 		}, csrfHeader)
 		if status != http.StatusCreated {
-			t.Fatalf("create %s platform key: %d %s", kv.provider, status, body)
+			t.Fatalf("create %s upstream API key: %d %s", kv.provider, status, body)
 		}
 		if strings.Contains(string(body), kv.key) {
-			t.Fatalf("%s platform key response leaked plaintext: %s", kv.provider, body)
+			t.Fatalf("%s upstream API key response leaked plaintext: %s", kv.provider, body)
 		}
 	}
 
@@ -400,7 +400,7 @@ func TestEndToEndPlatformFlow(t *testing.T) {
 		}
 	}
 	if strings.Contains(string(body), "mistral/") {
-		t.Fatalf("models should only list providers with a platform key: %s", body)
+		t.Fatalf("models should only list providers with a upstream API key: %s", body)
 	}
 
 	// --- non-streaming chat, explicit provider/model ------------------------
@@ -444,7 +444,7 @@ func TestEndToEndPlatformFlow(t *testing.T) {
 		t.Fatalf("fallback chat: %d %s", status, body)
 	}
 
-	// The groq platform key for that model is now cooling down: a second call
+	// The groq upstream API key for that model is now cooling down: a second call
 	// should skip it and go straight to cerebras.
 	req, _ = http.NewRequest(http.MethodPost, e.public.URL+"/v1/chat/completions", strings.NewReader(`{"model":"openai/gpt-oss-120b","messages":[{"role":"user","content":"again"}]}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -479,7 +479,7 @@ func TestEndToEndPlatformFlow(t *testing.T) {
 		"api_key": "mistral-bad-key-123456", "label": "bad",
 	}, csrfHeader)
 	if status != http.StatusCreated {
-		t.Fatalf("create mistral platform key: %d %s", status, body)
+		t.Fatalf("create mistral upstream API key: %d %s", status, body)
 	}
 	badKeyID := decodeMap(t, body)["key"].(map[string]any)["id"].(string)
 	status, body = e.do(http.MethodPost, e.public.URL+"/v1/chat/completions", map[string]any{
@@ -488,12 +488,12 @@ func TestEndToEndPlatformFlow(t *testing.T) {
 	if status != http.StatusTooManyRequests || !strings.Contains(string(body), "all_candidates_exhausted") {
 		t.Fatalf("invalid key should exhaust candidates with 429, got %d %s", status, body)
 	}
-	badKey, err := e.st.GetPlatformKey(ctx, mustUUID(t, badKeyID))
+	badKey, err := e.st.GetUpstreamAPIKey(ctx, mustUUID(t, badKeyID))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if badKey.Status != "invalid" {
-		t.Fatalf("mistral platform key status = %q, want invalid", badKey.Status)
+		t.Fatalf("mistral upstream API key status = %q, want invalid", badKey.Status)
 	}
 
 	// --- usage ledger --------------------------------------------------------

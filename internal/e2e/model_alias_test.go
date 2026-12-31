@@ -42,14 +42,14 @@ func chatAs(t *testing.T, e *env, user *env, auth map[string]string, model strin
 
 // TestModelPublicAlias verifies caller-facing model ids (models.public_id):
 // models sharing an alias are exposed once on /v1/models and routed under one
-// name with cross-channel fallback, `provider/model_key` keeps addressing a
+// name with cross-channel fallback, `provider/model_id` keeps addressing a
 // single channel, clearing the alias restores the qualified id, and reserved
 // or malformed aliases are rejected.
 func TestModelPublicAlias(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
 
-	// --- admin with platform keys on two channels ---------------------------
+	// --- admin with upstream API keys on two channels ---------------------------
 	status, body := e.do(http.MethodPost, e.console.URL+"/api/auth/register", map[string]any{
 		"email": "root@example.com", "password": "root-long-passphrase-1",
 	}, nil)
@@ -68,7 +68,7 @@ func TestModelPublicAlias(t *testing.T) {
 			"api_key": k.key, "label": "pool-" + k.id,
 		}, csrfHeader)
 		if status != http.StatusCreated {
-			t.Fatalf("create %s platform key: %d %s", k.id, status, body)
+			t.Fatalf("create %s upstream API key: %d %s", k.id, status, body)
 		}
 	}
 
@@ -89,7 +89,7 @@ func TestModelPublicAlias(t *testing.T) {
 
 	// --- two channels, one public alias -------------------------------------
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/models", map[string]any{
-		"provider_id": "groq", "model_key": "alias-groq-1", "public_id": "unified-chat",
+		"provider_id": "groq", "model_id": "alias-groq-1", "public_id": "unified-chat",
 		"display_name": "Unified (Groq)", "is_free": true, "priority": 10,
 		"capabilities": map[string]any{"chat": true},
 	}, csrfHeader)
@@ -103,7 +103,7 @@ func TestModelPublicAlias(t *testing.T) {
 	groqID := itoa(int64(groqModel["id"].(float64)))
 
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/models", map[string]any{
-		"provider_id": "cerebras", "model_key": "alias-cerebras-1", "public_id": "unified-chat",
+		"provider_id": "cerebras", "model_id": "alias-cerebras-1", "public_id": "unified-chat",
 		"display_name": "Unified (Cerebras)", "is_free": true, "priority": 20,
 		"capabilities": map[string]any{"chat": true},
 	}, csrfHeader)
@@ -126,7 +126,7 @@ func TestModelPublicAlias(t *testing.T) {
 	if strings.Contains(string(body), "groq/alias-groq-1") || strings.Contains(string(body), "cerebras/alias-cerebras-1") {
 		t.Fatalf("aliased models must not be listed under their qualified id: %s", body)
 	}
-	// Seed models without an alias stay listed as provider/model_key.
+	// Seed models without an alias stay listed as provider/model_id.
 	if !strings.Contains(string(body), `"id":"groq/llama-3.3-70b-versatile"`) {
 		t.Fatalf("non-aliased seed model missing from /v1/models: %s", body)
 	}
@@ -182,7 +182,7 @@ func TestModelPublicAlias(t *testing.T) {
 	// --- upstream 429 on the first alias member falls back to the next ------
 	// Seed models groq/openai/gpt-oss-120b (priority 14, mock answers 429) and
 	// cerebras/openai/gpt-oss-120b (priority 26) share the alias "oss-chat".
-	rows, err := e.pool.Query(ctx, `select id from models where model_key = 'openai/gpt-oss-120b' and provider_id in ('groq', 'cerebras') order by provider_id`)
+	rows, err := e.pool.Query(ctx, `select id from models where model_id = 'openai/gpt-oss-120b' and provider_id in ('groq', 'cerebras') order by provider_id`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +216,7 @@ func TestModelPublicAlias(t *testing.T) {
 		t.Fatalf("/v1/models after oss-chat alias: %s", body)
 	}
 
-	// --- model square: public names only, no upstream provider/model keys ----
+	// --- model square: public names only, no upstream provider/model IDs ----
 	status, body = user.do(http.MethodGet, e.console.URL+"/api/square", nil, nil)
 	if status != http.StatusOK {
 		t.Fatalf("square: %d %s", status, body)
@@ -229,7 +229,7 @@ func TestModelPublicAlias(t *testing.T) {
 	}
 	// Models without a public id are not published on the square, and upstream
 	// details never appear there.
-	for _, leak := range []string{"groq/", "cerebras/", "alias-groq-1", "alias-cerebras-1", "llama-3.3-70b-versatile", `"provider_id"`, `"model_key"`, `"qualified_id"`, `"provider_name"`} {
+	for _, leak := range []string{"groq/", "cerebras/", "alias-groq-1", "alias-cerebras-1", "llama-3.3-70b-versatile", `"provider_id"`, `"model_id"`, `"qualified_id"`, `"provider_name"`} {
 		if strings.Contains(string(body), leak) {
 			t.Fatalf("square leaks upstream detail %s: %s", leak, body)
 		}
@@ -238,7 +238,7 @@ func TestModelPublicAlias(t *testing.T) {
 	// --- validation ---------------------------------------------------------
 	for _, bad := range []any{"auto", "AUTO", "has space", strings.Repeat("x", 129), "tab\there"} {
 		status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/models", map[string]any{
-			"provider_id": "groq", "model_key": "bad-alias-" + itoa(int64(len(bad.(string)))), "public_id": bad,
+			"provider_id": "groq", "model_id": "bad-alias-" + itoa(int64(len(bad.(string)))), "public_id": bad,
 			"display_name": "Bad", "capabilities": map[string]any{"chat": true},
 		}, csrfHeader)
 		if status != http.StatusBadRequest || !strings.Contains(string(body), "invalid_public_id") {

@@ -116,11 +116,11 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	// Providers backed by the platform key pool expose their enabled models.
+	// Providers backed by the upstream API key pool expose their enabled models.
 	// Priced models are billed to the wallet, free models cost nothing.
 	// A model with a public alias (public_id) is listed under the alias, once
 	// per alias even when several channels serve it; models without an alias
-	// are listed as `provider/model_key`.
+	// are listed as `provider/model_id`.
 	pids, err := s.store.ListPlatformProviderIDs(r.Context())
 	if err != nil {
 		s.logger.Error("list platform providers failed", "error", err)
@@ -137,7 +137,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		if !platformProviders[m.ProviderID] {
 			continue
 		}
-		id, ownedBy, root := m.QualifiedID(), m.ProviderID, m.ModelKey
+		id, ownedBy, root := m.QualifiedID(), m.ProviderID, m.ModelID
 		if m.PublicID != "" {
 			id, ownedBy, root = m.PublicID, "freetoken", m.PublicID
 		}
@@ -201,7 +201,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("X-Request-Id", outcome.RequestID.String())
 	w.Header().Set("X-Provider", outcome.Candidate.Provider.ID)
-	w.Header().Set("X-Model", outcome.Candidate.Model.ModelKey)
+	w.Header().Set("X-Model", outcome.Candidate.Model.ModelID)
 	w.Header().Set("X-Fallback-Count", itoa(len(outcome.Attempts)))
 
 	// The client may already be gone before we relay; release any wallet hold

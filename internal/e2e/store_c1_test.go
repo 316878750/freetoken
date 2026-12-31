@@ -78,7 +78,7 @@ func TestStorePricingBilling(t *testing.T) {
 	}
 
 	disc, err := e.st.UpsertUserModelDiscount(ctx, store.UserModelDiscount{
-		UserID: dan.ID, ModelID: groqModel.ID, DiscountBps: 3000, Note: "vip",
+		UserID: dan.ID, CatalogModelID: groqModel.ID, DiscountBps: 3000, Note: "vip",
 		CreatedBy: &dan.ID,
 	})
 	if err != nil {
@@ -107,7 +107,7 @@ func TestStorePricingBilling(t *testing.T) {
 	// Expired special discounts are ignored.
 	expired := time.Now().Add(-time.Hour)
 	if _, err := e.st.UpsertUserModelDiscount(ctx, store.UserModelDiscount{
-		UserID: eve.ID, ModelID: groqModel.ID, DiscountBps: 1000, ExpiresAt: &expired,
+		UserID: eve.ID, CatalogModelID: groqModel.ID, DiscountBps: 1000, ExpiresAt: &expired,
 	}); err != nil {
 		t.Fatal(err)
 	}

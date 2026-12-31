@@ -202,18 +202,18 @@ func (s *Server) handleAdminListDiscounts(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleAdminUpsertDiscount(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		UserID      int64   `json:"user_id"`
-		ModelID     int64   `json:"model_id"`
-		DiscountBps *int    `json:"discount_bps"`
-		Note        string  `json:"note"`
-		ExpiresAt   *string `json:"expires_at"`
+		UserID         int64   `json:"user_id"`
+		CatalogModelID int64   `json:"catalog_model_id"`
+		DiscountBps    *int    `json:"discount_bps"`
+		Note           string  `json:"note"`
+		ExpiresAt      *string `json:"expires_at"`
 	}
 	if status, msg, err := httpx.DecodeJSON(w, r, &req, 8<<10); err != nil {
 		httpx.WriteError(w, status, "invalid_request", msg)
 		return
 	}
-	if req.UserID <= 0 || req.ModelID <= 0 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_target", "user_id and model_id are required")
+	if req.UserID <= 0 || req.CatalogModelID <= 0 {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_target", "user_id and catalog_model_id are required")
 		return
 	}
 	if req.DiscountBps == nil || *req.DiscountBps < 1 || *req.DiscountBps > 10000 {
@@ -247,7 +247,7 @@ func (s *Server) handleAdminUpsertDiscount(w http.ResponseWriter, r *http.Reques
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	if _, err := s.store.GetModelByID(r.Context(), req.ModelID); err != nil {
+	if _, err := s.store.GetModelByID(r.Context(), req.CatalogModelID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			httpx.WriteError(w, http.StatusBadRequest, "unknown_model", "model not found")
 			return
@@ -258,31 +258,31 @@ func (s *Server) handleAdminUpsertDiscount(w http.ResponseWriter, r *http.Reques
 	}
 	actor := userFrom(r.Context())
 	saved, err := s.store.UpsertUserModelDiscount(r.Context(), store.UserModelDiscount{
-		UserID:      req.UserID,
-		ModelID:     req.ModelID,
-		DiscountBps: *req.DiscountBps,
-		Note:        note,
-		ExpiresAt:   expires,
-		CreatedBy:   &actor.ID,
+		UserID:         req.UserID,
+		CatalogModelID: req.CatalogModelID,
+		DiscountBps:    *req.DiscountBps,
+		Note:           note,
+		ExpiresAt:      expires,
+		CreatedBy:      &actor.ID,
 	})
 	if err != nil {
 		s.logger.Error("upsert discount failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	s.audit(r, actor.ID, "admin.discount.set", "user_model_discount", strconv.FormatInt(req.UserID, 10)+":"+strconv.FormatInt(req.ModelID, 10),
-		map[string]any{"user_id": req.UserID, "model_id": req.ModelID, "discount_bps": saved.DiscountBps})
+	s.audit(r, actor.ID, "admin.discount.set", "user_model_discount", strconv.FormatInt(req.UserID, 10)+":"+strconv.FormatInt(req.CatalogModelID, 10),
+		map[string]any{"user_id": req.UserID, "catalog_model_id": req.CatalogModelID, "discount_bps": saved.DiscountBps})
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"discount": saved})
 }
 
 func (s *Server) handleAdminDeleteDiscount(w http.ResponseWriter, r *http.Request) {
 	userID, err1 := strconv.ParseInt(chi.URLParam(r, "userId"), 10, 64)
-	modelID, err2 := strconv.ParseInt(chi.URLParam(r, "modelId"), 10, 64)
-	if err1 != nil || err2 != nil || userID <= 0 || modelID <= 0 {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "user id and model id must be positive integers")
+	catalogModelID, err2 := strconv.ParseInt(chi.URLParam(r, "modelId"), 10, 64)
+	if err1 != nil || err2 != nil || userID <= 0 || catalogModelID <= 0 {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "user id and catalog model id must be positive integers")
 		return
 	}
-	if err := s.store.DeleteUserModelDiscount(r.Context(), userID, modelID); err != nil {
+	if err := s.store.DeleteUserModelDiscount(r.Context(), userID, catalogModelID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			httpx.WriteError(w, http.StatusNotFound, "not_found", "discount not found")
 			return
@@ -292,8 +292,8 @@ func (s *Server) handleAdminDeleteDiscount(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	u := userFrom(r.Context())
-	s.audit(r, u.ID, "admin.discount.delete", "user_model_discount", strconv.FormatInt(userID, 10)+":"+strconv.FormatInt(modelID, 10),
-		map[string]any{"user_id": userID, "model_id": modelID})
+	s.audit(r, u.ID, "admin.discount.delete", "user_model_discount", strconv.FormatInt(userID, 10)+":"+strconv.FormatInt(catalogModelID, 10),
+		map[string]any{"user_id": userID, "catalog_model_id": catalogModelID})
 	w.WriteHeader(http.StatusNoContent)
 }
 

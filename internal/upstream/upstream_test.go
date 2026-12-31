@@ -36,7 +36,7 @@ func TestOpenAIAdapterStreamPassThroughAndUsage(t *testing.T) {
 	adapter := &OpenAIAdapter{}
 	resp, err := adapter.Chat(context.Background(), srv.Client(), Request{
 		Provider: catalog.Provider{Protocol: "openai", BaseURL: srv.URL + "/v1"},
-		Model:    catalog.Model{ProviderID: "groq", ModelKey: "llama-test"},
+		Model:    catalog.Model{ProviderID: "groq", ModelID: "llama-test"},
 		APIKey:   "gsk_test",
 		RawBody:  map[string]json.RawMessage{"messages": json.RawMessage(`[{"role":"user","content":"hi"}]`)},
 		Stream:   true,
@@ -82,7 +82,7 @@ func TestOpenAIAdapterNonStreamAndHTTPError(t *testing.T) {
 	adapter := &OpenAIAdapter{}
 	resp, err := adapter.Chat(context.Background(), srv.Client(), Request{
 		Provider: catalog.Provider{BaseURL: srv.URL + "/ok"},
-		Model:    catalog.Model{ModelKey: "llama-test"},
+		Model:    catalog.Model{ModelID: "llama-test"},
 		APIKey:   "k",
 		RawBody:  map[string]json.RawMessage{"messages": json.RawMessage(`[]`)},
 	})
@@ -103,7 +103,7 @@ func TestOpenAIAdapterNonStreamAndHTTPError(t *testing.T) {
 
 	_, err = adapter.Chat(context.Background(), srv.Client(), Request{
 		Provider: catalog.Provider{BaseURL: srv.URL + "/bad"},
-		Model:    catalog.Model{ModelKey: "llama-test"},
+		Model:    catalog.Model{ModelID: "llama-test"},
 		APIKey:   "k",
 		RawBody:  map[string]json.RawMessage{"messages": json.RawMessage(`[]`)},
 	})
@@ -135,7 +135,7 @@ func TestGeminiAdapterStreamConversion(t *testing.T) {
 	adapter := &GeminiAdapter{}
 	resp, err := adapter.Chat(context.Background(), srv.Client(), Request{
 		Provider: catalog.Provider{Protocol: "gemini", BaseURL: srv.URL + "/v1beta"},
-		Model:    catalog.Model{ProviderID: "gemini", ModelKey: "gemini-2.5-flash"},
+		Model:    catalog.Model{ProviderID: "gemini", ModelID: "gemini-2.5-flash"},
 		APIKey:   "AIza-test",
 		Chat: ChatRequest{
 			Messages: []ChatMessage{
@@ -187,7 +187,7 @@ func TestGeminiAdapterRejectsTools(t *testing.T) {
 	adapter := &GeminiAdapter{}
 	_, err := adapter.Chat(context.Background(), http.DefaultClient, Request{
 		Provider: catalog.Provider{Protocol: "gemini", BaseURL: "https://example.invalid/v1beta"},
-		Model:    catalog.Model{ModelKey: "gemini-2.5-flash"},
+		Model:    catalog.Model{ModelID: "gemini-2.5-flash"},
 		APIKey:   "k",
 		Chat: ChatRequest{
 			Messages: []ChatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},

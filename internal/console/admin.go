@@ -45,12 +45,12 @@ func (s *Server) mountAdminRoutes(r chi.Router) {
 		r.Post("/providers", s.handleAdminCreateProvider)
 		r.Patch("/providers/{id}", s.handleAdminUpdateProvider)
 		r.Post("/providers/{id}/discover", s.handleAdminDiscoverModels)
-		r.Get("/providers/{id}/keys", s.handleAdminListPlatformKeys)
-		r.Post("/providers/{id}/keys", s.handleAdminCreatePlatformKey)
-		r.Get("/keys/{keyId}", s.handleAdminGetPlatformKey)
-		r.Patch("/keys/{keyId}", s.handleAdminUpdatePlatformKey)
-		r.Delete("/keys/{keyId}", s.handleAdminRevokePlatformKey)
-		r.Post("/keys/{keyId}/test", s.handleAdminTestPlatformKey)
+		r.Get("/providers/{id}/keys", s.handleAdminListUpstreamAPIKeys)
+		r.Post("/providers/{id}/keys", s.handleAdminCreateUpstreamAPIKey)
+		r.Get("/keys/{keyId}", s.handleAdminGetUpstreamAPIKey)
+		r.Patch("/keys/{keyId}", s.handleAdminUpdateUpstreamAPIKey)
+		r.Delete("/keys/{keyId}", s.handleAdminRevokeUpstreamAPIKey)
+		r.Post("/keys/{keyId}/test", s.handleAdminTestUpstreamAPIKey)
 		r.Get("/models", s.handleAdminListModels)
 		r.Post("/models", s.handleAdminCreateModel)
 		r.Patch("/models/{id}", s.handleAdminUpdateModel)
@@ -105,21 +105,21 @@ func validateOptionalURL(raw string) string {
 	return ""
 }
 
-// validateModelKey checks an upstream model key.
-func validateModelKey(key string) string {
+// validateModelID checks an upstream model ID.
+func validateModelID(key string) string {
 	if key == "" || utf8.RuneCountInString(key) > 200 {
-		return "model_key is required and must be at most 200 characters"
+		return "model_id is required and must be at most 200 characters"
 	}
 	for _, r := range key {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return "model_key must not contain whitespace or control characters"
+			return "model_id must not contain whitespace or control characters"
 		}
 	}
 	return ""
 }
 
 // validatePublicID checks a caller-facing model alias. Empty is allowed: the
-// model is then addressed as `provider/model_key`. "auto" is reserved for
+// model is then addressed as `provider/model_id`. "auto" is reserved for
 // automatic model selection.
 func validatePublicID(alias string) string {
 	if alias == "" {
@@ -155,9 +155,9 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 
 type adminProviderView struct {
 	catalog.Provider
-	ModelCount   int                       `json:"model_count"`
-	Models       []catalog.Model           `json:"models"`
-	PlatformKeys *store.PlatformKeySummary `json:"platform_keys,omitempty"`
+	ModelCount      int                          `json:"model_count"`
+	Models          []catalog.Model              `json:"models"`
+	UpstreamAPIKeys *store.UpstreamAPIKeySummary `json:"upstream_api_keys,omitempty"`
 }
 
 func (s *Server) handleAdminListProviders(w http.ResponseWriter, r *http.Request) {
@@ -173,9 +173,9 @@ func (s *Server) handleAdminListProviders(w http.ResponseWriter, r *http.Request
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	keySums, err := s.store.PlatformKeySummaries(r.Context())
+	keySums, err := s.store.UpstreamAPIKeySummaries(r.Context())
 	if err != nil {
-		s.logger.Error("platform key summaries failed", "error", err)
+		s.logger.Error("upstream API key summaries failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
@@ -192,7 +192,7 @@ func (s *Server) handleAdminListProviders(w http.ResponseWriter, r *http.Request
 		v := adminProviderView{Provider: p, ModelCount: len(ms), Models: ms}
 		if sum, ok := keySums[p.ID]; ok {
 			s := sum
-			v.PlatformKeys = &s
+			v.UpstreamAPIKeys = &s
 		}
 		views = append(views, v)
 	}
@@ -399,10 +399,10 @@ func (s *Server) handleAdminDiscoverModels(w http.ResponseWriter, r *http.Reques
 	}
 	apiKey := strings.TrimSpace(req.APIKey)
 	if apiKey == "" {
-		// No key supplied: fall back to the first usable platform key.
-		keys, kerr := s.store.ListUsablePlatformKeys(r.Context(), provider.ID)
+		// No key supplied: fall back to the first usable upstream API key.
+		keys, kerr := s.store.ListUsableUpstreamAPIKeys(r.Context(), provider.ID)
 		if kerr != nil {
-			s.logger.Error("list platform keys failed", "error", kerr)
+			s.logger.Error("list upstream API keys failed", "error", kerr)
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 			return
 		}
@@ -410,9 +410,9 @@ func (s *Server) handleAdminDiscoverModels(w http.ResponseWriter, r *http.Reques
 			httpx.WriteError(w, http.StatusBadRequest, "invalid_api_key", "api_key is required (or add an upstream API key for this provider first)")
 			return
 		}
-		apiKey, kerr = s.vault.DecryptPlatformKey(keys[0].ID.String(), keys[0].ProviderID, keys[0].KeyNonce, keys[0].KeyCiphertext)
+		apiKey, kerr = s.vault.DecryptUpstreamAPIKey(keys[0].ID.String(), keys[0].ProviderID, keys[0].KeyNonce, keys[0].KeyCiphertext)
 		if kerr != nil {
-			s.logger.Error("decrypt platform key failed", "error", kerr)
+			s.logger.Error("decrypt upstream API key failed", "error", kerr)
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 			return
 		}
@@ -457,7 +457,7 @@ func (s *Server) handleAdminListModels(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		if q != "" && !strings.Contains(strings.ToLower(m.ModelKey), q) && !strings.Contains(strings.ToLower(m.DisplayName), q) && !strings.Contains(strings.ToLower(m.PublicID), q) {
+		if q != "" && !strings.Contains(strings.ToLower(m.ModelID), q) && !strings.Contains(strings.ToLower(m.DisplayName), q) && !strings.Contains(strings.ToLower(m.PublicID), q) {
 			continue
 		}
 		out = append(out, m)
@@ -502,8 +502,8 @@ func validatePricing(m catalog.Model) (code, msg string) {
 }
 
 func normalizeModel(m *catalog.Model) (code, msg string) {
-	if e := validateModelKey(m.ModelKey); e != "" {
-		return "invalid_model_key", e
+	if e := validateModelID(m.ModelID); e != "" {
+		return "invalid_model_id", e
 	}
 	m.PublicID = strings.TrimSpace(m.PublicID)
 	if e := validatePublicID(m.PublicID); e != "" {
@@ -511,7 +511,7 @@ func normalizeModel(m *catalog.Model) (code, msg string) {
 	}
 	m.DisplayName = strings.TrimSpace(m.DisplayName)
 	if m.DisplayName == "" {
-		m.DisplayName = m.ModelKey
+		m.DisplayName = m.ModelID
 	}
 	if utf8.RuneCountInString(m.DisplayName) > 120 {
 		return "invalid_display_name", "display_name must be at most 120 characters"
@@ -532,7 +532,7 @@ func normalizeModel(m *catalog.Model) (code, msg string) {
 func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ProviderID           string                `json:"provider_id"`
-		ModelKey             string                `json:"model_key"`
+		ModelID              string                `json:"model_id"`
 		PublicID             *string               `json:"public_id"`
 		DisplayName          string                `json:"display_name"`
 		Capabilities         *catalog.Capabilities `json:"capabilities"`
@@ -568,7 +568,7 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 	}
 	m := catalog.Model{
 		ProviderID:   providerID,
-		ModelKey:     strings.TrimSpace(req.ModelKey),
+		ModelID:      strings.TrimSpace(req.ModelID),
 		DisplayName:  req.DisplayName,
 		IsFree:       true,
 		Priority:     100,
@@ -647,7 +647,7 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	u := userFrom(r.Context())
-	s.audit(r, u.ID, "admin.model.create", "model", strconv.FormatInt(created.ID, 10), map[string]any{"provider_id": created.ProviderID, "model_key": created.ModelKey, "public_id": created.PublicID})
+	s.audit(r, u.ID, "admin.model.create", "model", strconv.FormatInt(created.ID, 10), map[string]any{"provider_id": created.ProviderID, "model_id": created.ModelID, "public_id": created.PublicID})
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"model": created})
 }
 
@@ -754,7 +754,7 @@ func (s *Server) handleAdminUpdateModel(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	u := userFrom(r.Context())
-	s.audit(r, u.ID, "admin.model.update", "model", strconv.FormatInt(updated.ID, 10), map[string]any{"provider_id": updated.ProviderID, "model_key": updated.ModelKey, "public_id": updated.PublicID, "enabled": updated.Enabled})
+	s.audit(r, u.ID, "admin.model.update", "model", strconv.FormatInt(updated.ID, 10), map[string]any{"provider_id": updated.ProviderID, "model_id": updated.ModelID, "public_id": updated.PublicID, "enabled": updated.Enabled})
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"model": updated})
 }
 
@@ -782,9 +782,9 @@ func (s *Server) handleAdminAudit(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
 
-// ---------------------------------------------------------------- platform keys
+// ---------------------------------------------------------------- upstream API keys
 
-func (s *Server) handleAdminListPlatformKeys(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminListUpstreamAPIKeys(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
 	if _, err := s.store.GetProviderAny(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -795,19 +795,19 @@ func (s *Server) handleAdminListPlatformKeys(w http.ResponseWriter, r *http.Requ
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	keys, err := s.store.ListPlatformKeys(r.Context(), id)
+	keys, err := s.store.ListUpstreamAPIKeys(r.Context(), id)
 	if err != nil {
-		s.logger.Error("list platform keys failed", "error", err)
+		s.logger.Error("list upstream API keys failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
 	if keys == nil {
-		keys = []store.PlatformKey{}
+		keys = []store.UpstreamAPIKey{}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"keys": keys})
 }
 
-func (s *Server) handleAdminCreatePlatformKey(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminCreateUpstreamAPIKey(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	id := strings.TrimSpace(chi.URLParam(r, "id"))
 	provider, err := s.store.GetProviderAny(r.Context(), id)
@@ -839,20 +839,20 @@ func (s *Server) handleAdminCreatePlatformKey(w http.ResponseWriter, r *http.Req
 	}
 	label := strings.TrimSpace(req.Label)
 	if label == "" {
-		label = "platform key"
+		label = "upstream API key"
 	}
 	if utf8.RuneCountInString(label) > 60 {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_label", "label must be at most 60 characters")
 		return
 	}
 	keyID := uuid.New()
-	nonce, ciphertext, err := s.vault.EncryptPlatformKey(keyID.String(), provider.ID, apiKey)
+	nonce, ciphertext, err := s.vault.EncryptUpstreamAPIKey(keyID.String(), provider.ID, apiKey)
 	if err != nil {
-		s.logger.Error("encrypt platform key failed", "error", err)
+		s.logger.Error("encrypt upstream API key failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	created, err := s.store.CreatePlatformKey(r.Context(), store.PlatformKey{
+	created, err := s.store.CreateUpstreamAPIKey(r.Context(), store.UpstreamAPIKey{
 		ID:             keyID,
 		ProviderID:     provider.ID,
 		Label:          label,
@@ -866,46 +866,46 @@ func (s *Server) handleAdminCreatePlatformKey(w http.ResponseWriter, r *http.Req
 			httpx.WriteError(w, http.StatusConflict, "key_exists", "an identical upstream API key already exists for this provider")
 			return
 		}
-		s.logger.Error("create platform key failed", "error", err)
+		s.logger.Error("create upstream API key failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	s.audit(r, u.ID, "admin.key.create", "platform_key", keyID.String(), map[string]any{"provider_id": provider.ID, "label": label})
+	s.audit(r, u.ID, "admin.key.create", "upstream_api_key", keyID.String(), map[string]any{"provider_id": provider.ID, "label": label})
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"key": created})
 }
 
-func (s *Server) handleAdminGetPlatformKey(w http.ResponseWriter, r *http.Request) {
-	key, ok := s.loadPlatformKey(w, r)
+func (s *Server) handleAdminGetUpstreamAPIKey(w http.ResponseWriter, r *http.Request) {
+	key, ok := s.loadUpstreamAPIKey(w, r)
 	if !ok {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"key": key})
 }
 
-// loadPlatformKey parses the {keyId} route param and fetches the active key,
+// loadUpstreamAPIKey parses the {keyId} route param and fetches the active key,
 // writing the error response itself when it fails.
-func (s *Server) loadPlatformKey(w http.ResponseWriter, r *http.Request) (store.PlatformKey, bool) {
+func (s *Server) loadUpstreamAPIKey(w http.ResponseWriter, r *http.Request) (store.UpstreamAPIKey, bool) {
 	keyID, err := uuid.Parse(strings.TrimSpace(chi.URLParam(r, "keyId")))
 	if err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "key id is not a valid UUID")
-		return store.PlatformKey{}, false
+		return store.UpstreamAPIKey{}, false
 	}
-	key, err := s.store.GetPlatformKey(r.Context(), keyID)
+	key, err := s.store.GetUpstreamAPIKey(r.Context(), keyID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			httpx.WriteError(w, http.StatusNotFound, "not_found", "upstream API key not found")
-			return store.PlatformKey{}, false
+			return store.UpstreamAPIKey{}, false
 		}
-		s.logger.Error("get platform key failed", "error", err)
+		s.logger.Error("get upstream API key failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
-		return store.PlatformKey{}, false
+		return store.UpstreamAPIKey{}, false
 	}
 	return key, true
 }
 
-func (s *Server) handleAdminUpdatePlatformKey(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminUpdateUpstreamAPIKey(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
-	key, ok := s.loadPlatformKey(w, r)
+	key, ok := s.loadUpstreamAPIKey(w, r)
 	if !ok {
 		return
 	}
@@ -925,51 +925,51 @@ func (s *Server) handleAdminUpdatePlatformKey(w http.ResponseWriter, r *http.Req
 			httpx.WriteError(w, http.StatusBadRequest, "invalid_label", "label must be non-empty and at most 60 characters")
 			return
 		}
-		updated, err = s.store.UpdatePlatformKeyLabel(r.Context(), key.ID, label)
+		updated, err = s.store.UpdateUpstreamAPIKeyLabel(r.Context(), key.ID, label)
 		if err != nil {
-			s.logger.Error("update platform key label failed", "error", err)
+			s.logger.Error("update upstream API key label failed", "error", err)
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 			return
 		}
 	}
 	if patch.Enabled != nil {
-		updated, err = s.store.SetPlatformKeyEnabled(r.Context(), key.ID, *patch.Enabled)
+		updated, err = s.store.SetUpstreamAPIKeyEnabled(r.Context(), key.ID, *patch.Enabled)
 		if err != nil {
-			s.logger.Error("set platform key enabled failed", "error", err)
+			s.logger.Error("set upstream API key enabled failed", "error", err)
 			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 			return
 		}
 	}
-	s.audit(r, u.ID, "admin.key.update", "platform_key", key.ID.String(), map[string]any{"provider_id": key.ProviderID, "enabled": updated.Enabled, "status": updated.Status})
+	s.audit(r, u.ID, "admin.key.update", "upstream_api_key", key.ID.String(), map[string]any{"provider_id": key.ProviderID, "enabled": updated.Enabled, "status": updated.Status})
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"key": updated})
 }
 
-func (s *Server) handleAdminRevokePlatformKey(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAdminRevokeUpstreamAPIKey(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
-	key, ok := s.loadPlatformKey(w, r)
+	key, ok := s.loadUpstreamAPIKey(w, r)
 	if !ok {
 		return
 	}
-	if err := s.store.RevokePlatformKey(r.Context(), key.ID); err != nil {
+	if err := s.store.RevokeUpstreamAPIKey(r.Context(), key.ID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			httpx.WriteError(w, http.StatusNotFound, "not_found", "upstream API key not found")
 			return
 		}
-		s.logger.Error("revoke platform key failed", "error", err)
+		s.logger.Error("revoke upstream API key failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	s.audit(r, u.ID, "admin.key.revoke", "platform_key", key.ID.String(), map[string]any{"provider_id": key.ProviderID, "label": key.Label})
+	s.audit(r, u.ID, "admin.key.revoke", "upstream_api_key", key.ID.String(), map[string]any{"provider_id": key.ProviderID, "label": key.Label})
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleAdminTestPlatformKey(w http.ResponseWriter, r *http.Request) {
-	key, ok := s.loadPlatformKey(w, r)
+func (s *Server) handleAdminTestUpstreamAPIKey(w http.ResponseWriter, r *http.Request) {
+	key, ok := s.loadUpstreamAPIKey(w, r)
 	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	status, detail := s.gateway.TestPlatformKey(ctx, key)
+	status, detail := s.gateway.TestUpstreamAPIKey(ctx, key)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"status": status, "detail": detail})
 }

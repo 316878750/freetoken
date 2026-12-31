@@ -103,7 +103,7 @@ func TestAdminBilling(t *testing.T) {
 	var modelFound bool
 	for _, raw := range decodeMap(t, body)["models"].([]any) {
 		m := raw.(map[string]any)
-		if m["provider_id"] == "groq" && m["model_key"] == "llama-3.3-70b-versatile" {
+		if m["provider_id"] == "groq" && m["model_id"] == "llama-3.3-70b-versatile" {
 			modelID = int64(m["id"].(float64))
 			modelFound = true
 		}
@@ -156,7 +156,7 @@ func TestAdminBilling(t *testing.T) {
 		t.Fatalf("pricing before special = %+v err=%v", pricing, err)
 	}
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/discounts", map[string]any{
-		"user_id": bob.ID, "model_id": modelID, "discount_bps": 6000, "note": "vip deal",
+		"user_id": bob.ID, "catalog_model_id": modelID, "discount_bps": 6000, "note": "vip deal",
 	}, csrfHeader)
 	if status != http.StatusOK {
 		t.Fatalf("upsert discount: %d %s", status, body)
@@ -167,33 +167,33 @@ func TestAdminBilling(t *testing.T) {
 	}
 	// Bad inputs.
 	status, _ = e.do(http.MethodPost, e.console.URL+"/api/admin/discounts", map[string]any{
-		"user_id": bob.ID, "model_id": modelID, "discount_bps": 0,
+		"user_id": bob.ID, "catalog_model_id": modelID, "discount_bps": 0,
 	}, csrfHeader)
 	if status != http.StatusBadRequest {
 		t.Fatalf("bad discount bps: expected 400, got %d", status)
 	}
 	status, _ = e.do(http.MethodPost, e.console.URL+"/api/admin/discounts", map[string]any{
-		"user_id": 999999, "model_id": modelID, "discount_bps": 5000,
+		"user_id": 999999, "catalog_model_id": modelID, "discount_bps": 5000,
 	}, csrfHeader)
 	if status != http.StatusBadRequest {
 		t.Fatalf("unknown user discount: expected 400, got %d", status)
 	}
 	status, _ = e.do(http.MethodPost, e.console.URL+"/api/admin/discounts", map[string]any{
-		"user_id": bob.ID, "model_id": modelID, "discount_bps": 5000, "expires_at": "not-a-date",
+		"user_id": bob.ID, "catalog_model_id": modelID, "discount_bps": 5000, "expires_at": "not-a-date",
 	}, csrfHeader)
 	if status != http.StatusBadRequest {
 		t.Fatalf("bad expires_at: expected 400, got %d", status)
 	}
 
-	// List discounts with joined user email and model key.
+	// List discounts with joined user email and model ID.
 	status, body = e.do(http.MethodGet, e.console.URL+"/api/admin/discounts", nil, nil)
-	if status != http.StatusOK || !strings.Contains(string(body), `"user_email":"bob@example.com"`) || !strings.Contains(string(body), `"model_key":"llama-3.3-70b-versatile"`) {
+	if status != http.StatusOK || !strings.Contains(string(body), `"user_email":"bob@example.com"`) || !strings.Contains(string(body), `"model_id":"llama-3.3-70b-versatile"`) {
 		t.Fatalf("list discounts: %d %s", status, body)
 	}
 
 	// Expired discount is ignored by pricing resolution.
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/discounts", map[string]any{
-		"user_id": bob.ID, "model_id": modelID, "discount_bps": 4000, "expires_at": "2020-01-01T00:00:00Z",
+		"user_id": bob.ID, "catalog_model_id": modelID, "discount_bps": 4000, "expires_at": "2020-01-01T00:00:00Z",
 	}, csrfHeader)
 	if status != http.StatusOK {
 		t.Fatalf("expired discount upsert: %d %s", status, body)
@@ -204,7 +204,7 @@ func TestAdminBilling(t *testing.T) {
 	}
 	// Set it back to a live 6000 and then delete.
 	status, _ = e.do(http.MethodPost, e.console.URL+"/api/admin/discounts", map[string]any{
-		"user_id": bob.ID, "model_id": modelID, "discount_bps": 6000,
+		"user_id": bob.ID, "catalog_model_id": modelID, "discount_bps": 6000,
 	}, csrfHeader)
 	if status != http.StatusOK {
 		t.Fatalf("restore discount: %d", status)

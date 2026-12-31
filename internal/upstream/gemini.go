@@ -39,7 +39,7 @@ func (a *GeminiAdapter) Chat(ctx context.Context, client *http.Client, req Reque
 	if req.Stream {
 		action = ":streamGenerateContent"
 	}
-	endpoint := strings.TrimRight(req.Provider.BaseURL, "/") + "/models/" + url.PathEscape(req.Model.ModelKey) + action
+	endpoint := strings.TrimRight(req.Provider.BaseURL, "/") + "/models/" + url.PathEscape(req.Model.ModelID) + action
 	if req.Stream {
 		endpoint += "?alt=sse"
 	}
@@ -71,7 +71,7 @@ func (a *GeminiAdapter) Chat(ctx context.Context, client *http.Client, req Reque
 		return &Response{
 			StatusCode:  resp.StatusCode,
 			ContentType: "text/event-stream",
-			Body:        newGeminiStream(resp.Body, usage, req.Model.ModelKey),
+			Body:        newGeminiStream(resp.Body, usage, req.Model.ModelID),
 			Usage:       usage,
 		}, nil
 	}
@@ -87,7 +87,7 @@ func (a *GeminiAdapter) Chat(ctx context.Context, client *http.Client, req Reque
 	}
 	usage := &Usage{}
 	applyGeminiUsage(usage, gr.UsageMetadata)
-	completion, err := geminiToOpenAICompletion(&gr, req.Model.ModelKey, usage)
+	completion, err := geminiToOpenAICompletion(&gr, req.Model.ModelID, usage)
 	if err != nil {
 		return nil, err
 	}

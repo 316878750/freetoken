@@ -27,7 +27,7 @@
                          管理员：渠道向导 / 上游 API Key 池 / 模型 / 分组 / 特殊折扣 / 用户 / 审计
                                       
                      PostgreSQL 17：users / sessions / providers / models /
-                     platform_keys / api_tokens / platform_quota_windows /
+                     upstream_api_keys / api_tokens / upstream_api_key_quota_windows /
                      user_platform_windows / usage_events（按月分区）/
                      wallet_holds / payment_events / audit_logs
 ```
@@ -126,8 +126,9 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 
 ## 术语说明（Model ID 与上游 API Key）
 
-- **Model ID**：上游模型的名字（例如 `llama-3.3-70b-versatile`、`kimi-k3.1-pro`），存在 `models.model_key` 列、在管理接口 JSON 中字段名仍为 `model_key`（历史兼容，未改动），控制台界面统一显示为 **Model ID**。它**不是密钥**，只是发给上游请求体里的 `model` 值。
-- **上游 API Key**：上游厂商签发的真实密钥（`gsk_...`、`sk-...`），在「渠道管理 → 上游 API Keys」里录入，加密存储、界面只显示尾号，用于上游请求头 `Authorization: Bearer <上游 API Key>`。
+- **Model ID**：上游模型的名字（例如 `llama-3.3-70b-versatile`、`kimi-k3.1-pro`），对应 `models.model_id` 列与管理接口 JSON 字段 `model_id`（迁移 `0010` 由 `model_key` 重命名而来），控制台界面统一显示为 **Model ID**。它**不是密钥**，只是发给上游请求体里的 `model` 值。
+- **上游 API Key**：上游厂商签发的真实密钥（`gsk_...`、`sk-...`），在「渠道管理 → 上游 API Keys」里录入，加密存储（表 `upstream_api_keys`，迁移 `0010` 由 `platform_keys` 重命名而来），界面只显示尾号，用于上游请求头 `Authorization: Bearer <上游 API Key>`。
+- **内部自增主键**：指向 `models.id` 的数字引用在库和接口里统一叫 `catalog_model_id`（迁移 `0010` 由原 `model_id` 重命名，避免与字符串型的 Model ID 重名）。
 - 两者关系：一个渠道（provider）可以录入多把上游 API Key 轮询使用；该渠道下每个模型有自己的 Model ID；上游配额按「上游 API Key × Model ID」计数。
 
 ## 对外模型 ID（public_id / 模型别名）
@@ -246,7 +247,7 @@ docs/                   选型安全审计报告、技术方案 v1（BYOK 架构
 
 ## 安全设计要点
 
-- **上游 API Key 加密**：`FREETOKEN_MASTER_KEY`（KEK）只存在环境变量；上游 API Key 由 KEK 派生的平台子密钥（`freetoken/platform-credential/v1`）以 AES-256-GCM 加密入库，AAD 绑定 `platformKeyID|providerID`，密文搬移到其他 key/厂商无法解密；接口只返回 `••••` 尾号，明文永不落库。
+- **上游 API Key 加密**：`FREETOKEN_MASTER_KEY`（KEK）只存在环境变量；上游 API Key 由 KEK 派生的平台子密钥（`freetoken/platform-credential/v1`）以 AES-256-GCM 加密入库，AAD 绑定 `upstreamAPIKeyID|providerID`，密文搬移到其他 key/厂商无法解密；接口只返回 `••••` 尾号，明文永不落库。
 - **口令与会话**：argon2id（m=65536, t=1, p=4）+ 弱口令黑名单；未知账号登录也执行一次哈希以均衡耗时；会话 token 只存 SHA-256，Cookie 为 `HttpOnly + Secure + SameSite=Lax`。
 - **CSRF**：控制面所有写操作要求 `X-Requested-With: freetoken`，并校验 `Origin` 与 Host/允许列表一致。
 - **SSRF 防护**：出站仅允许已登记渠道的域名；自定义 `DialContext` 在 DNS 解析后校验 IP，拒绝回环、私网、链路本地、云元数据、CGNAT、NAT64/6to4 映射地址；禁止跟随重定向。

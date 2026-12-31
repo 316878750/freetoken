@@ -670,7 +670,7 @@
       var sign = amt > 0 ? "+" : "";
       var cls = amt > 0 ? "inline-ok" : "";
       var note = e.note || "";
-      if (e.model_id) note = (note ? note + " · " : "") + "model #" + e.model_id;
+      if (e.catalog_model_id) note = (note ? note + " · " : "") + "model #" + e.catalog_model_id;
       if (e.request_id) note = (note ? note + " · " : "") + "req " + String(e.request_id).slice(0, 8);
       return el("tr", null,
         el("td", { class: "muted", text: fmtTime(e.created_at) }),
@@ -789,7 +789,7 @@
       return el("tr", null,
         el("td", { class: "muted", text: fmtTime(e.created_at) }),
         el("td", { class: "mono", text: e.provider_id }),
-        el("td", { class: "mono", text: e.model_key }),
+        el("td", { class: "mono", text: e.model_id }),
         el("td", null, badge(e.status, kind)),
         el("td", { class: "mono", text: String(e.input_tokens) }),
         el("td", { class: "mono", text: e.cache_read_tokens ? String(e.cache_read_tokens) : "—" }),
@@ -973,7 +973,7 @@
       var checkList = el("div", { class: "model-check-list" });
       function existingKeys() {
         var set = {};
-        state.admin.models.forEach(function (m) { if (m.provider_id === prov.id) set[m.model_key] = true; });
+        state.admin.models.forEach(function (m) { if (m.provider_id === prov.id) set[m.model_id] = true; });
         return set;
       }
       function drawDiscovered() {
@@ -1027,7 +1027,7 @@
             if (existing[mk]) { fail++; lastErr = mk + ": already exists"; continue; }
             try {
               await api("/api/admin/models", { method: "POST", body: {
-                provider_id: prov.id, model_key: mk, display_name: mk,
+                provider_id: prov.id, model_id: mk, display_name: mk,
                 capabilities: { chat: true, tools: true, vision: true },
                 is_free: freeCb.input.checked,
                 priority: prio, price_input_micro: pin, price_output_micro: pout
@@ -1167,7 +1167,7 @@
           } catch (err) { toast(err.message, true); }
         }
       });
-      var pk = p.platform_keys;
+      var pk = p.upstream_api_keys;
       var keysCell = p.id === "custom" ? el("span", { class: "muted", text: "—" }) : el("span", { class: "mono", text: pk ? pk.usable + " / " + pk.total : "0 / 0" });
       return el("tr", null,
         el("td", null, el("div", null, p.name, " ", p.id === "custom" ? badge("placeholder", "warn") : null), el("div", { class: "muted mono", style: "font-size:11px", text: p.id })),
@@ -1188,7 +1188,7 @@
       ))
     ));
 
-    renderAdminPlatformKeys(main);
+    renderAdminUpstreamAPIKeys(main);
     renderAdminDiscover(main);
   }
 
@@ -1207,7 +1207,7 @@
     return badge(k.enabled ? k.status : "disabled", kind);
   }
 
-  function renderAdminPlatformKeys(main) {
+  function renderAdminUpstreamAPIKeys(main) {
     var provs = state.admin.providers.filter(function (p) { return p.id !== "custom"; });
     var provSel = el("select", null, provs.map(function (p) {
       return el("option", { value: p.id, text: p.name + " (" + p.id + ")" + (p.tos_status === "forbidden" ? " — forbidden" : ""), selected: state.adminKeys.providerId === p.id ? "selected" : null });
@@ -1319,7 +1319,7 @@
       clear(resultBox);
       if (!state.discover || !state.discover.models) return;
       var existing = {};
-      state.admin.models.forEach(function (m) { existing[m.provider_id + "|" + m.model_key] = true; });
+      state.admin.models.forEach(function (m) { existing[m.provider_id + "|" + m.model_id] = true; });
       var list = state.discover.models;
       resultBox.appendChild(el("p", { class: "muted", style: "margin:0 0 8px;font-size:12px", text: "Discovered " + list.length + " models from " + state.discover.providerId + ":" }));
       var rows = list.map(function (mk) {
@@ -1329,7 +1329,7 @@
           onclick: async function () {
             addBtn.disabled = true;
             try {
-              await api("/api/admin/models", { method: "POST", body: { provider_id: state.discover.providerId, model_key: mk, display_name: mk, capabilities: { chat: true, tools: true, vision: true }, is_free: true, priority: 200 } });
+              await api("/api/admin/models", { method: "POST", body: { provider_id: state.discover.providerId, model_id: mk, display_name: mk, capabilities: { chat: true, tools: true, vision: true }, is_free: true, priority: 200 } });
               toast("Model added: " + mk);
               await refresh();
               drawResults();
@@ -1373,7 +1373,7 @@
     main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "模型管理 Models" }), el("span", { class: "hint", text: "Source of the model square: public id, pricing, discount, group and priority" })));
 
     var provSel = el("select", { disabled: !!editing }, providerOptions(editing ? editing.provider_id : state.adminModelFilter, false));
-    var keyIn = el("input", { type: "text", placeholder: "Model ID, e.g. gpt-4o-mini", maxlength: "200", disabled: !!editing, value: editing ? editing.model_key : "" });
+    var keyIn = el("input", { type: "text", placeholder: "Model ID, e.g. gpt-4o-mini", maxlength: "200", disabled: !!editing, value: editing ? editing.model_id : "" });
     var publicIdIn = el("input", { type: "text", placeholder: "e.g. gpt-4o (empty = provider/model_id)", maxlength: "128", value: editing ? (editing.public_id || "") : "" });
     var nameIn = el("input", { type: "text", placeholder: "Display name", maxlength: "120", value: editing ? editing.display_name : "" });
     var ctxIn = el("input", { type: "number", min: "0", max: "10000000", value: editing && editing.context_window ? String(editing.context_window) : "" });
@@ -1434,7 +1434,7 @@
             toast("Model updated");
           } else {
             body.provider_id = provSel.value;
-            body.model_key = keyIn.value.trim();
+            body.model_id = keyIn.value.trim();
             await api("/api/admin/models", { method: "POST", body: body });
             toast("Model created");
           }
@@ -1475,7 +1475,7 @@
         cancelBtn, saveBtn
       )
     );
-    main.appendChild(el("div", { class: "card" }, el("h2", { text: editing ? "Edit model · " + editing.provider_id + "/" + editing.model_key : "Add model" }), form));
+    main.appendChild(el("div", { class: "card" }, el("h2", { text: editing ? "Edit model · " + editing.provider_id + "/" + editing.model_id : "Add model" }), form));
 
     var filterProv = el("select", null, el("option", { value: "", text: "All providers" }), providerOptions(state.adminModelFilter || "", true));
     filterProv.addEventListener("change", function () { state.adminModelFilter = filterProv.value; renderShell(); });
@@ -1501,7 +1501,7 @@
       if (state.adminModelFilter && m.provider_id !== state.adminModelFilter) return false;
       if (state.adminModelGroup === "none" && m.group_id) return false;
       if (state.adminModelGroup && state.adminModelGroup !== "none" && String(m.group_id || "") !== state.adminModelGroup) return false;
-      if (q && m.model_key.toLowerCase().indexOf(q) < 0 && (m.display_name || "").toLowerCase().indexOf(q) < 0 && (m.public_id || "").toLowerCase().indexOf(q) < 0) return false;
+      if (q && m.model_id.toLowerCase().indexOf(q) < 0 && (m.display_name || "").toLowerCase().indexOf(q) < 0 && (m.public_id || "").toLowerCase().indexOf(q) < 0) return false;
       return true;
     });
     var rows = list.map(function (m) {
@@ -1536,7 +1536,7 @@
       );
       return el("tr", null,
         el("td", { class: "mono", text: m.provider_id }),
-        el("td", null, el("div", { class: "mono", style: "font-size:12px", text: m.model_key }), el("div", { class: "muted", style: "font-size:11px", text: m.display_name })),
+        el("td", null, el("div", { class: "mono", style: "font-size:12px", text: m.model_id }), el("div", { class: "muted", style: "font-size:11px", text: m.display_name })),
         el("td", null, m.public_id ? el("span", { class: "mono", style: "font-size:12px", text: m.public_id }) : el("span", { class: "muted", text: "—" })),
         el("td", null, tagsCell),
         el("td", { class: "muted", style: "font-size:12px", text: capsText(m.capabilities) }),
@@ -1659,9 +1659,9 @@
     );
     var modelSel = el("select", null,
       [el("option", { value: "", text: "— pick a model —" })].concat(state.admin.models.slice().sort(function (a, b) {
-        return (a.provider_id + "/" + a.model_key).localeCompare(b.provider_id + "/" + b.model_key);
+        return (a.provider_id + "/" + a.model_id).localeCompare(b.provider_id + "/" + b.model_id);
       }).map(function (m) {
-        return el("option", { value: String(m.id), text: m.provider_id + "/" + m.model_key + " (#" + m.id + ")" });
+        return el("option", { value: String(m.id), text: m.provider_id + "/" + m.model_id + " (#" + m.id + ")" });
       }))
     );
     var rateIn = el("input", { type: "text", placeholder: "0.80 = 8折", value: "", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
@@ -1678,7 +1678,7 @@
         if (bps === null) { toast("Discount must be between 0.0001 and 1.0000 (e.g. 0.80), up to 4 decimals", true); return; }
         saveBtn.disabled = true;
         try {
-          var body = { user_id: Number(userSel.value), model_id: Number(modelSel.value), discount_bps: bps, note: noteIn.value.trim() };
+          var body = { user_id: Number(userSel.value), catalog_model_id: Number(modelSel.value), discount_bps: bps, note: noteIn.value.trim() };
           if (expIn.value) body.expires_at = expIn.value;
           await api("/api/admin/discounts", { method: "POST", body: body });
           toast("Discount saved");
@@ -1708,9 +1708,9 @@
       var delBtn = el("button", {
         class: "btn small danger", text: "Remove",
         onclick: async function () {
-          if (!window.confirm("Remove the special discount for " + (d.user_email || ("#" + d.user_id)) + " on " + (d.model_key || ("#" + d.model_id)) + "?")) return;
+          if (!window.confirm("Remove the special discount for " + (d.user_email || ("#" + d.user_id)) + " on " + (d.model_id || ("#" + d.catalog_model_id)) + "?")) return;
           try {
-            await api("/api/admin/discounts/" + d.user_id + "/" + d.model_id, { method: "DELETE" });
+            await api("/api/admin/discounts/" + d.user_id + "/" + d.catalog_model_id, { method: "DELETE" });
             toast("Discount removed");
             await refresh(); renderShell();
           } catch (err) { toast(err.message, true); }
@@ -1718,7 +1718,7 @@
       });
       return el("tr", null,
         el("td", null, el("div", { text: d.user_email || ("#" + d.user_id) }), el("div", { class: "muted mono", style: "font-size:11px", text: "user #" + d.user_id })),
-        el("td", null, el("div", { class: "mono", style: "font-size:12px", text: (d.provider_id ? d.provider_id + "/" : "") + (d.model_key || ("#" + d.model_id)) }), el("div", { class: "muted mono", style: "font-size:11px", text: "model #" + d.model_id })),
+        el("td", null, el("div", { class: "mono", style: "font-size:12px", text: (d.provider_id ? d.provider_id + "/" : "") + (d.model_id || ("#" + d.catalog_model_id)) }), el("div", { class: "muted mono", style: "font-size:11px", text: "model #" + d.catalog_model_id })),
         el("td", { class: "mono", text: bpsToRate(d.discount_bps) + " ×" }),
         el("td", null, d.expires_at ? el("span", null, fmtTime(d.expires_at), expired ? badge("expired", "bad") : null) : el("span", { class: "muted", text: "never" })),
         el("td", { class: "muted", style: "font-size:12px", text: d.note || "—" }),
@@ -1922,7 +1922,7 @@
     var lRows = ledger.map(function (e) {
       var amt = e.amount_micro || 0;
       var note = e.note || "";
-      if (e.model_id) note = (note ? note + " · " : "") + "model #" + e.model_id;
+      if (e.catalog_model_id) note = (note ? note + " · " : "") + "model #" + e.catalog_model_id;
       return el("tr", null,
         el("td", { class: "muted", text: fmtTime(e.created_at) }),
         el("td", null, ledgerKindBadge(e.kind)),
@@ -1944,7 +1944,7 @@
       return el("tr", null,
         el("td", { class: "muted", text: fmtTime(e.created_at) }),
         el("td", { class: "mono", text: e.provider_id }),
-        el("td", { class: "mono", text: e.model_key }),
+        el("td", { class: "mono", text: e.model_id }),
         el("td", null, badge(e.status, kind)),
         el("td", { class: "mono", text: String(e.input_tokens) }),
         el("td", { class: "mono", text: e.cache_read_tokens ? String(e.cache_read_tokens) : "—" }),
