@@ -138,6 +138,16 @@ func TestAdminCatalog(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(string(body), "mock-model-mini") {
 		t.Fatalf("admin discover: %d %s", status, body)
 	}
+	// The zero-priced mock model is reported free, the priced one paid.
+	discovered := decodeMap(t, body)["models"].([]any)
+	freeByID := map[string]bool{}
+	for _, raw := range discovered {
+		entry := raw.(map[string]any)
+		freeByID[entry["id"].(string)] = entry["free"] == true
+	}
+	if !freeByID["mock-model"] || freeByID["mock-model-mini"] {
+		t.Fatalf("discover free hints wrong: %v", freeByID)
+	}
 
 	// --- egress allowlist was refreshed: bob can route to the new provider --
 	// The administrator wires the channel's upstream key into the platform pool.

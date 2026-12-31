@@ -1301,24 +1301,32 @@
       var existing = {};
       state.admin.models.forEach(function (m) { existing[m.provider_id + "|" + m.model_id] = true; });
       var list = state.discover.models;
-      resultBox.appendChild(el("p", { class: "muted", style: "margin:0 0 8px;font-size:12px", text: "Discovered " + list.length + " models from " + state.discover.providerId + ":" }));
-      var rows = list.map(function (mk) {
-        var exists = !!existing[state.discover.providerId + "|" + mk];
+      var freeCount = list.filter(function (m) { return m && m.free === true; }).length;
+      var paidCount = list.filter(function (m) { return m && m.free === false; }).length;
+      var summary = "Discovered " + list.length + " models from " + state.discover.providerId;
+      if (freeCount || paidCount) summary += " · " + freeCount + " free, " + paidCount + " paid (upstream pricing)";
+      resultBox.appendChild(el("p", { class: "muted", style: "margin:0 0 8px;font-size:12px", text: summary + ":" }));
+      var rows = list.map(function (item) {
+        var mid = typeof item === "string" ? item : (item.id || "");
+        var free = typeof item === "string" ? null : item.free;
+        var exists = !!existing[state.discover.providerId + "|" + mid];
         var addBtn = el("button", {
           class: "btn small" + (exists ? "" : " primary"), text: exists ? "Added" : "Add", disabled: exists,
           onclick: async function () {
             addBtn.disabled = true;
             try {
-              await api("/api/admin/models", { method: "POST", body: { provider_id: state.discover.providerId, model_id: mk, display_name: mk, capabilities: { chat: true, tools: true, vision: true }, is_free: true, priority: 200 } });
-              toast("Model added: " + mk);
+              await api("/api/admin/models", { method: "POST", body: { provider_id: state.discover.providerId, model_id: mid, display_name: mid, capabilities: { chat: true, tools: true, vision: true }, is_free: free === false ? false : true, priority: 200 } });
+              toast("Model added: " + mid);
               await refresh();
               drawResults();
             } catch (err) { toast(err.message, true); addBtn.disabled = false; }
           }
         });
-        return el("tr", null, el("td", { class: "mono", text: mk }), el("td", null, addBtn));
+        var tag = free === true ? badge("free", "ok") : (free === false ? badge("paid", "") : el("span", { class: "muted", style: "font-size:11px", text: "—" }));
+        return el("tr", null, el("td", { class: "mono", text: mid }), el("td", { style: "width:64px" }, tag), el("td", null, addBtn));
       });
       resultBox.appendChild(el("div", { class: "table-wrap", style: "max-height:260px;overflow:auto" }, el("table", null, el("tbody", null, rows))));
+      resultBox.appendChild(el("p", { class: "muted", style: "margin:8px 0 0;font-size:11px", text: "Free / paid is read from the upstream /models pricing when the provider exposes it (e.g. OpenRouter). Providers that only return model ids show —; mark those manually in 模型管理 Models. Adding a paid model sets is_free off." }));
     }
     fetchBtn.addEventListener("click", async function () {
       fetchBtn.disabled = true;

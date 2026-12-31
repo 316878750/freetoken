@@ -5,12 +5,14 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -769,12 +771,22 @@ func (g *Gateway) RefreshEgressAllowlist(ctx context.Context) error {
 	return g.egress.SetAllowedBaseURLs(urls)
 }
 
+// DiscoveredModel is one model reported by an upstream /models endpoint. Free
+// is set when the endpoint exposes pricing (for example OpenRouter's
+// pricing.prompt / pricing.completion): true when the upstream charges
+// nothing, false when it charges. It is omitted when the endpoint only returns
+// model ids, in which case the operator has to mark the model manually.
+type DiscoveredModel struct {
+	ID   string `json:"id"`
+	Free *bool  `json:"free,omitempty"`
+}
+
 // DiscoverModels calls GET {baseURL}/models with the given key and returns the
-// model ids advertised by an OpenAI-compatible endpoint. It uses the guarded
-// egress client: HTTPS only (plain HTTP only in development allow-private
-// mode), private/metadata IPs blocked by the dialer, and redirects are not
-// followed.
-func (g *Gateway) DiscoverModels(ctx context.Context, rawBaseURL, apiKey string) ([]string, error) {
+// models advertised by an OpenAI-compatible endpoint, with an optional
+// free/paid hint when the endpoint exposes pricing. It uses the guarded egress
+// client: HTTPS only (plain HTTP only in development allow-private mode),
+// private/metadata IPs blocked by the dialer, and redirects are not followed.
+func (g *Gateway) DiscoverModels(ctx context.Context, rawBaseURL, apiKey string) ([]DiscoveredModel, error) {
 	base, _, err := g.egress.ValidateCustomBaseURL(rawBaseURL)
 	if err != nil {
 		return nil, &Error{Status: http.StatusBadRequest, Code: "invalid_base_url", Message: err.Error()}
@@ -793,47 +805,150 @@ func (g *Gateway) DiscoverModels(ctx context.Context, rawBaseURL, apiKey string)
 		return nil, &Error{Status: http.StatusBadGateway, Code: "unreachable", Message: "could not reach the endpoint; check the base URL and network"}
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// Aggregators such as OpenRouter return rich /models payloads (pricing,
+	// context, descriptions) that easily exceed 1 MiB, so allow 4 MiB.
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		detail := upstreamErrorDetail(resp.StatusCode, body)
 		return nil, &Error{Status: http.StatusBadRequest, Code: "discovery_failed", Message: "endpoint returned " + detail}
 	}
 	var payload struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
+		Data   []json.RawMessage `json:"data"`
 		Models []json.RawMessage `json:"models"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, &Error{Status: http.StatusBadRequest, Code: "discovery_failed", Message: "endpoint did not return an OpenAI-compatible model list"}
 	}
-	ids := make([]string, 0, len(payload.Data)+len(payload.Models))
-	for _, m := range payload.Data {
-		ids = append(ids, m.ID)
+	entries := make([]DiscoveredModel, 0, len(payload.Data)+len(payload.Models))
+	for _, raw := range payload.Data {
+		if m, ok := parseDiscoveredModel(raw, false); ok {
+			entries = append(entries, m)
+		}
 	}
 	for _, raw := range payload.Models {
-		var s string
-		if err := json.Unmarshal(raw, &s); err == nil {
-			ids = append(ids, s)
-			continue
-		}
-		var obj struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		}
-		if err := json.Unmarshal(raw, &obj); err == nil {
-			if obj.ID != "" {
-				ids = append(ids, obj.ID)
-			} else {
-				ids = append(ids, obj.Name)
-			}
+		if m, ok := parseDiscoveredModel(raw, true); ok {
+			entries = append(entries, m)
 		}
 	}
-	models := NormalizeModelList(ids)
+	models := normalizeDiscoveredModels(entries)
 	if len(models) == 0 {
 		return nil, &Error{Status: http.StatusBadRequest, Code: "discovery_failed", Message: "endpoint returned no models; enter the model names manually"}
 	}
 	return models, nil
+}
+
+// parseDiscoveredModel decodes one entry of a /models payload. allowString is
+// set for the `models` array used by Gemini, whose entries may be plain names.
+func parseDiscoveredModel(raw json.RawMessage, allowString bool) (DiscoveredModel, bool) {
+	if allowString {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			id := strings.TrimSpace(s)
+			if id == "" || utf8.RuneCountInString(id) > 200 {
+				return DiscoveredModel{}, false
+			}
+			return DiscoveredModel{ID: id, Free: suffixFree(id)}, true
+		}
+	}
+	var obj struct {
+		ID      string          `json:"id"`
+		Name    string          `json:"name"`
+		Free    *bool           `json:"free"`
+		Pricing json.RawMessage `json:"pricing"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return DiscoveredModel{}, false
+	}
+	id := strings.TrimSpace(obj.ID)
+	if id == "" {
+		id = strings.TrimSpace(obj.Name)
+	}
+	if id == "" || utf8.RuneCountInString(id) > 200 {
+		return DiscoveredModel{}, false
+	}
+	free := obj.Free
+	if f, ok := pricingFree(obj.Pricing); ok {
+		v := f
+		free = &v
+	} else if free == nil {
+		free = suffixFree(id)
+	}
+	return DiscoveredModel{ID: id, Free: free}, true
+}
+
+// suffixFree recognises the OpenRouter-style ":free" model suffix.
+func suffixFree(id string) *bool {
+	if strings.HasSuffix(strings.ToLower(id), ":free") {
+		t := true
+		return &t
+	}
+	return nil
+}
+
+// pricingFree reads an upstream pricing object such as OpenRouter's
+// {"prompt": "0", "completion": "0"} (USD per token) and reports whether the
+// model is free. ok is false when the payload carries no usable pricing.
+func pricingFree(raw json.RawMessage) (free, ok bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return false, false
+	}
+	var pricing map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &pricing); err != nil {
+		return false, false
+	}
+	prompt, hasPrompt := priceValue(pricing["prompt"])
+	completion, hasCompletion := priceValue(pricing["completion"])
+	if hasPrompt || hasCompletion {
+		return (!hasPrompt || prompt == 0) && (!hasCompletion || completion == 0), true
+	}
+	if request, hasRequest := priceValue(pricing["request"]); hasRequest {
+		return request == 0, true
+	}
+	return false, false
+}
+
+// priceValue parses a price that may be encoded as a JSON number or a string.
+func priceValue(raw json.RawMessage) (float64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var f float64
+	if err := json.Unmarshal(raw, &f); err == nil {
+		return f, true
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if v, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// normalizeDiscoveredModels trims, de-duplicates and bounds discovered models.
+// When the same id appears twice, an entry carrying a free/paid hint wins.
+func normalizeDiscoveredModels(in []DiscoveredModel) []DiscoveredModel {
+	seen := make(map[string]int, len(in))
+	out := make([]DiscoveredModel, 0, len(in))
+	for _, m := range in {
+		id := strings.TrimSpace(m.ID)
+		if id == "" || utf8.RuneCountInString(id) > 200 {
+			continue
+		}
+		if i, dup := seen[id]; dup {
+			if out[i].Free == nil && m.Free != nil {
+				out[i].Free = m.Free
+			}
+			continue
+		}
+		seen[id] = len(out)
+		out = append(out, DiscoveredModel{ID: id, Free: m.Free})
+		if len(out) >= 100 {
+			break
+		}
+	}
+	return out
 }
 
 // NormalizeModelList trims, de-duplicates and bounds a list of model names.

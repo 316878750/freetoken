@@ -141,7 +141,10 @@ func mockUpstream(t *testing.T) *httptest.Server {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"object": "list",
-				"data":   []any{map[string]any{"id": "mock-model"}, map[string]any{"id": "mock-model-mini"}},
+				"data": []any{
+					map[string]any{"id": "mock-model", "pricing": map[string]any{"prompt": "0", "completion": "0"}},
+					map[string]any{"id": "mock-model-mini", "pricing": map[string]any{"prompt": "0.000001", "completion": "0.000002"}},
+				},
 			})
 			return
 		}
