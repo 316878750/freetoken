@@ -385,7 +385,7 @@
       el("div", { class: "brand" }, el("span", { class: "dot" }), "freetoken"),
       navButton("overview", "Overview"),
       navButton("square", "模型广场 Models"),
-      navButton("tokens", "API tokens"),
+      navButton("keys", "API Keys"),
       navButton("usage", "Usage"),
       navButton("billing", "账单 Billing"),
       state.user.role === "admin" ? el("div", { class: "nav-label", text: "Admin" }) : null,
@@ -416,7 +416,7 @@
     app.appendChild(el("div", { class: "shell" }, side, main));
     if (state.section === "overview") renderOverview(main);
     else if (state.section === "square") renderSquare(main);
-    else if (state.section === "tokens") renderTokens(main);
+    else if (state.section === "keys") renderKeys(main);
     else if (state.section === "usage") renderUsage(main);
     else if (state.section === "billing") renderBilling(main);
     else if (state.section === "admin-channels") renderAdminChannels(main);
@@ -474,7 +474,7 @@
     main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Overview" }), el("span", { class: "hint", text: "Region: " + state.user.region })));
 
     main.appendChild(el("div", { class: "grid stats" },
-      stat("API tokens", sm.tokens + " / " + sm.limits.tokens, "Platform tokens for /v1"),
+      stat("API keys", sm.tokens + " / " + sm.limits.tokens, "Keys for calling /v1"),
       stat("Requests (7d)", usage.requests, "Across all providers"),
       stat("Tokens (7d)", (usage.input_tokens + usage.output_tokens).toLocaleString(), usage.input_tokens.toLocaleString() + " in · " + usage.output_tokens.toLocaleString() + " out"),
       stat("Errors (7d)", usage.errors, "Failed attempts")
@@ -510,8 +510,11 @@
     var snippet = "curl " + base + "/v1/chat/completions \\\n  -H \"Authorization: Bearer ft_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"auto\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'";
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Quick start" }),
-      el("p", { class: "muted", style: "margin:0 0 10px", text: "Create an API token, then call the public data plane. Use model \"auto\" for automatic routing with fallback, or \"provider/model\" to pin one." }),
-      el("pre", { class: "code", text: snippet })
+      el("p", { class: "muted", style: "margin:0 0 10px", text: "Create an API key, then call the public data plane. Use model \"auto\" for automatic routing with fallback, or \"provider/model\" to pin one." }),
+      el("pre", { class: "code", text: snippet }),
+      el("div", { class: "row", style: "margin-top:10px" },
+        el("button", { class: "btn primary", type: "button", text: "Create API key", onclick: function () { state.section = "keys"; state.newToken = null; renderShell(); } })
+      )
     ));
 
     var providers = (state.catalog && state.catalog.providers) || [];
@@ -686,13 +689,16 @@
     ));
   }
 
-  // ------------------------------------------------------------ tokens
-  function renderTokens(main) {
-    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "API tokens" }), el("span", { class: "hint", text: "Used as Bearer tokens against /v1" })));
+  // ------------------------------------------------------------ api keys
+  function renderKeys(main) {
+    main.appendChild(el("div", { class: "page-head" },
+      el("h1", { text: "API Keys" }),
+      el("span", { class: "hint", text: "Create a key and send it as \"Authorization: Bearer ft_...\" to /v1" })
+    ));
 
     if (state.newToken) {
       var box = el("div", { class: "card" },
-        el("h2", { text: "New token — copy it now" }),
+        el("h2", { text: "New API key — copy it now" }),
         el("div", { class: "secret-box" },
           el("code", { text: state.newToken }),
           el("button", {
@@ -702,13 +708,13 @@
             }
           })
         ),
-        el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "This is the only time the full token is shown. Only a hash is stored on the server." })
+        el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "This is the only time the full API key is shown. Only a hash is stored on the server — if you lose it, create a new key and revoke this one." })
       );
       main.appendChild(box);
     }
 
-    var name = el("input", { type: "text", placeholder: "e.g. laptop", maxlength: "60" });
-    var createBtn = el("button", { class: "btn primary", type: "submit", text: "Create token" });
+    var name = el("input", { type: "text", placeholder: "e.g. laptop / production", maxlength: "60" });
+    var createBtn = el("button", { class: "btn primary", type: "submit", text: "Create API Key" });
     var form = el("form", {
       onsubmit: async function (ev) {
         ev.preventDefault();
@@ -716,17 +722,17 @@
         try {
           var res = await api("/api/tokens", { method: "POST", body: { name: name.value.trim() } });
           state.newToken = res.token;
-          toast("Token created");
+          toast("API key created");
           await refresh();
-          state.section = "tokens";
+          state.section = "keys";
           renderShell();
         } catch (err) { toast(err.message, true); } finally { createBtn.disabled = false; }
       }
     }, el("div", { class: "row" },
-      el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "Token name" }), name),
+      el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "Key name" }), name),
       createBtn
     ));
-    main.appendChild(el("div", { class: "card" }, el("h2", { text: "Create a platform token" }), form));
+    main.appendChild(el("div", { class: "card" }, el("h2", { text: "Create an API key" }), form));
 
     var rows = state.tokens.map(function (t) {
       return el("tr", null,
@@ -737,22 +743,30 @@
         el("td", null, el("button", {
           class: "btn small danger", text: "Revoke",
           onclick: async function () {
-            if (!window.confirm("Revoke token \"" + t.name + "\"? Clients using it will get 401.")) return;
+            if (!window.confirm("Revoke API key \"" + t.name + "\"? Clients using it will get 401.")) return;
             try {
               await api("/api/tokens/" + t.id, { method: "DELETE" });
-              toast("Token revoked");
-              await refresh(); state.section = "tokens"; renderShell();
+              toast("API key revoked");
+              await refresh(); state.section = "keys"; renderShell();
             } catch (err) { toast(err.message, true); }
           }
         }))
       );
     });
     main.appendChild(el("div", { class: "card" },
-      el("h2", { text: "Your tokens (" + state.tokens.length + " / " + state.summary.limits.tokens + ")" }),
+      el("h2", { text: "Your API keys (" + state.tokens.length + " / " + state.summary.limits.tokens + ")" }),
       state.tokens.length ? el("div", { class: "table-wrap" }, el("table", null,
-        el("thead", null, el("tr", null, el("th", { text: "Name" }), el("th", { text: "Prefix" }), el("th", { text: "Created" }), el("th", { text: "Last used" }), el("th", null))),
+        el("thead", null, el("tr", null, el("th", { text: "Name" }), el("th", { text: "Key" }), el("th", { text: "Created" }), el("th", { text: "Last used" }), el("th", null))),
         el("tbody", null, rows)
-      )) : el("div", { class: "empty", text: "No tokens yet. Create one to call /v1/chat/completions." })
+      )) : el("div", { class: "empty", text: "No API keys yet. Create one above to call /v1/chat/completions." })
+    ));
+
+    var base = window.location.origin.replace(/:\d+$/, ":8080");
+    var snippet = "curl " + base + "/v1/chat/completions \\\n  -H \"Authorization: Bearer ft_...\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"model\":\"auto\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'";
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Use your key" }),
+      el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Replace ft_... with your API key. Base URL: " + base + "/v1 — any OpenAI-compatible SDK works." }),
+      el("pre", { class: "code", text: snippet })
     ));
   }
 

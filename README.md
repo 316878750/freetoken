@@ -1,10 +1,10 @@
 # freetoken
 
-免费与付费模型聚合网关：平台管理员在后台接入上游渠道（品牌厂商或第三方中转）并录入平台 key 池，用户注册后用平台生成的 API token（`ft_...`）通过一个 OpenAI 兼容端点（`/v1/chat/completions`）统一调用；平台负责上游 key 加密托管、模型目录、自动降级、配额、计费与用量记账。
+免费与付费模型聚合网关：平台管理员在后台接入上游渠道（品牌厂商或第三方中转）并录入平台 key 池，用户注册后用平台生成的 API Key（`ft_...`）通过一个 OpenAI 兼容端点（`/v1/chat/completions`）统一调用；平台负责上游 key 加密托管、模型目录、自动降级、配额、计费与用量记账。
 
-- **唯一供给模式（平台托管）**：用户**不持有任何上游厂商 key**，只能创建平台 API token 使用平台 key 池中的模型——0 价免费模型不扣费，付费模型从钱包预扣/结算。渠道管理的本质就是接入上游大模型资源（渠道 + 平台 key + 模型）。
-- **数据面**：`:8080`，公开，`/v1/*`，用平台 token（`ft_...`）鉴权
-- **控制面**：`127.0.0.1:8081`，注册/登录、平台 token、模型广场、钱包、用量 + 内嵌 Web 控制台（管理员另有渠道/模型/定价/用户管理）
+- **唯一供给模式（平台托管）**：用户**不持有任何上游厂商 key**，只能创建平台 API Key 使用平台 key 池中的模型——0 价免费模型不扣费，付费模型从钱包预扣/结算。渠道管理的本质就是接入上游大模型资源（渠道 + 平台 key + 模型）。
+- **数据面**：`:8080`，公开，`/v1/*`，用平台 API Key（`ft_...`）鉴权
+- **控制面**：`127.0.0.1:8081`，注册/登录、API Keys、模型广场、钱包、用量 + 内嵌 Web 控制台（管理员另有渠道/模型/定价/用户管理）
 - **首发区域**：海外（`FREETOKEN_REGION=global`）
 - **许可证**：[AGPL-3.0](LICENSE)
 
@@ -23,7 +23,7 @@
                                       └─ 适配器（openai / gemini）→ 首字节前 429/5xx 冷却换候选
                                       
  浏览器 ── cookie ──▶ 127.0.0.1:8081  /api/* + 内嵌控制台
-                         注册登录 · 平台 token · 模型广场 · 钱包/账单 · 用量
+                         注册登录 · API Keys · 模型广场 · 钱包/账单 · 用量
                          管理员：渠道向导 / 平台 key 池 / 模型 / 分组 / 特殊折扣 / 用户 / 审计
                                       
                      PostgreSQL 17：users / sessions / providers / models /
@@ -96,7 +96,7 @@ freetoken version
 ## 使用流程
 
 1. 打开控制台 <http://127.0.0.1:8081>，注册账号（免费版 `free`：1 个 token；更高档位见 `internal/plans`）。
-2. 进入 **API tokens** 创建平台 token（`ft_` 开头，明文只显示一次，库里只存 SHA-256），然后去 **模型广场 Models** 查看平台当前提供的模型与折后价格。
+2. 进入 **API Keys** 创建 API Key（`ft_` 开头，明文只显示一次，库里只存 SHA-256），然后去 **模型广场 Models** 查看平台当前提供的模型与折后价格。
 3. 用该 token 调用 `/v1`（可选模型来自平台池；免费模型 0 价，付费模型从钱包余额预扣/结算）：
 
 ```bash
@@ -137,7 +137,7 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 
 ## 真实上游冒烟（Groq / Cerebras / OpenRouter）
 
-`cmd/smoke` 会对运行中的实例完成一遍真实链路：注册一次性账号 → 创建平台 token → 通过 `/v1/models` 读取平台 key 池当前暴露的模型 → 对每家厂商各发一次流式请求 → 再发一次 `auto` 验证选路与降级，并打印首 token 延迟、总耗时、命中厂商与回复内容。上游 key 必须已由管理员在渠道管理里录入平台 key 池；smoke 账号本身不持有任何上游凭据。
+`cmd/smoke` 会对运行中的实例完成一遍真实链路：注册一次性账号 → 创建 API Key → 通过 `/v1/models` 读取平台 key 池当前暴露的模型 → 对每家厂商各发一次流式请求 → 再发一次 `auto` 验证选路与降级，并打印首 token 延迟、总耗时、命中厂商与回复内容。上游 key 必须已由管理员在渠道管理里录入平台 key 池；smoke 账号本身不持有任何上游凭据。
 
 ```bash
 # 先启动服务并让管理员接入渠道与平台 key（docker compose up -d 或 go run ./cmd/freetoken serve）
@@ -159,7 +159,8 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 - **注册赠送**：`FREETOKEN_SIGNUP_BONUS_MICRO`（默认 0，允许 0–1,000,000,000,000 微元，即最高 ¥1,000,000）开启后，新注册用户自动建钱包并写入 `signup_bonus` 流水。
 - **用户侧 API**：`GET /api/square`（模型广场：仅列出设置了 `public_id` 的启用模型，字段为 `call_id`/`display_name`/`public_id` + 分组、原价/折后价含缓存价、折扣倍率与来源、余额状态 `ok`/`insufficient`/`free`；不返回渠道/上游 key 等路由信息；另含平台配额）；`GET /api/wallet`（钱包汇总 + 最近 100 条流水）；`GET /api/summary` 增加 `wallet` 块；`/api/usage` 事件含 `cost_micro`、折扣与价格快照、`cache_read_tokens` / `cache_write_tokens`。
 - **控制台页面**：
-  - **OVERVIEW** 增加钱包卡片（余额 / 今日消费 / 累计消费 / 累计充值）。
+  - **OVERVIEW** 增加钱包卡片（余额 / 今日消费 / 累计消费 / 累计充值）；Quick start 卡片带 **Create API key** 按钮直达 API Keys 页。
+  - **API Keys**：用户创建/管理调用 `/v1` 的 API Key 入口——填写 Key 名称创建（`ft_` 前缀，明文只在创建时展示一次并可复制，服务端只存 SHA-256 哈希）、列表显示名称/前缀/创建时间/最后使用时间、Revoke 吊销（立即 401）；页面下方附 `curl` 调用示例（Base URL 自动指向 `:8080/v1`）。
   - **模型广场 Models**：只展示三列——**Model**（可调用的模型名称 `public_id`，下方为显示名/分组）、**Price / 1M**（折后输入/输出价、缓存读取/写入折后价（未单独设价显示 `cache = input`）、原价 `list`）、**Discount**（折扣倍率如 `0.80 ×` 与来源徽标 `special`/`group`/`model`，无折扣显示 `1.0000 (list)`）；不显示渠道、上游模型 key、能力、上下文、来源、余额列。按分组标签与模型名筛选。
   - **账单 Billing**：余额、今日消费、累计消费、累计充值四张卡片 + 钱包流水表（类型、金额、变动后余额、备注/模型/请求）。
   - **Usage** 表格增加 **Cache hit** 与 **Cost** 列（`¥x.xxxxxx` 格式，微元精确展示）。

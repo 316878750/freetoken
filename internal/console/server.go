@@ -405,7 +405,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if count >= limits.Tokens {
-		httpx.WriteError(w, http.StatusForbidden, "plan_limit", "token limit reached for your plan; revoke a token or upgrade")
+		httpx.WriteError(w, http.StatusForbidden, "plan_limit", "API key limit reached for your plan; revoke an API key or upgrade")
 		return
 	}
 	plain, hash := auth.NewToken("ft_", 24)
@@ -425,7 +425,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
 		"token":     plain,
 		"api_token": t,
-		"warning":   "store this token now; it will not be shown again",
+		"warning":   "store this API key now; it will not be shown again",
 	})
 }
 
@@ -433,12 +433,12 @@ func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "token id is not a valid UUID")
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "API key id is not a valid UUID")
 		return
 	}
 	if err := s.store.RevokeToken(r.Context(), u.ID, id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			httpx.WriteError(w, http.StatusNotFound, "not_found", "token not found")
+			httpx.WriteError(w, http.StatusNotFound, "not_found", "API key not found")
 			return
 		}
 		s.logger.Error("revoke token failed", "error", err)

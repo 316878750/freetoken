@@ -77,9 +77,9 @@ func main() {
 
 	token, err := createToken(client, *consoleURL, "smoke")
 	if err != nil {
-		fatalf("create platform token: %v", err)
+		fatalf("create API key: %v", err)
 	}
-	fmt.Printf("token %s...\n\n", token[:11])
+	fmt.Printf("API key %s...\n\n", token[:11])
 
 	modelsByProvider, err := listModels(client, *apiURL, token)
 	if err != nil {
