@@ -164,15 +164,15 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 - **缓存 token 计量**：适配器把各协议的 prompt-cache 字段归一到 `upstream.Usage.CacheReadTokens` / `CacheWriteTokens`：OpenAI 兼容协议读 `usage.prompt_tokens_details.cached_tokens`（流式与一次性响应都解析；兼容 `prompt_cache_hit_tokens`），Gemini 读 `usageMetadata.cachedContentTokenCount` 并在转发的 OpenAI 形状 `usage` 里补回 `prompt_tokens_details.cached_tokens`；Anthropic 的 `cache_read_input_tokens` / `cache_creation_input_tokens` 待接入该协议适配器时沿用同一对字段。`usage_events` 记录 `cache_read_tokens` / `cache_write_tokens` 及价格快照 `cache_read_price_micro` / `cache_write_price_micro`。
 - **预扣与结算**：付费平台请求在转发前按“提示词估算 + max_tokens（默认 1024）”预扣一笔 `hold`（`HoldWallet` 条件扣减，余额不足返回 **402 `insufficient_balance`**）；请求结束后按实际 token 结算（`SettleWallet`，多退少补，余额可为负并写 `consume` 流水、累加 `total_spent_micro`）；上游失败或客户端断开且没有 usage 时全额退回（`ReleaseHold`）；进程崩溃遗留超过 15 分钟的 hold 在启动时回收。
 - **注册赠送**：`FREETOKEN_SIGNUP_BONUS_MICRO`（默认 0，允许 0–1,000,000,000,000 微元，即最高 ¥1,000,000）开启后，新注册用户自动建钱包并写入 `signup_bonus` 流水。
-- **用户侧 API**：`GET /api/square`（模型广场：仅列出设置了 `public_id` 的启用模型，字段为 `call_id`/`display_name`/`public_id` + 分组、原价/折后价含缓存价、折扣倍率与来源、余额状态 `ok`/`insufficient`/`free`；不返回渠道/上游 key 等路由信息；另含平台配额）；`GET /api/wallet`（钱包汇总 + 最近 100 条流水）；`GET /api/summary` 增加 `wallet` 块；`/api/usage` 事件含 `cost_micro`、折扣与价格快照、`cache_read_tokens` / `cache_write_tokens`。
+- **用户侧 API**：`GET /api/square`（模型广场：与模型管理列表自动同步，列出所有启用的平台模型——设置了 `public_id` 的以别名作为 `call_id`，未设置的以 `provider/model_id` 出现（与 `/v1/models` 一致），字段为 `call_id`/`display_name`/`public_id` + 分组、原价/折后价含缓存价、折扣倍率与来源、余额状态 `ok`/`insufficient`/`free`；不返回渠道/上游 key 等路由信息；另含平台配额）；`GET /api/wallet`（钱包汇总 + 最近 100 条流水）；`GET /api/summary` 增加 `wallet` 块；`/api/usage` 事件含 `cost_micro`、折扣与价格快照、`cache_read_tokens` / `cache_write_tokens`。
 - **控制台页面**：
   - **OVERVIEW** 增加钱包卡片（余额 / 今日消费 / 累计消费 / 累计充值）；Quick start 卡片带 **Create API key** 按钮直达 API Keys 页。
   - **API Keys**：用户创建/管理调用 `/v1` 的 API Key 入口——填写 Key 名称创建（`ft_` 前缀，明文只在创建时展示一次并可复制，服务端只存 SHA-256 哈希）、**数量不限**（不按套餐限制）、列表显示名称/前缀/创建时间/最后使用时间、Revoke 吊销（立即 401）；页面下方附 `curl` 调用示例（Base URL 自动指向 `:8080/v1`）。
-  - **模型广场 Models**：只展示三列——**Model**（可调用的模型名称 `public_id`，下方为显示名/分组）、**Price / 1M**（折后输入/输出价、缓存读取/写入折后价（未单独设价显示 `cache = input`）、原价 `list`）、**Discount**（折扣倍率如 `0.80 ×` 与来源徽标 `special`/`group`/`model`，无折扣显示 `1.0000 (list)`）；不显示渠道、上游模型 key、能力、上下文、来源、余额列。按分组标签与模型名筛选。
+  - **模型广场 Models**：只展示三列——**Model**（可调用的模型名称：别名或 `provider/model_id`，下方为显示名/分组）、**Price / 1M**（折后输入/输出价、缓存读取/写入折后价（未单独设价显示 `cache = input`）、原价 `list`）、**Discount**（折扣倍率如 `0.80 ×` 与来源徽标 `special`/`group`/`model`，无折扣显示 `1.0000 (list)`）；不显示渠道、上游模型 key、能力、上下文、来源、余额列。按分组标签与模型名筛选。
   - **账单 Billing**：余额、今日消费、累计消费、累计充值四张卡片 + 钱包流水表（类型、金额、变动后余额、备注/模型/请求）。
   - **Usage** 表格增加 **Cache hit** 与 **Cost** 列（`¥x.xxxxxx` 格式，微元精确展示）。
 - **管理员页面（阶段 C 新增）**：
-  - **模型管理 Models**：表单与表格新增 **Public ID（对外模型名称，设置后才会出现在模型广场）**、模型分组、输入/输出原价与缓存读取/写入原价（按“元 / 百万 tokens”填写，前端换算为微元）、模型折扣（按倍率填写，如 `0.80`），并可按分组筛选；表格额外显示缓存价行（未设价显示 `cache = input`）。
+  - **模型管理 Models**：表单与表格新增 **Public ID（对外模型名称，可选别名；不设置时模型以 `provider/model_id` 出现在模型广场）**、模型分组、输入/输出原价与缓存读取/写入原价（按“元 / 百万 tokens”填写，前端换算为微元）、模型折扣（按倍率填写，如 `0.80`），并可按分组筛选；表格额外显示缓存价行（未设价显示 `cache = input`）。
   - **模型分组 Groups**：分组 CRUD（名称、描述、分组折扣倍率、排序、启停）；删除分组后其模型变为未分组并回退到模型级折扣。
   - **特殊折扣 Discounts**：为“用户 × 模型”设置覆盖折扣（倍率、备注、过期时间可选，重复保存同一组合即覆盖）；列表显示用户邮箱、模型、过期状态，可移除。
   - **用户管理 Users**：按邮箱/昵称、状态、套餐筛选；查看单个用户详情（钱包、流水最近 50 条、近 30 天用量与事件）；修改套餐/状态/角色；钱包充值（`recharge`）或调整（`adjust`，可为负但余额不得低于 0）。内置守卫：不能封禁/降级自己（`self_guard`），至少保留一名 active 管理员（`last_admin`）。
@@ -269,7 +269,7 @@ go test ./... -timeout 8m
 
 - 目录里的免费额度（RPM/RPD/TPM/TPD）是快照数据，需要定期复核；目前无后台自动刷新。
 - 目前仅实现 `openai` 与 `gemini` 协议适配器；`anthropic` 协议、`/v1/embeddings`、`/v1/models` 的完整 OpenAI 兼容字段尚未实现。
-- 对外模型 ID（`public_id` 别名）已支持同别名跨渠道归一化与降级，模型广场仅发布设置了 `public_id` 的模型；更细的别名级定价/别名级配额尚未实现（价格与折扣仍按底层 `provider/model_id` 模型行解析，同一别名下多渠道各自计价）。
+- 对外模型 ID（`public_id` 别名）已支持同别名跨渠道归一化与降级，模型广场与模型管理列表自动同步（无别名的模型以 `provider/model_id` 出现）；更细的别名级定价/别名级配额尚未实现（价格与折扣仍按底层 `provider/model_id` 模型行解析，同一别名下多渠道各自计价）。
 - 支付/套餐升级（`payment_events` 表已建）尚未接入。
 - 管理后台已提供 Web 界面（渠道 / 上游 API Key / 模型 / 模型分组 / 特殊折扣 / 用户管理 / 审计）；计费已支持预扣结算与钱包流水，但**在线支付/套餐自助升级**尚未接入（`payment_events` 表已建，目前由管理员手工充值）。
 - 中国区（`cn`）未开放，按计划首发只做海外区。

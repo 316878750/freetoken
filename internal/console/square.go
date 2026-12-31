@@ -40,9 +40,13 @@ type squarePricing struct {
 	Free                     bool   `json:"free"`
 }
 
-// handleSquare returns the model square: every model with a public id (alias)
-// that the user can call, with the user's effective pricing and discount
-// source. Upstream channel details stay server-side.
+// handleSquare returns the model square: every enabled model on a platform
+// channel, mirroring the admin model list. Aliased models are published under
+// their public id; models without an alias use their qualified
+// `provider/model_id` id — the same id the public /v1/models endpoint already
+// lists for them. Each entry carries the user's effective pricing and discount
+// source. Upstream channel details (keys, upstream API key labels) stay
+// server-side.
 func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	providers, err := s.store.ListProviders(r.Context())
@@ -100,11 +104,9 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 		if !providerEnabled[m.ProviderID] {
 			continue
 		}
-		// The model square only publishes models with a caller-facing public
-		// id: upstream provider/model IDs never appear on the square.
-		if m.PublicID == "" {
-			continue
-		}
+		// The square mirrors the admin model list: aliased models are
+		// published under their public id, unaliased ones under the same
+		// qualified `provider/model_id` id /v1/models already lists.
 		pricing, err := s.store.ResolvePricing(r.Context(), u.ID, m.ID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {

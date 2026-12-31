@@ -216,7 +216,11 @@ func TestModelPublicAlias(t *testing.T) {
 		t.Fatalf("/v1/models after oss-chat alias: %s", body)
 	}
 
-	// --- model square: public names only, no upstream provider/model IDs ----
+	// --- model square: mirrors the admin model list --------------------------
+	// Aliased models are published under their public id; unaliased models
+	// (seed + created) appear under their qualified id, the same id
+	// /v1/models already lists for them. Upstream API key labels and the
+	// model_ids of aliased models never appear.
 	status, body = user.do(http.MethodGet, e.console.URL+"/api/square", nil, nil)
 	if status != http.StatusOK {
 		t.Fatalf("square: %d %s", status, body)
@@ -227,9 +231,11 @@ func TestModelPublicAlias(t *testing.T) {
 	if !strings.Contains(string(body), `"public_id":"oss-chat"`) {
 		t.Fatalf("square should list every aliased model: %s", body)
 	}
-	// Models without a public id are not published on the square, and upstream
-	// details never appear there.
-	for _, leak := range []string{"groq/", "cerebras/", "alias-groq-1", "alias-cerebras-1", "llama-3.3-70b-versatile", `"provider_id"`, `"model_id"`, `"qualified_id"`, `"provider_name"`} {
+	// Unaliased models sync to the square under their qualified id.
+	if !strings.Contains(string(body), `"call_id":"groq/llama-3.3-70b-versatile"`) {
+		t.Fatalf("square should list unaliased models by qualified id: %s", body)
+	}
+	for _, leak := range []string{"alias-groq-1", "alias-cerebras-1", `"provider_id"`, `"model_id"`, `"qualified_id"`, `"provider_name"`} {
 		if strings.Contains(string(body), leak) {
 			t.Fatalf("square leaks upstream detail %s: %s", leak, body)
 		}

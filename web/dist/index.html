@@ -1358,7 +1358,7 @@
 
   function renderAdminModels(main) {
     var editing = state.adminEdit.model;
-    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "模型管理 Models" }), el("span", { class: "hint", text: "Source of the model square: public id, pricing, discount, group and priority" })));
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "模型管理 Models" }), el("span", { class: "hint", text: "Every enabled model syncs to the model square automatically; public id renames it, pricing/discount/group apply there" })));
 
     var provSel = el("select", { disabled: !!editing }, providerOptions(editing ? editing.provider_id : state.adminModelFilter, false));
     var keyIn = el("input", { type: "text", placeholder: "Model ID, e.g. gpt-4o-mini", maxlength: "200", disabled: !!editing, value: editing ? editing.model_id : "" });
