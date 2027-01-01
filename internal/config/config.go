@@ -46,6 +46,48 @@ type Config struct {
 	UpstreamTimeout  time.Duration
 	MaxBodyBytes     int64
 	LogLevel         string
+	// PlanPrices maps paid plans (plus/pro/team) to their price in micro-CNY
+	// per 30 days, used by the self-service order flow.
+	PlanPrices map[string]int64
+	// WeChat holds WeChat Pay v3 Native QR credentials; Enabled when all
+	// required fields are present.
+	WeChat WeChatConfig
+	// Crypto holds the TRC20 USDT/USDC receiving address and pricing.
+	Crypto CryptoConfig
+}
+
+// WeChatConfig is the WeChat Pay v3 Native merchant configuration.
+type WeChatConfig struct {
+	MchID         string
+	AppID         string
+	APIV3Key      string
+	SerialNo      string
+	PrivateKeyPEM string
+	NotifyURL     string
+	APIBase       string
+}
+
+// Enabled reports whether WeChat Pay is fully configured.
+func (w WeChatConfig) Enabled() bool {
+	return w.MchID != "" && w.AppID != "" && len(w.APIV3Key) == 32 && w.SerialNo != "" && w.PrivateKeyPEM != "" && w.NotifyURL != ""
+}
+
+// CryptoConfig is the TRC20 stablecoin receiving configuration.
+type CryptoConfig struct {
+	Address     string
+	RateMicro   int64 // micro-CNY per 1 USDT/USDC (e.g. 7_200_000 = 7.20)
+	TronGridURL string
+	TronAPIKey  string
+}
+
+// Enabled reports whether crypto payment is configured.
+func (c CryptoConfig) Enabled() bool {
+	return c.Address != "" && c.RateMicro > 0
+}
+
+// DefaultPlanPrices are used when FREETOKEN_PLAN_PRICES is not set.
+func DefaultPlanPrices() map[string]int64 {
+	return map[string]int64{"plus": 29_000_000, "pro": 99_000_000, "team": 299_000_000}
 }
 
 // Getenv is the environment lookup used by LoadFrom.
@@ -205,7 +247,103 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 		return nil, fmt.Errorf("FREETOKEN_LOG_LEVEL must be debug, info, warn or error, got %q", cfg.LogLevel)
 	}
 
+	cfg.PlanPrices = DefaultPlanPrices()
+	if raw := strings.TrimSpace(getenv("FREETOKEN_PLAN_PRICES")); raw != "" {
+		prices := map[string]int64{}
+		for _, item := range strings.Split(raw, ",") {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			plan, amount, ok := strings.Cut(item, "=")
+			plan = strings.ToLower(strings.TrimSpace(plan))
+			if !ok || (plan != "plus" && plan != "pro" && plan != "team") {
+				return nil, fmt.Errorf("FREETOKEN_PLAN_PRICES entries must look like plus=29,pro=99,team=299; got %q", item)
+			}
+			micro, err := parseYuanMicro(strings.TrimSpace(amount))
+			if err != nil || micro <= 0 || micro > 1_000_000_000_000 {
+				return nil, fmt.Errorf("FREETOKEN_PLAN_PRICES %s price is invalid: %q", plan, amount)
+			}
+			prices[plan] = micro
+		}
+		if len(prices) > 0 {
+			cfg.PlanPrices = prices
+		}
+	}
+
+	cfg.WeChat = WeChatConfig{
+		MchID:     strings.TrimSpace(getenv("FREETOKEN_WECHAT_MCHID")),
+		AppID:     strings.TrimSpace(getenv("FREETOKEN_WECHAT_APPID")),
+		APIV3Key:  strings.TrimSpace(getenv("FREETOKEN_WECHAT_API_V3_KEY")),
+		SerialNo:  strings.TrimSpace(getenv("FREETOKEN_WECHAT_SERIAL_NO")),
+		NotifyURL: strings.TrimSpace(getenv("FREETOKEN_WECHAT_NOTIFY_URL")),
+		APIBase:   strings.TrimSpace(getenv("FREETOKEN_WECHAT_API_BASE")),
+	}
+	if keyFile := strings.TrimSpace(getenv("FREETOKEN_WECHAT_PRIVATE_KEY_FILE")); keyFile != "" {
+		pem, err := os.ReadFile(keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("FREETOKEN_WECHAT_PRIVATE_KEY_FILE cannot be read: %w", err)
+		}
+		cfg.WeChat.PrivateKeyPEM = string(pem)
+	}
+	if cfg.WeChat.APIBase == "" {
+		cfg.WeChat.APIBase = "https://api.mch.weixin.qq.com"
+	}
+	wechatAny := cfg.WeChat.MchID != "" || cfg.WeChat.AppID != "" || cfg.WeChat.APIV3Key != "" || cfg.WeChat.SerialNo != "" || cfg.WeChat.PrivateKeyPEM != ""
+	if wechatAny && !cfg.WeChat.Enabled() {
+		return nil, errors.New("WeChat Pay is partially configured: set FREETOKEN_WECHAT_MCHID, FREETOKEN_WECHAT_APPID, FREETOKEN_WECHAT_SERIAL_NO, FREETOKEN_WECHAT_API_V3_KEY (32 chars), FREETOKEN_WECHAT_PRIVATE_KEY_FILE and FREETOKEN_WECHAT_NOTIFY_URL")
+	}
+
+	cfg.Crypto = CryptoConfig{
+		Address:     strings.TrimSpace(getenv("FREETOKEN_CRYPTO_ADDRESS")),
+		TronGridURL: strings.TrimSpace(getenv("FREETOKEN_CRYPTO_TRONGRID_URL")),
+		TronAPIKey:  strings.TrimSpace(getenv("FREETOKEN_CRYPTO_TRON_API_KEY")),
+	}
+	if cfg.Crypto.TronGridURL == "" {
+		cfg.Crypto.TronGridURL = "https://api.trongrid.io"
+	}
+	cfg.Crypto.RateMicro = 7_200_000
+	if raw := strings.TrimSpace(getenv("FREETOKEN_CRYPTO_USDT_RATE")); raw != "" {
+		micro, err := parseYuanMicro(raw)
+		if err != nil || micro <= 0 || micro > 1_000_000_000_000 {
+			return nil, fmt.Errorf("FREETOKEN_CRYPTO_USDT_RATE must be a positive CNY per USDT price, got %q", raw)
+		}
+		cfg.Crypto.RateMicro = micro
+	}
+	if cfg.Crypto.Address != "" {
+		if len(cfg.Crypto.Address) < 26 || len(cfg.Crypto.Address) > 64 || !strings.HasPrefix(cfg.Crypto.Address, "T") {
+			return nil, fmt.Errorf("FREETOKEN_CRYPTO_ADDRESS must be a TRON (TRC20) address starting with T, got %q", cfg.Crypto.Address)
+		}
+	}
+
 	return cfg, nil
+}
+
+// parseYuanMicro parses a CNY amount with up to 6 decimals into micro-CNY.
+func parseYuanMicro(raw string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, errors.New("empty amount")
+	}
+	whole, frac, _ := strings.Cut(raw, ".")
+	if whole == "" {
+		whole = "0"
+	}
+	w, err := strconv.ParseInt(whole, 10, 64)
+	if err != nil || w < 0 {
+		return 0, fmt.Errorf("invalid amount %q", raw)
+	}
+	if len(frac) > 6 {
+		return 0, fmt.Errorf("amount %q has more than 6 decimals", raw)
+	}
+	for len(frac) < 6 {
+		frac += "0"
+	}
+	f, err := strconv.ParseInt(frac, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid amount %q", raw)
+	}
+	return w*1_000_000 + f, nil
 }
 
 // IsProduction reports whether the process runs in production mode.

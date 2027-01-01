@@ -195,6 +195,7 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 - **模型接入自检 Self-check**：模型行提供 **自检** 按钮（`GET /api/admin/models/{id}/selfcheck`），一次性跑完整条接入链路并逐项给出结果与修复提示：模型是否启用 → 渠道是否存在/启用/协议是否受支持 → 出站地址是否被策略放行 → 是否有上游 API Key 覆盖该模型（考虑 `model_filter`）→ chat/tools/vision 实时探测（内部复用 Probe，不扣钱包、不消耗配额）→ 声明能力与探测结果是否一致（不一致给 warn 与一键 Probe+apply 提示）→ temperature 白名单 → 定价。每项状态为 `ok` / `warn` / `fail`，全部无 `fail` 时 `ok=true`；失败项附带 `hint` 指明去哪个页面改什么。
 - **模型参数 quirk（声明式）**：`models.quirks` 可声明上游的特殊限制，目前支持 **temperature 白名单**（`temperature_allowed`，如 Kimi 仅接受 `0, 0.6, 1`）：请求携带的温度不在白名单时**就近吸附**到最近允许值（并列取较小值），响应头 `X-Freetoken-Quirks` 记录改写（如 `temperature 0.7 -> 0.6`），不再等上游返回 400。请求失败时错误体附带 `attempts` 数组（每个候选 key 的 `error_code`、上游 `detail`、`latency_ms`）与 `detail`（命中的具体配额限额，如 `RPM: 10 requests/min on the free plan`），便于客户端与排障直接定位根因。
 - **模型分组 Groups / 特殊折扣 Discounts / 用户管理 Users**：见上一节“计费、钱包与模型广场（阶段 C）”。
+- **订单 Orders 与套餐自助升级**：用户在 **账单 Billing** 页的 *Plans & upgrade* 卡片自助购买 `plus` / `pro` / `team`（每单 30 天，同套餐续费在现有到期时间上顺延 30 天），支持两种收款方式：**微信支付 Native 扫码**（`POST /api/orders` 返回 `code_url` 与服务端渲染的二维码；支持主动查单 `POST /api/orders/{id}/check` 与 `POST /api/payments/wechat/notify` 回调，回调先用 API v3 key 解密再用签名查单二次确认后才开通）与 **TRC20 USDT / USDC 转账**（按 `FREETOKEN_CRYPTO_USDT_RATE` 折算，并为每笔待支付订单附加唯一的微单位偏移量以便链上精确匹配；通过 TronGrid 查询 `to` 地址、合约与精确金额后结算）。订单状态 `pending → paid / expired / cancelled`，`payment_events` 记录已结算事件（幂等）；套餐到期后有效套餐自动回退为 `free`（`users.plan_expires_at`）。管理员在 **订单 Orders** 页查看全部订单，并可对 pending 订单 *Mark paid* 人工确认（例如链上浏览器 API 不可用时）。
 - **审计日志 Audit**：最近 100 条管理员操作（`admin.provider.*` / `admin.model.*` / `admin.group.*` / `admin.discount.*` / `admin.user.*` 等）。
 - **种子不覆盖管理员编辑**：`providers` / `models` 新增 `origin` 与 `admin_locked`；管理员改过或新建的行在启动 seed 时保持原样，未改动的内置行仍随代码更新。
 - 管理 API 全部位于控制面 `/api/admin/*`，需要 `role=admin` 会话（非管理员返回 403 `admin_required`），所有变更写入 `audit_logs`。
@@ -221,6 +222,16 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 | `FREETOKEN_UPSTREAM_PROXY` | 空 | 上游调用走指定代理（`http://`、`https://`、`socks5://`、`socks5h://`）。用于本机或机房无法直连 Groq/Cerebras 等厂商的网络；设置后目标域名解析与 IP 校验由代理完成，厂商域名 allowlist、HTTPS 与禁重定向仍然生效 |
 | `FREETOKEN_TRUST_PROXY` | `false` | 是否信任 `X-Forwarded-For` |
 | `FREETOKEN_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
+| `FREETOKEN_PLAN_PRICES` | `plus=29,pro=99,team=299` | 自助购买套餐的价格（元 / 30 天），如 `plus=29.9,pro=99,team=299` |
+| `FREETOKEN_WECHAT_MCHID` / `FREETOKEN_WECHAT_APPID` / `FREETOKEN_WECHAT_SERIAL_NO` | 空 | 微信支付 v3 商户号、应用 ID、商户证书序列号；与下面三项同时配置后才启用微信收款 |
+| `FREETOKEN_WECHAT_API_V3_KEY` | 空 | 微信支付 API v3 密钥（32 字节），用于回调解密 |
+| `FREETOKEN_WECHAT_PRIVATE_KEY_FILE` | 空 | 商户 API 私钥 PEM 文件路径（`apiclient_key.pem`） |
+| `FREETOKEN_WECHAT_NOTIFY_URL` | 空 | 微信支付回调地址（公网 HTTPS，指向 `https://<host>/api/payments/wechat/notify`） |
+| `FREETOKEN_WECHAT_API_BASE` | `https://api.mch.weixin.qq.com` | 微信支付 API 基地址（测试环境可指向 mock） |
+| `FREETOKEN_CRYPTO_ADDRESS` | 空 | TRC20 收款地址（TRON 地址，T 开头）；配置后启用 USDT/USDC 收款 |
+| `FREETOKEN_CRYPTO_USDT_RATE` | `7.2` | 1 USDT/USDC 折合人民币元（用于计算应收金额） |
+| `FREETOKEN_CRYPTO_TRONGRID_URL` | `https://api.trongrid.io` | TronGrid API 基地址（查询 TRC20 转账） |
+| `FREETOKEN_CRYPTO_TRON_API_KEY` | 空 | TronGrid API Key（可选，提高查询限额） |
 
 ## 目录结构
 
@@ -272,8 +283,8 @@ go test ./... -timeout 8m
 - 目录里的免费额度（RPM/RPD/TPM/TPD）是快照数据，需要定期复核；目前无后台自动刷新。
 - 已实现 `openai`、`anthropic`、`gemini` 三种协议适配器；`/v1/embeddings`、`/v1/models` 的完整 OpenAI 兼容字段尚未实现。
 - 对外模型 ID（`public_id` 别名）已支持同别名跨渠道归一化与降级，模型广场与模型管理列表自动同步（无别名的模型以 `provider/model_id` 出现）；更细的别名级定价/别名级配额尚未实现（价格与折扣仍按底层 `provider/model_id` 模型行解析，同一别名下多渠道各自计价）。
-- 支付/套餐升级（`payment_events` 表已建）尚未接入。
-- 管理后台已提供 Web 界面（渠道 / 上游 API Key / 模型 / 模型分组 / 特殊折扣 / 用户管理 / 审计）；计费已支持预扣结算与钱包流水，但**在线支付/套餐自助升级**尚未接入（`payment_events` 表已建，目前由管理员手工充值）。
+- 在线支付已接入微信支付 Native 与 TRC20 USDT/USDC；ERC20 链上收款与退款/发票流程尚未实现（管理员可通过充值/调整或人工 Mark paid 处理）。
+- 管理后台已提供 Web 界面（渠道 / 上游 API Key / 模型 / 模型分组 / 特殊折扣 / 用户管理 / 订单 / 审计）；计费已支持预扣结算与钱包流水，套餐支持在线自助购买（微信支付 Native / TRC20 USDT / USDC）。
 - 中国区（`cn`）未开放，按计划首发只做海外区。
 
 ## 许可证

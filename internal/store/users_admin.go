@@ -16,14 +16,17 @@ type AdminUserView struct {
 	TotalSpentMicro     int64 `json:"total_spent_micro"`
 }
 
-const adminUserColumns = `u.id, u.email, u.password_hash, u.display_name, u.role, u.status, u.region, u.plan, u.created_at, u.last_login_at`
+const adminUserColumns = `u.id, u.email, u.password_hash, u.display_name, u.role, u.status, u.region, u.plan, u.plan_expires_at, u.created_at, u.last_login_at`
 
 func scanAdminUser(row pgx.Row) (AdminUserView, error) {
 	var v AdminUserView
-	err := row.Scan(&v.ID, &v.Email, &v.PasswordHash, &v.DisplayName, &v.Role, &v.Status, &v.Region, &v.Plan, &v.CreatedAt, &v.LastLoginAt,
+	err := row.Scan(&v.ID, &v.Email, &v.PasswordHash, &v.DisplayName, &v.Role, &v.Status, &v.Region, &v.Plan, &v.PlanExpiresAt, &v.CreatedAt, &v.LastLoginAt,
 		&v.BalanceMicro, &v.TotalRechargedMicro, &v.TotalSpentMicro)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AdminUserView{}, ErrNotFound
+	}
+	if err == nil {
+		v.Plan = effectivePlan(v.Plan, v.PlanExpiresAt)
 	}
 	return v, err
 }
@@ -90,8 +93,11 @@ type UserAdminPatch struct {
 
 // UpdateUserAdmin applies a partial admin update and returns the fresh user.
 func (s *Store) UpdateUserAdmin(ctx context.Context, id int64, patch UserAdminPatch) (User, error) {
+	// An admin plan change is a manual grant with no expiry: clear any
+	// purchased plan expiry so the new plan does not silently expire.
 	row := s.pool.QueryRow(ctx, `update users set
 			plan = coalesce($2, plan),
+			plan_expires_at = case when $2::text is not null then null else plan_expires_at end,
 			status = coalesce($3, status),
 			role = coalesce($4, role)
 		where id = $1 returning `+userColumns,

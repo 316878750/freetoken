@@ -72,6 +72,8 @@ func (s *Server) mountAdminRoutes(r chi.Router) {
 		r.Get("/users/{id}", s.handleAdminGetUser)
 		r.Patch("/users/{id}", s.handleAdminUpdateUser)
 		r.Post("/users/{id}/wallet", s.handleAdminWallet)
+		r.Get("/orders", s.handleAdminListOrders)
+		r.Post("/orders/{id}/mark-paid", s.handleAdminMarkOrderPaid)
 		r.Get("/audit", s.handleAdminAudit)
 	})
 }

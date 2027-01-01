@@ -170,6 +170,7 @@
     adminModelFilter: "", adminModelQuery: "", adminModelGroup: "",
     adminUserQuery: "", adminUserStatus: "", adminUserPlan: "",
     selfCheck: null,
+    plans: null, orders: [], order: null, orderPolling: false,
     wizard: null };
 
   // ------------------------------------------------------------ helpers
@@ -207,6 +208,12 @@
     var t = el("div", { class: "toast" + (isErr ? " err" : ""), text: msg });
     document.body.appendChild(t);
     setTimeout(function () { t.remove(); }, 3800);
+  }
+
+  function copyText(t) {
+    if (!t) return;
+    if (navigator.clipboard) navigator.clipboard.writeText(String(t)).then(function () { toast("Copied"); }, function () { toast("Copy failed", true); });
+    else toast("Copy is not supported in this browser", true);
   }
 
   async function api(path, opts) {
@@ -395,6 +402,7 @@
       state.user.role === "admin" ? navButton("admin-groups", "模型分组 Groups") : null,
       state.user.role === "admin" ? navButton("admin-discounts", "特殊折扣 Discounts") : null,
       state.user.role === "admin" ? navButton("admin-users", "用户管理 Users") : null,
+      state.user.role === "admin" ? navButton("admin-orders", "订单 Orders") : null,
       state.user.role === "admin" ? navButton("admin-audit", "审计日志 Audit") : null,
       el("div", { class: "spacer" }),
       el("div", { class: "who" },
@@ -425,6 +433,7 @@
     else if (state.section === "admin-groups") renderAdminGroups(main);
     else if (state.section === "admin-discounts") renderAdminDiscounts(main);
     else if (state.section === "admin-users") renderAdminUsers(main);
+    else if (state.section === "admin-orders") renderAdminOrders(main);
     else if (state.section === "admin-audit") renderAdminAudit(main);
     else renderUsage(main);
   }
@@ -436,14 +445,19 @@
       api("/api/tokens"),
       api("/api/usage?days=7"),
       api("/api/square"),
-      api("/api/wallet")
+      api("/api/wallet"),
+      api("/api/plans"),
+      api("/api/orders")
     ]);
     state.summary = results[0];
+    if (results[0] && results[0].user) state.user = results[0].user;
     state.catalog = results[1];
     state.tokens = results[2].tokens || [];
     state.usage = results[3];
     state.square = results[4];
     state.wallet = results[5];
+    state.plans = results[6];
+    state.orders = results[7].orders || [];
     if (state.user && state.user.role === "admin") {
       var adminResults = await Promise.all([
         api("/api/admin/providers"),
@@ -452,7 +466,8 @@
         api("/api/admin/audit?limit=100"),
         api("/api/admin/model-groups"),
         api("/api/admin/discounts"),
-        api("/api/admin/users?limit=100")
+        api("/api/admin/users?limit=100"),
+        api("/api/admin/orders?limit=100")
       ]);
       state.admin.providers = adminResults[0].providers || [];
       state.admin.models = adminResults[1].models || [];
@@ -461,6 +476,7 @@
       state.admin.groups = adminResults[4].groups || [];
       state.admin.discounts = adminResults[5].discounts || [];
       state.admin.users = adminResults[6].users || [];
+      state.admin.orders = adminResults[7].orders || [];
     }
   }
 
@@ -649,6 +665,150 @@
   }
 
   // ------------------------------------------------------------ billing
+  // ------------------------------------------------------------ plans & orders
+  var PLAN_LABELS = { free: "Free", plus: "Plus", pro: "Pro", team: "Team" };
+  var PROVIDER_LABELS = { wechat: "WeChat Pay", usdt: "USDT (TRC20)", usdc: "USDC (TRC20)" };
+  var ORDER_STATUS_KIND = { paid: "ok", pending: "warn", expired: "", cancelled: "", failed: "bad" };
+
+  function orderStatusBadge(status) {
+    return badge(status, ORDER_STATUS_KIND[status] || "");
+  }
+
+  function pollOrder(id) {
+    setTimeout(async function () {
+      if (!state.order || state.order.order.id !== id) { state.orderPolling = false; return; }
+      try {
+        var res = await api("/api/orders/" + id);
+        if (!state.order || state.order.order.id !== id) { state.orderPolling = false; return; }
+        var changed = res.order.status !== state.order.order.status;
+        state.order = res;
+        if (res.order.status === "paid") {
+          state.orderPolling = false;
+          state.order = null;
+          toast("Payment received — plan upgraded");
+          await refresh();
+          renderShell();
+          return;
+        }
+        if (res.order.status !== "pending") {
+          state.orderPolling = false;
+          toast("Order " + res.order.status);
+          renderShell();
+          return;
+        }
+        if (changed) renderShell();
+        pollOrder(id);
+      } catch (e) {
+        pollOrder(id);
+      }
+    }, 3000);
+  }
+
+  function ensureOrderPolling() {
+    if (state.orderPolling) return;
+    if (!state.order || !state.order.order || state.order.order.status !== "pending") return;
+    state.orderPolling = true;
+    pollOrder(state.order.order.id);
+  }
+
+  function renderPlansSection(main) {
+    var pd = state.plans || { plans: [], payments_enabled: false };
+    var offers = pd.plans || [];
+    var methods = (offers[0] && offers[0].methods) || [];
+    var current = state.user.plan || "free";
+    var exp = state.user.plan_expires_at;
+    var card = el("div", { class: "card" },
+      el("h2", { text: "套餐升级 Plans & upgrade" }),
+      el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px",
+        text: "Current plan: " + (PLAN_LABELS[current] || current) + (exp ? " · valid until " + fmtTime(exp) : " · no expiry") + ". Paid plans last 30 days; renewing the same plan extends the expiry." })
+    );
+    if (!pd.payments_enabled || !methods.length) {
+      card.appendChild(el("div", { class: "empty", text: "Online payment is not configured on this platform yet; ask an administrator to upgrade your plan." }));
+      main.appendChild(card);
+      return;
+    }
+    var grid = el("div", { style: "display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px" });
+    offers.forEach(function (o) {
+      var sel = el("select", null, methods.map(function (m) { return el("option", { value: m, text: PROVIDER_LABELS[m] || m }); }));
+      var btn = el("button", { class: "btn primary small", type: "button", text: o.current ? "Renew" : "Buy", disabled: !o.available });
+      btn.addEventListener("click", async function () {
+        btn.disabled = true;
+        try {
+          var res = await api("/api/orders", { method: "POST", body: { plan: o.plan, provider: sel.value } });
+          state.order = res;
+          state.orderPolling = false;
+          toast("Order created — complete the payment");
+          renderShell();
+          ensureOrderPolling();
+        } catch (err) { toast(err.message, true); btn.disabled = false; }
+      });
+      grid.appendChild(el("div", { style: "border:1px solid var(--border);border-radius:10px;padding:12px" },
+        el("div", { class: "row", style: "justify-content:space-between;align-items:center" },
+          el("strong", { text: PLAN_LABELS[o.plan] || o.plan }),
+          o.current ? badge("current", "ok") : null
+        ),
+        el("div", { style: "font-size:22px;font-weight:600;margin:8px 0 2px", text: fmtYuan(o.price_micro) }),
+        el("div", { class: "muted", style: "font-size:12px;margin-bottom:10px", text: "per " + o.duration_days + " days" }),
+        el("div", { class: "row" }, sel, btn)
+      ));
+    });
+    card.appendChild(grid);
+    main.appendChild(card);
+  }
+
+  function renderOrderPanel(main) {
+    if (!state.order || !state.order.order) return;
+    var o = state.order.order, pay = state.order.payment || {};
+    var card = el("div", { class: "card", style: "border-color:#f59e0b" });
+    card.appendChild(el("div", { class: "row", style: "justify-content:space-between;align-items:center" },
+      el("h2", { style: "margin:0", text: "Order · " + (PLAN_LABELS[o.plan] || o.plan) + " · " + fmtYuan(o.amount_micro) }),
+      orderStatusBadge(o.status)
+    ));
+    card.appendChild(el("p", { class: "muted", style: "margin:6px 0 10px;font-size:12px", text: "Order " + o.out_trade_no + " · expires " + fmtTime(o.expires_at) }));
+    if (o.status === "pending") {
+      if (o.provider === "wechat") {
+        if (pay.qr_data_url) card.appendChild(el("div", { style: "margin:8px 0" }, el("img", { src: pay.qr_data_url, alt: "WeChat Pay QR code", width: "220", height: "220", style: "border-radius:8px;background:#fff;padding:8px" })));
+        card.appendChild(el("p", { class: "muted mono", style: "font-size:11px;word-break:break-all", text: pay.code_url || "" }));
+        card.appendChild(el("p", { class: "muted", style: "font-size:12px", text: "Scan the QR code with WeChat and pay " + fmtYuan(o.amount_micro) + ". This page confirms automatically once WeChat reports the payment." }));
+      } else {
+        card.appendChild(el("div", { class: "grid stats" },
+          stat("Send exactly", pay.crypto_amount + " " + (pay.asset || ""), "TRC20 network only"),
+          stat("To address", pay.address || "", "Copy the address below")
+        ));
+        card.appendChild(el("div", { class: "row", style: "margin-top:8px" },
+          el("button", { class: "btn small", type: "button", text: "Copy address", onclick: function () { copyText(pay.address); } }),
+          el("button", { class: "btn small", type: "button", text: "Copy amount", onclick: function () { copyText(pay.crypto_amount); } })
+        ));
+        card.appendChild(el("p", { class: "muted", style: "font-size:12px", text: "Send the exact amount above on the TRC20 (TRON) network. The amount carries a small unique offset so your transfer is matched automatically." }));
+      }
+      card.appendChild(el("div", { class: "row", style: "margin-top:10px" },
+        el("button", { class: "btn primary small", type: "button", text: "I've paid — check now", onclick: async function (ev) {
+          ev.target.disabled = true;
+          try {
+            var res = await api("/api/orders/" + o.id + "/check", { method: "POST" });
+            state.order = res;
+            if (res.order.status === "paid") {
+              state.order = null; state.orderPolling = false;
+              toast("Payment received — plan upgraded");
+              await refresh(); renderShell(); return;
+            }
+            if (res.check_error) toast(res.check_error, true);
+            else toast(res.order.status === "expired" ? "Order expired" : "Not confirmed yet — if you just paid, wait a few seconds and try again");
+            renderShell();
+          } catch (err) { toast(err.message, true); ev.target.disabled = false; }
+        } }),
+        el("button", { class: "btn small", type: "button", text: "Cancel order", onclick: async function () {
+          try { await api("/api/orders/" + o.id + "/cancel", { method: "POST" }); state.order = null; state.orderPolling = false; toast("Order cancelled"); await refresh(); renderShell(); } catch (err) { toast(err.message, true); }
+        } })
+      ));
+    } else if (o.status === "paid") {
+      card.appendChild(el("p", { text: "Paid — the plan has been activated." }));
+    } else {
+      card.appendChild(el("p", { class: "muted", text: "This order is " + o.status + "." }));
+    }
+    main.appendChild(card);
+  }
+
   function renderBilling(main) {
     var data = state.wallet || { wallet: {}, ledger: [] };
     var w = data.wallet || {};
@@ -664,6 +824,9 @@
       stat("Total spent", fmtYuan(w.total_spent_micro || 0), "Lifetime consumption"),
       stat("Total recharged", fmtYuan(w.total_recharged_micro || 0), "Recharges + bonus")
     ));
+
+    renderPlansSection(main);
+    renderOrderPanel(main);
 
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "How billing works" }),
@@ -697,6 +860,27 @@
         el("tbody", null, rows)
       )) : el("div", { class: "empty", text: "No wallet activity yet." })
     ));
+
+    var orderList = state.orders || [];
+    var orderRows = orderList.map(function (o) {
+      var amt = fmtYuan(o.amount_micro) + (o.crypto_amount ? " · " + o.crypto_amount + " " + o.currency : "");
+      return el("tr", null,
+        el("td", { class: "muted", text: fmtTime(o.created_at) }),
+        el("td", { text: PLAN_LABELS[o.plan] || o.plan }),
+        el("td", { class: "mono", text: PROVIDER_LABELS[o.provider] || o.provider }),
+        el("td", { class: "mono", text: amt }),
+        el("td", null, orderStatusBadge(o.status)),
+        el("td", { class: "mono", style: "font-size:11px", text: o.out_trade_no })
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Orders (" + orderList.length + ")" }),
+      orderRows.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Plan" }), el("th", { text: "Method" }), el("th", { text: "Amount" }), el("th", { text: "Status" }), el("th", { text: "Reference" }))),
+        el("tbody", null, orderRows)
+      )) : el("div", { class: "empty", text: "No orders yet." })
+    ));
+    ensureOrderPolling();
   }
 
   // ------------------------------------------------------------ api keys
@@ -2069,6 +2253,46 @@
     )) : el("div", { class: "empty", text: "No usage events in the last 30 days." }));
 
     main.appendChild(wrap);
+  }
+
+  // ------------------------------------------------------------ admin: orders
+  function renderAdminOrders(main) {
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "订单 Orders" }), el("span", { class: "hint", text: "Self-service plan purchases · WeChat Pay / USDT / USDC" })));
+    var orders = (state.admin && state.admin.orders) || [];
+    var rows = orders.map(function (o) {
+      var actions = el("div", { class: "row" });
+      if (o.status === "pending") {
+        actions.appendChild(el("button", { class: "btn small primary", type: "button", text: "Mark paid", onclick: async function () {
+          if (!window.confirm("Mark order " + o.out_trade_no + " (" + (PLAN_LABELS[o.plan] || o.plan) + ") for " + (o.user_email || ("user #" + o.user_id)) + " as paid and activate the plan?")) return;
+          try {
+            await api("/api/admin/orders/" + o.id + "/mark-paid", { method: "POST", body: { note: "manual confirmation from console" } });
+            toast("Order marked paid — plan activated");
+            await refresh(); renderShell();
+          } catch (err) { toast(err.message, true); }
+        } }));
+      }
+      var amt = fmtYuan(o.amount_micro) + (o.crypto_amount ? " · " + o.crypto_amount + " " + o.currency : "");
+      var ref = o.out_trade_no || "";
+      if (o.tx_hash) ref += " · " + o.tx_hash;
+      else if (o.provider_trade_no) ref += " · " + o.provider_trade_no;
+      return el("tr", null,
+        el("td", { class: "muted", text: fmtTime(o.created_at) }),
+        el("td", { text: o.user_email || ("#" + o.user_id) }),
+        el("td", { text: PLAN_LABELS[o.plan] || o.plan }),
+        el("td", { class: "mono", text: PROVIDER_LABELS[o.provider] || o.provider }),
+        el("td", { class: "mono", text: amt }),
+        el("td", null, orderStatusBadge(o.status)),
+        el("td", { class: "mono", style: "font-size:11px;max-width:260px;white-space:normal;word-break:break-all", text: ref }),
+        el("td", null, actions)
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Orders (" + orders.length + ")" }),
+      rows.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "User" }), el("th", { text: "Plan" }), el("th", { text: "Method" }), el("th", { text: "Amount" }), el("th", { text: "Status" }), el("th", { text: "Reference" }), el("th", { text: "" }))),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No orders yet." })
+    ));
   }
 
   // ------------------------------------------------------------ admin: audit

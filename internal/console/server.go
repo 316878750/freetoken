@@ -25,6 +25,7 @@ import (
 	"github.com/316878750/freetoken/internal/config"
 	"github.com/316878750/freetoken/internal/gateway"
 	"github.com/316878750/freetoken/internal/httpx"
+	"github.com/316878750/freetoken/internal/payments"
 	"github.com/316878750/freetoken/internal/plans"
 	"github.com/316878750/freetoken/internal/ratelimit"
 	"github.com/316878750/freetoken/internal/store"
@@ -45,6 +46,8 @@ type Server struct {
 	loginLimiter    *ratelimit.Limiter
 	registerLimiter *ratelimit.Limiter
 	discoverLimiter *ratelimit.Limiter
+	orderLimiter    *ratelimit.Limiter
+	payments        *payments.Service
 	dummyHash       string
 	webFS           fs.FS
 }
@@ -61,6 +64,8 @@ func New(st *store.Store, v *vault.Vault, gw *gateway.Gateway, cfg *config.Confi
 		loginLimiter:    ratelimit.New(20, 15*time.Minute),
 		registerLimiter: ratelimit.New(10, time.Hour),
 		discoverLimiter: ratelimit.New(30, time.Hour),
+		orderLimiter:    ratelimit.New(30, time.Hour),
+		payments:        payments.New(st, cfg, logger),
 		dummyHash:       dummy,
 		webFS:           webFS,
 	}
@@ -81,6 +86,7 @@ func (s *Server) Router() http.Handler {
 		r.Use(noStore)
 		r.Post("/auth/register", s.handleRegister)
 		r.Post("/auth/login", s.handleLogin)
+		r.Post("/payments/wechat/notify", s.handleWeChatNotify)
 
 		r.Group(func(r chi.Router) {
 			r.Use(s.sessionAuth)
@@ -97,6 +103,13 @@ func (s *Server) Router() http.Handler {
 			r.Get("/summary", s.handleSummary)
 			r.Get("/square", s.handleSquare)
 			r.Get("/wallet", s.handleWallet)
+
+			r.Get("/plans", s.handlePlans)
+			r.Post("/orders", s.handleCreateOrder)
+			r.Get("/orders", s.handleListOrders)
+			r.Get("/orders/{id}", s.handleGetOrder)
+			r.Post("/orders/{id}/check", s.handleCheckOrder)
+			r.Post("/orders/{id}/cancel", s.handleCancelOrder)
 
 			s.mountAdminRoutes(r)
 		})

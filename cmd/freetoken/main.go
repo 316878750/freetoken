@@ -154,6 +154,24 @@ func runServe() {
 
 	gw := gateway.New(st, v, eg, upstream.NewRegistry(), cfg.UpstreamTimeout)
 
+	// Expire unpaid plan orders every minute.
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if n, err := st.ExpirePaymentOrders(ctx); err != nil {
+					logger.Warn("expire payment orders failed", "error", err)
+				} else if n > 0 {
+					logger.Info("expired payment orders", "count", n)
+				}
+			}
+		}
+	}()
+
 	publicHandler := httpapi.New(st, gw, logger, cfg.MaxBodyBytes).Router()
 	consoleHandler := console.New(st, v, gw, cfg, logger, web.Dist()).Router()
 
