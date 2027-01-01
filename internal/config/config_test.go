@@ -157,3 +157,45 @@ func TestLoadSignupBonusValidation(t *testing.T) {
 		t.Fatalf("signup bonus = %d, want 1000000", cfg.SignupBonusMicro)
 	}
 }
+
+func TestLoadUSDPricingDefaults(t *testing.T) {
+	cfg, err := LoadFrom(lookup(validEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PlanPrices["plus"] != 29_000_000 || cfg.PlanPrices["pro"] != 99_000_000 || cfg.PlanPrices["team"] != 299_000_000 {
+		t.Fatalf("unexpected default plan prices: %v", cfg.PlanPrices)
+	}
+	if cfg.Crypto.RateMicro != 1_000_000 {
+		t.Fatalf("default crypto rate = %d, want 1_000_000 (1 USDT = 1 USD)", cfg.Crypto.RateMicro)
+	}
+	if cfg.WeChat.CNYRateMicro != 7_200_000 {
+		t.Fatalf("default wechat CNY rate = %d, want 7_200_000", cfg.WeChat.CNYRateMicro)
+	}
+	env := validEnv()
+	env["FREETOKEN_PLAN_PRICES"] = "plus=19.5,pro=79,team=199"
+	env["FREETOKEN_CRYPTO_USDT_RATE"] = "0.99"
+	env["FREETOKEN_WECHAT_CNY_RATE"] = "7.1"
+	cfg, err = LoadFrom(lookup(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PlanPrices["plus"] != 19_500_000 || cfg.PlanPrices["team"] != 199_000_000 {
+		t.Fatalf("unexpected plan prices: %v", cfg.PlanPrices)
+	}
+	if cfg.Crypto.RateMicro != 990_000 || cfg.WeChat.CNYRateMicro != 7_100_000 {
+		t.Fatalf("unexpected rates: crypto=%d wechat=%d", cfg.Crypto.RateMicro, cfg.WeChat.CNYRateMicro)
+	}
+	for _, tc := range []struct{ key, raw string }{
+		{"FREETOKEN_CRYPTO_USDT_RATE", "0"},
+		{"FREETOKEN_CRYPTO_USDT_RATE", "abc"},
+		{"FREETOKEN_WECHAT_CNY_RATE", "0"},
+		{"FREETOKEN_WECHAT_CNY_RATE", "-7.2"},
+	} {
+		bad := validEnv()
+		bad[tc.key] = tc.raw
+		if _, err := LoadFrom(lookup(bad)); err == nil {
+			t.Fatalf("%s=%q should be rejected", tc.key, tc.raw)
+		}
+	}
+}

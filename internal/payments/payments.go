@@ -38,7 +38,9 @@ const (
 
 // Intent describes how the user pays an order. For WeChat it carries the
 // Native code_url plus a server-rendered QR image; for crypto it carries the
-// deposit address and the exact amount to send.
+// deposit address and the exact amount to send. PayAmount/Currency describe
+// the amount actually charged by the provider when it differs from the order
+// currency (WeChat Pay only settles in CNY).
 type Intent struct {
 	Provider     string `json:"provider"`
 	CodeURL      string `json:"code_url,omitempty"`
@@ -46,6 +48,7 @@ type Intent struct {
 	Address      string `json:"address,omitempty"`
 	CryptoAmount string `json:"crypto_amount,omitempty"`
 	Currency     string `json:"currency,omitempty"`
+	PayAmount    string `json:"pay_amount,omitempty"`
 	Network      string `json:"network,omitempty"`
 	Asset        string `json:"asset,omitempty"`
 	ExpiresAt    string `json:"expires_at,omitempty"`
@@ -146,7 +149,7 @@ func (s *Service) CreateOrder(ctx context.Context, user store.User, plan, provid
 		Plan:        plan,
 		Provider:    provider,
 		AmountMicro: price,
-		Currency:    "CNY",
+		Currency:    "USD",
 		Status:      "pending",
 		OutTradeNo:  newOutTradeNo(now),
 		ExpiresAt:   now.Add(OrderTTL),
@@ -161,6 +164,8 @@ func (s *Service) CreateOrder(ctx context.Context, user store.User, plan, provid
 		}
 		order.CodeURL = codeURL
 		intent.CodeURL = codeURL
+		intent.Currency = "CNY"
+		intent.PayAmount = formatCNY(s.wechatCents(order.AmountMicro))
 		qr, qerr := qrDataURL(codeURL)
 		if qerr != nil {
 			return nil, nil, fmt.Errorf("render wechat qr: %w", qerr)
@@ -221,6 +226,8 @@ func (s *Service) IntentFor(order *store.PaymentOrder) *Intent {
 	switch order.Provider {
 	case "wechat":
 		intent.CodeURL = order.CodeURL
+		intent.Currency = "CNY"
+		intent.PayAmount = formatCNY(s.wechatCents(order.AmountMicro))
 		if order.CodeURL != "" {
 			if qr, err := qrDataURL(order.CodeURL); err == nil {
 				intent.QRDataURL = qr
@@ -257,7 +264,7 @@ func newOutTradeNo(now time.Time) string {
 	return "ft" + now.Format("20060102150405") + hex.EncodeToString(b)
 }
 
-// nextCryptoAmount computes the exact USDT/USDC amount for a CNY price and
+// nextCryptoAmount computes the exact USDT/USDC amount for a USD price and
 // adds a small unique micro-unit offset so two pending orders never share the
 // same on-chain amount.
 func (s *Service) nextCryptoAmount(ctx context.Context, priceMicro int64) (string, error) {
@@ -283,6 +290,11 @@ func (s *Service) nextCryptoAmount(ctx context.Context, priceMicro int64) (strin
 // formatMicroAmount renders micro units (1e-6) as a decimal string.
 func formatMicroAmount(micro int64) string {
 	return fmt.Sprintf("%d.%06d", micro/1_000_000, micro%1_000_000)
+}
+
+// formatCNY renders CNY cents as a two-decimal amount, e.g. 20880 -> "208.80".
+func formatCNY(cents int64) string {
+	return fmt.Sprintf("%d.%02d", cents/100, cents%100)
 }
 
 // parseAmountMicro converts a decimal string with up to 6 decimals to micro

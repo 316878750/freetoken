@@ -160,23 +160,23 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 
 - **平台资格**：一个模型可被平台路由/售卖的条件 = 模型启用 + 所属渠道启用 + 渠道至少有一个可用上游 API Key（未吊销、启用、状态不是 `invalid`/`disabled`）+ 用户套餐允许平台调用（`PlatformAllowed()`）。`is_free` 仅作为“免费层/展示”语义用于模型广场标记；是否收费只看四个价格是否全为 0（`Pricing.Free()`）。管理员停用模型或渠道、或吊销最后一个上游 API Key 后，该模型从 `/v1/models`、`/api/square` 消失，调用返回 404 / 400 `no_candidates`。
 
-- **定价与折扣**：模型有四个原价字段：`price_input_micro` / `price_output_micro` / `price_cache_read_micro` / `price_cache_write_micro`（单位：微元 / 百万 tokens，1 元 = 1,000,000 微元；全为 0 表示不计费）。缓存价 `0` 表示“不单独设缓存价”，缓存 token 回退按输入价计费。折扣统一用倍率 `discount_bps`（1..10000，10000 = 1.0000 原价，8000 = 0.80）。解析优先级（命中即停，不叠乘）：**特殊折扣（用户 × 模型，未过期）> 分组折扣（分组启用）> 模型折扣 > 10000 原价**。实际费用 `cost = ceil((uncached×pin + cacheRead×pcacheRead + cacheWrite×pcacheWrite + out×pout) × bps / 10^10)` 微元，其中 `uncached = in − cacheRead − cacheWrite`（缓存 token 是输入 token 的子集，折扣作用于整个小计）。
+- **定价与折扣**：模型有四个原价字段：`price_input_micro` / `price_output_micro` / `price_cache_read_micro` / `price_cache_write_micro`（单位：微美元 / 百万 tokens，1 美元 = 1,000,000 微美元；全为 0 表示不计费）。缓存价 `0` 表示“不单独设缓存价”，缓存 token 回退按输入价计费。折扣统一用倍率 `discount_bps`（1..10000，10000 = 1.0000 原价，8000 = 0.80）。解析优先级（命中即停，不叠乘）：**特殊折扣（用户 × 模型，未过期）> 分组折扣（分组启用）> 模型折扣 > 10000 原价**。实际费用 `cost = ceil((uncached×pin + cacheRead×pcacheRead + cacheWrite×pcacheWrite + out×pout) × bps / 10^10)` 微美元，其中 `uncached = in − cacheRead − cacheWrite`（缓存 token 是输入 token 的子集，折扣作用于整个小计）。
 - **缓存 token 计量**：适配器把各协议的 prompt-cache 字段归一到 `upstream.Usage.CacheReadTokens` / `CacheWriteTokens`：OpenAI 兼容协议读 `usage.prompt_tokens_details.cached_tokens`（流式与一次性响应都解析；兼容 `prompt_cache_hit_tokens`），Gemini 读 `usageMetadata.cachedContentTokenCount` 并在转发的 OpenAI 形状 `usage` 里补回 `prompt_tokens_details.cached_tokens`；Anthropic 适配器把 `cache_read_input_tokens` / `cache_creation_input_tokens` 归一为同一对缓存字段，并按 `input_tokens + 缓存读写` 还原总提示词 token。`usage_events` 记录 `cache_read_tokens` / `cache_write_tokens` 及价格快照 `cache_read_price_micro` / `cache_write_price_micro`。
 - **预扣与结算**：付费平台请求在转发前按“提示词估算 + max_tokens（默认 1024）”预扣一笔 `hold`（`HoldWallet` 条件扣减，余额不足返回 **402 `insufficient_balance`**）；请求结束后按实际 token 结算（`SettleWallet`，多退少补，余额可为负并写 `consume` 流水、累加 `total_spent_micro`）；上游失败或客户端断开且没有 usage 时全额退回（`ReleaseHold`）；进程崩溃遗留超过 15 分钟的 hold 在启动时回收。
-- **注册赠送**：`FREETOKEN_SIGNUP_BONUS_MICRO`（默认 0，允许 0–1,000,000,000,000 微元，即最高 ¥1,000,000）开启后，新注册用户自动建钱包并写入 `signup_bonus` 流水。
+- **注册赠送**：`FREETOKEN_SIGNUP_BONUS_MICRO`（默认 0，允许 0–1,000,000,000,000 微美元，即最高 $1,000,000）开启后，新注册用户自动建钱包并写入 `signup_bonus` 流水。
 - **用户侧 API**：`GET /api/square`（模型广场：与模型管理列表自动同步，列出所有启用的平台模型——设置了 `public_id` 的以别名作为 `call_id`，未设置的以 `provider/model_id` 出现（与 `/v1/models` 一致），字段为 `call_id`/`display_name`/`public_id` + 分组、原价/折后价含缓存价、折扣倍率与来源、余额状态 `ok`/`insufficient`/`free`；不返回渠道/上游 key 等路由信息；另含平台配额）；`GET /api/wallet`（钱包汇总 + 最近 100 条流水）；`GET /api/summary` 增加 `wallet` 块；`/api/usage` 事件含 `cost_micro`、折扣与价格快照、`cache_read_tokens` / `cache_write_tokens`。
 - **控制台页面**：
   - **OVERVIEW** 增加钱包卡片（余额 / 今日消费 / 累计消费 / 累计充值）；Quick start 卡片带 **Create API key** 按钮直达 API Keys 页。
   - **API Keys**：用户创建/管理调用 `/v1` 的 API Key 入口——填写 Key 名称创建（`ft_` 前缀，明文只在创建时展示一次并可复制，服务端只存 SHA-256 哈希）、**数量不限**（不按套餐限制）、列表显示名称/前缀/创建时间/最后使用时间、Revoke 吊销（立即 401）；页面下方附 `curl` 调用示例（Base URL 自动指向 `:8080/v1`）。
   - **模型广场 Models**：只展示三列——**Model**（可调用的模型名称：别名或 `provider/model_id`，下方为显示名/分组）、**Price / 1M**（折后输入/输出价、缓存读取/写入折后价（未单独设价显示 `cache = input`）、原价 `list`）、**Discount**（折扣倍率如 `0.80 ×` 与来源徽标 `special`/`group`/`model`，无折扣显示 `1.0000 (list)`）；不显示渠道、上游模型 key、能力、上下文、来源、余额列。按分组标签与模型名筛选。
   - **账单 Billing**：余额、今日消费、累计消费、累计充值四张卡片 + 钱包流水表（类型、金额、变动后余额、备注/模型/请求）。
-  - **Usage** 表格增加 **Cache hit** 与 **Cost** 列（`¥x.xxxxxx` 格式，微元精确展示）。
+  - **Usage** 表格增加 **Cache hit** 与 **Cost** 列（`$x.xxxxxx` 格式，微美元精确展示）。
 - **管理员页面（阶段 C 新增）**：
-  - **模型管理 Models**：表单与表格新增 **Public ID（对外模型名称，可选别名；不设置时模型以 `provider/model_id` 出现在模型广场）**、模型分组、输入/输出原价与缓存读取/写入原价（按“元 / 百万 tokens”填写，前端换算为微元）、模型折扣（按倍率填写，如 `0.80`），并可按分组筛选；表格额外显示缓存价行（未设价显示 `cache = input`）。
+  - **模型管理 Models**：表单与表格新增 **Public ID（对外模型名称，可选别名；不设置时模型以 `provider/model_id` 出现在模型广场）**、模型分组、输入/输出原价与缓存读取/写入原价（按“美元 / 百万 tokens”填写，前端换算为微美元）、模型折扣（按倍率填写，如 `0.80`），并可按分组筛选；表格额外显示缓存价行（未设价显示 `cache = input`）。
   - **模型分组 Groups**：分组 CRUD（名称、描述、分组折扣倍率、排序、启停）；删除分组后其模型变为未分组并回退到模型级折扣。
   - **特殊折扣 Discounts**：为“用户 × 模型”设置覆盖折扣（倍率、备注、过期时间可选，重复保存同一组合即覆盖）；列表显示用户邮箱、模型、过期状态，可移除。
   - **用户管理 Users**：按邮箱/昵称、状态、套餐筛选；查看单个用户详情（钱包、流水最近 50 条、近 30 天用量与事件）；修改套餐/状态/角色；钱包充值（`recharge`）或调整（`adjust`，可为负但余额不得低于 0）。内置守卫：不能封禁/降级自己（`self_guard`），至少保留一名 active 管理员（`last_admin`）。
-- 相关管理 API 均位于 `/api/admin/*` 并写审计（`admin.group.*`、`admin.discount.*`、`admin.user.*`）；金额上限 ±¥1,000,000、价格上限 ¥100,000 / 百万 tokens（四个价格字段同限）、`discount_bps` 1..10000。
+- 相关管理 API 均位于 `/api/admin/*` 并写审计（`admin.group.*`、`admin.discount.*`、`admin.user.*`）；金额上限 ±$1,000,000、价格上限 $100,000 / 百万 tokens（四个价格字段同限）、`discount_bps` 1..10000。
 
 ## 账户安全（密码、邮箱验证与 2FA）
 
@@ -219,7 +219,7 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 - **模型接入自检 Self-check**：模型行提供 **自检** 按钮（`GET /api/admin/models/{id}/selfcheck`），一次性跑完整条接入链路并逐项给出结果与修复提示：模型是否启用 → 渠道是否存在/启用/协议是否受支持 → 出站地址是否被策略放行 → 是否有上游 API Key 覆盖该模型（考虑 `model_filter`）→ chat/tools/vision 实时探测（内部复用 Probe，不扣钱包、不消耗配额）→ 声明能力与探测结果是否一致（不一致给 warn 与一键 Probe+apply 提示）→ temperature 白名单 → 定价。每项状态为 `ok` / `warn` / `fail`，全部无 `fail` 时 `ok=true`；失败项附带 `hint` 指明去哪个页面改什么。
 - **模型参数 quirk（声明式）**：`models.quirks` 可声明上游的特殊限制，目前支持 **temperature 白名单**（`temperature_allowed`，如 Kimi 仅接受 `0, 0.6, 1`）：请求携带的温度不在白名单时**就近吸附**到最近允许值（并列取较小值），响应头 `X-Freetoken-Quirks` 记录改写（如 `temperature 0.7 -> 0.6`），不再等上游返回 400。请求失败时错误体附带 `attempts` 数组（每个候选 key 的 `error_code`、上游 `detail`、`latency_ms`）与 `detail`（命中的具体配额限额，如 `RPM: 10 requests/min on the free plan`），便于客户端与排障直接定位根因。
 - **模型分组 Groups / 特殊折扣 Discounts / 用户管理 Users**：见上一节“计费、钱包与模型广场（阶段 C）”。
-- **订单 Orders 与套餐自助升级**：用户在 **账单 Billing** 页的 *Plans & upgrade* 卡片自助购买 `plus` / `pro` / `team`（每单 30 天，同套餐续费在现有到期时间上顺延 30 天），支持两种收款方式：**微信支付 Native 扫码**（`POST /api/orders` 返回 `code_url` 与服务端渲染的二维码；支持主动查单 `POST /api/orders/{id}/check` 与 `POST /api/payments/wechat/notify` 回调，回调先用 API v3 key 解密再用签名查单二次确认后才开通）与 **TRC20 USDT / USDC 转账**（按 `FREETOKEN_CRYPTO_USDT_RATE` 折算，并为每笔待支付订单附加唯一的微单位偏移量以便链上精确匹配；通过 TronGrid 查询 `to` 地址、合约与精确金额后结算）。订单状态 `pending → paid / expired / cancelled`，`payment_events` 记录已结算事件（幂等）；套餐到期后有效套餐自动回退为 `free`（`users.plan_expires_at`）。管理员在 **订单 Orders** 页查看全部订单，并可对 pending 订单 *Mark paid* 人工确认（例如链上浏览器 API 不可用时）。
+- **订单 Orders 与套餐自助升级**：用户在 **账单 Billing** 页的 *Plans & upgrade* 卡片自助购买 `plus` / `pro` / `team`（每单 30 天，同套餐续费在现有到期时间上顺延 30 天），支持两种收款方式（订单金额以美元计价，`amount_micro` 为微美元、`currency = USD`）：**微信支付 Native 扫码**（`POST /api/orders` 返回 `code_url` 与服务端渲染的二维码，微信仅支持人民币结算，金额按 `FREETOKEN_WECHAT_CNY_RATE` 折算为人民币并在 `payment.pay_amount` / `payment.currency = CNY` 返回；支持主动查单 `POST /api/orders/{id}/check` 与 `POST /api/payments/wechat/notify` 回调，回调先用 API v3 key 解密再用签名查单二次确认后才开通）与 **TRC20 USDT / USDC 转账**（按 `FREETOKEN_CRYPTO_USDT_RATE` 折算，并为每笔待支付订单附加唯一的微单位偏移量以便链上精确匹配；通过 TronGrid 查询 `to` 地址、合约与精确金额后结算）。订单状态 `pending → paid / expired / cancelled`，`payment_events` 记录已结算事件（幂等）；套餐到期后有效套餐自动回退为 `free`（`users.plan_expires_at`）。管理员在 **订单 Orders** 页查看全部订单，并可对 pending 订单 *Mark paid* 人工确认（例如链上浏览器 API 不可用时）。
 - **用量与请求日志 Usage & logs**：侧栏 ADMIN 分组新增全局用量页（`GET /api/admin/usage`，仅管理员）。支持按时间窗口 `days`（1–90，默认 7）、`user_id`、`model`、`provider`、`status`（`ok` / `error` / 具体状态）、`error_code`、`request_id` 过滤与 `limit` / `offset` 分页。响应包含：`summary`（请求数、成功/失败数、输入输出 token、费用、平均延迟）、`series`（按 UTC 日聚合的请求/错误序列，前端渲染为绿色成功/红色失败柱状图）、`by_model` / `by_provider` / `by_user`（Top 20 聚合）、`error_reasons`（按 `status + error_code` 的失败原因分布）、`events`（带用户邮箱的请求日志明细，按时间倒序）以及当前窗口内可选的 `models` / `providers` / `statuses` / `error_codes` 过滤选项。
 - **审计日志 Audit**：最近 100 条管理员操作（`admin.provider.*` / `admin.model.*` / `admin.group.*` / `admin.discount.*` / `admin.user.*` 等）。
 - **种子不覆盖管理员编辑**：`providers` / `models` 新增 `origin` 与 `admin_locked`；管理员改过或新建的行在启动 seed 时保持原样，未改动的内置行仍随代码更新。
@@ -243,18 +243,19 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 | `FREETOKEN_MAX_BODY_BYTES` | `1048576` | `/v1` 请求体上限 |
 | `FREETOKEN_SEED_CATALOG` | `true` | 启动时 upsert 内置目录 |
 | `FREETOKEN_ALLOW_PRIVATE_EGRESS` | `false` | 仅开发环境可开启，生产环境开启会启动失败 |
-| `FREETOKEN_SIGNUP_BONUS_MICRO` | `0` | 新用户注册赠送的钱包金额（微元，1 元 = 1,000,000；范围 0–1,000,000,000,000，即最高 ¥1,000,000）；0 表示不赠送 |
+| `FREETOKEN_SIGNUP_BONUS_MICRO` | `0` | 新用户注册赠送的钱包金额（微美元，1 美元 = 1,000,000；范围 0–1,000,000,000,000，即最高 $1,000,000）；0 表示不赠送 |
 | `FREETOKEN_UPSTREAM_PROXY` | 空 | 上游调用走指定代理（`http://`、`https://`、`socks5://`、`socks5h://`）。用于本机或机房无法直连 Groq/Cerebras 等厂商的网络；设置后目标域名解析与 IP 校验由代理完成，厂商域名 allowlist、HTTPS 与禁重定向仍然生效 |
 | `FREETOKEN_TRUST_PROXY` | `false` | 是否信任 `X-Forwarded-For` |
 | `FREETOKEN_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error` |
-| `FREETOKEN_PLAN_PRICES` | `plus=29,pro=99,team=299` | 自助购买套餐的价格（元 / 30 天），如 `plus=29.9,pro=99,team=299` |
+| `FREETOKEN_PLAN_PRICES` | `plus=29,pro=99,team=299` | 自助购买套餐的价格（美元 / 30 天），如 `plus=29.9,pro=99,team=299` |
 | `FREETOKEN_WECHAT_MCHID` / `FREETOKEN_WECHAT_APPID` / `FREETOKEN_WECHAT_SERIAL_NO` | 空 | 微信支付 v3 商户号、应用 ID、商户证书序列号；与下面三项同时配置后才启用微信收款 |
 | `FREETOKEN_WECHAT_API_V3_KEY` | 空 | 微信支付 API v3 密钥（32 字节），用于回调解密 |
 | `FREETOKEN_WECHAT_PRIVATE_KEY_FILE` | 空 | 商户 API 私钥 PEM 文件路径（`apiclient_key.pem`） |
 | `FREETOKEN_WECHAT_NOTIFY_URL` | 空 | 微信支付回调地址（公网 HTTPS，指向 `https://<host>/api/payments/wechat/notify`） |
 | `FREETOKEN_WECHAT_API_BASE` | `https://api.mch.weixin.qq.com` | 微信支付 API 基地址（测试环境可指向 mock） |
+| `FREETOKEN_WECHAT_CNY_RATE` | `7.2` | 微信支付仅支持人民币结算，1 美元折合人民币元（用于把美元订单金额换算为微信应收金额） |
 | `FREETOKEN_CRYPTO_ADDRESS` | 空 | TRC20 收款地址（TRON 地址，T 开头）；配置后启用 USDT/USDC 收款 |
-| `FREETOKEN_CRYPTO_USDT_RATE` | `7.2` | 1 USDT/USDC 折合人民币元（用于计算应收金额） |
+| `FREETOKEN_CRYPTO_USDT_RATE` | `1.0` | 1 USDT/USDC 折合美元（用于计算应收金额） |
 | `FREETOKEN_CRYPTO_TRONGRID_URL` | `https://api.trongrid.io` | TronGrid API 基地址（查询 TRC20 转账） |
 | `FREETOKEN_CRYPTO_TRON_API_KEY` | 空 | TronGrid API Key（可选，提高查询限额） |
 | `FREETOKEN_CONSOLE_PUBLIC_URL` | `http://127.0.0.1:8081` | 控制台对外访问地址，用于拼接验证邮件 / 重置密码邮件中的链接（如 `https://console.example.com`） |

@@ -64,11 +64,11 @@ type Model struct {
 	Enabled            bool      `json:"enabled"`
 	// GroupID references model_groups (nil = ungrouped).
 	GroupID *int64 `json:"group_id,omitempty"`
-	// Pricing in micro-CNY per million tokens; zero price means the platform
+	// Pricing in micro-USD per million tokens; zero price means the platform
 	// pool serves this model free of charge.
 	PriceInputMicro  int64 `json:"price_input_micro,omitempty"`
 	PriceOutputMicro int64 `json:"price_output_micro,omitempty"`
-	// Cache prices (micro-CNY per million tokens) for prompt-cache reads and
+	// Cache prices (micro-USD per million tokens) for prompt-cache reads and
 	// cache writes. Zero means "no separate cache price": cached tokens are
 	// billed at the input price.
 	PriceCacheReadMicro  int64 `json:"price_cache_read_micro,omitempty"`

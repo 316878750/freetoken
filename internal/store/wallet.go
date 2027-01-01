@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Wallet is a user's prepaid balance in micro-CNY. Balance may go negative
+// Wallet is a user's prepaid balance in micro-USD. Balance may go negative
 // after a settle tops up the shortfall, which blocks new paid calls until
 // recharged.
 type Wallet struct {
@@ -333,7 +333,7 @@ func (s *Store) CreditSignupBonus(ctx context.Context, userID, amountMicro int64
 	return w, nil
 }
 
-// SpentSince returns the sum of consume costs (micro-CNY) for a user since the
+// SpentSince returns the sum of consume costs (micro-USD) for a user since the
 // given time, derived from the immutable wallet ledger.
 func (s *Store) SpentSince(ctx context.Context, userID int64, since time.Time) (int64, error) {
 	var total int64

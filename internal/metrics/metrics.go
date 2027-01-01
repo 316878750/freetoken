@@ -49,7 +49,7 @@ func (r *Registry) describeDefaults() {
 	r.describe("freetoken_http_response_bytes_total", KindCounter, "Total HTTP response bytes written by plane.")
 	r.describe("freetoken_usage_events_total", KindCounter, "Gateway usage events by provider, model and status.")
 	r.describe("freetoken_tokens_total", KindCounter, "Tokens processed by provider, model and kind (input/output).")
-	r.describe("freetoken_cost_micro_total", KindCounter, "Settled usage cost in micro-CNY by provider and model.")
+	r.describe("freetoken_cost_micro_total", KindCounter, "Settled usage cost in micro-USD by provider and model.")
 	r.describe("freetoken_upstream_errors_total", KindCounter, "Upstream failures by provider and error code.")
 	r.describe("freetoken_alerts_total", KindCounter, "Alerts fired by rule and severity.")
 	r.describe("freetoken_alerts_last_fired_timestamp_seconds", KindGauge, "Unix timestamp of the most recent alert per rule.")

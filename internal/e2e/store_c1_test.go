@@ -50,7 +50,7 @@ func TestStorePricingBilling(t *testing.T) {
 		t.Fatal(err)
 	}
 	groqModel.GroupID = &[]int64{g1.ID}[0]
-	groqModel.PriceInputMicro = 1000 // ¥0.001 / 1M input tokens
+	groqModel.PriceInputMicro = 1000 // $0.001 / 1M input tokens
 	groqModel.PriceOutputMicro = 2000
 	groqModel.PriceCacheReadMicro = 100
 	groqModel.PriceCacheWriteMicro = 500

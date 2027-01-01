@@ -69,8 +69,15 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+// wechatCents converts a micro-USD order amount to CNY cents using the
+// configured CNY-per-USD rate (WeChat Pay only settles in CNY).
 func (s *Service) wechatCents(amountMicro int64) int64 {
-	return (amountMicro + 9_999) / 10_000
+	rate := s.cfg.WeChat.CNYRateMicro
+	if rate <= 0 {
+		rate = 1_000_000
+	}
+	const denom = int64(10_000) * 1_000_000 // micro-USD -> USD cents, scaled by rate
+	return (amountMicro*rate + denom - 1) / denom
 }
 
 // wechatCreateNative creates a WeChat Pay v3 Native transaction and returns

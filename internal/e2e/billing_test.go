@@ -78,7 +78,7 @@ func TestBillingPlatformModel(t *testing.T) {
 		t.Fatalf("register eve: %d %s", status, body)
 	}
 
-	// --- pricing: groq llama-3.3-70b priced at ¥2 in / ¥4 out per 1M ---------
+	// --- pricing: groq llama-3.3-70b priced at $2 in / $4 out per 1M ---------
 	// The public id publishes the model on the model square under a clean name.
 	res, err := e.pool.Exec(ctx, `update models set price_input_micro = 2000000, price_output_micro = 4000000,
 		price_cache_read_micro = 500000, price_cache_write_micro = 0, public_id = 'llama-3.3-70b'

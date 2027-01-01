@@ -11,7 +11,7 @@ import (
 
 // Pricing is the resolved price for one user × one model.
 //
-// Prices are micro-CNY per million tokens (list price); DiscountBps is the
+// Prices are micro-USD per million tokens (list price); DiscountBps is the
 // effective discount after applying the priority chain: special discount
 // (user × model, unexpired) > group discount (enabled group) > model
 // discount > 10000 (list price).
@@ -35,7 +35,7 @@ func (p Pricing) Free() bool {
 }
 
 // EffectiveInputMicro / EffectiveOutputMicro return the discounted per-million
-// price (rounded up to one micro-CNY), useful for display.
+// price (rounded up to one micro-USD), useful for display.
 func (p Pricing) EffectiveInputMicro() int64  { return applyBps(p.InputPriceMicro, p.DiscountBps) }
 func (p Pricing) EffectiveOutputMicro() int64 { return applyBps(p.OutputPriceMicro, p.DiscountBps) }
 
@@ -97,7 +97,7 @@ func (p Pricing) HoldMicro(promptEstimate int64, maxTokens int) int64 {
 	return p.CostMicro(in, int64(out))
 }
 
-// CostMicro computes the ceil'd cost in micro-CNY for the given token counts:
+// CostMicro computes the ceil'd cost in micro-USD for the given token counts:
 // cost = ceil((in*pin + out*pout) * bps / 10000 / 1e6). Big-number arithmetic
 // avoids int64 overflow for extreme inputs.
 func (p Pricing) CostMicro(inputTokens, outputTokens int64) int64 {

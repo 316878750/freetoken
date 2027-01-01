@@ -493,7 +493,7 @@ func (s *Server) handleAdminWallet(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_note", "note must be at most 200 characters")
 		return
 	}
-	const maxAmount int64 = 1_000_000 * 1_000_000 // ¥1,000,000 in micro-CNY
+	const maxAmount int64 = 1_000_000 * 1_000_000 // $1,000,000 in micro-USD
 	if _, err := s.store.GetUserByID(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			httpx.WriteError(w, http.StatusNotFound, "not_found", "user not found")
@@ -508,13 +508,13 @@ func (s *Server) handleAdminWallet(w http.ResponseWriter, r *http.Request) {
 	switch req.Kind {
 	case "recharge":
 		if req.AmountMicro <= 0 || req.AmountMicro > maxAmount {
-			httpx.WriteError(w, http.StatusBadRequest, "invalid_amount", "recharge amount_micro must be between 1 and 1000000000000 (¥1,000,000)")
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_amount", "recharge amount_micro must be between 1 and 1000000000000 ($1,000,000)")
 			return
 		}
 		wallet, err = s.store.AdminRecharge(r.Context(), id, req.AmountMicro, note, actor.ID)
 	case "adjust":
 		if req.AmountMicro == 0 || req.AmountMicro > maxAmount || req.AmountMicro < -maxAmount {
-			httpx.WriteError(w, http.StatusBadRequest, "invalid_amount", "adjust amount_micro must be non-zero and within ±1000000000000 (¥1,000,000)")
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_amount", "adjust amount_micro must be non-zero and within ±1000000000000 ($1,000,000)")
 			return
 		}
 		wallet, err = s.store.AdminAdjust(r.Context(), id, req.AmountMicro, note, actor.ID)

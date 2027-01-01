@@ -492,7 +492,7 @@ type modelPatch struct {
 	Priority      *int                  `json:"priority"`
 	Enabled       *bool                 `json:"enabled"`
 	GroupID       *int64                `json:"group_id"`
-	// Price fields are micro-CNY per million tokens.
+	// Price fields are micro-USD per million tokens.
 	PriceInputMicro      *int64 `json:"price_input_micro"`
 	PriceOutputMicro     *int64 `json:"price_output_micro"`
 	PriceCacheReadMicro  *int64 `json:"price_cache_read_micro"`
@@ -504,7 +504,7 @@ type modelPatch struct {
 	TemperatureAllowed *[]float64 `json:"temperature_allowed"`
 }
 
-// maxPriceMicro caps a model price at ¥100,000 per million tokens.
+// maxPriceMicro caps a model price at $100,000 per million tokens.
 const maxPriceMicro int64 = 100_000 * 1_000_000
 
 // validatePricing checks model price and discount bounds.
@@ -513,7 +513,7 @@ func validatePricing(m catalog.Model) (code, msg string) {
 		m.PriceOutputMicro < 0 || m.PriceOutputMicro > maxPriceMicro ||
 		m.PriceCacheReadMicro < 0 || m.PriceCacheReadMicro > maxPriceMicro ||
 		m.PriceCacheWriteMicro < 0 || m.PriceCacheWriteMicro > maxPriceMicro {
-		return "invalid_price", "price per million tokens must be between 0 and 100000000000 micro-CNY (¥100,000)"
+		return "invalid_price", "price per million tokens must be between 0 and 100000000000 micro-USD ($100,000)"
 	}
 	if m.DiscountBps < 1 || m.DiscountBps > 10000 {
 		return "invalid_discount", "discount_bps must be between 1 and 10000 (0.0001–1.0000)"

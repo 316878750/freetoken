@@ -217,7 +217,7 @@ func capMismatchItem(id, capName string, declared, probed bool) SelfCheckItem {
 		Hint:   "enable " + capName + " on the model row (or run Probe with apply) so requests needing it are routed here"}
 }
 
-// fmtMicro renders micro-CNY as a compact CNY string.
+// fmtMicro renders micro-USD as a compact USD string.
 func fmtMicro(v int64) string {
 	if v == 0 {
 		return "0"
@@ -225,7 +225,7 @@ func fmtMicro(v int64) string {
 	whole := v / 1_000_000
 	frac := v % 1_000_000
 	if frac == 0 {
-		return fmt.Sprintf("¥%d", whole)
+		return fmt.Sprintf("$%d", whole)
 	}
-	return fmt.Sprintf("¥%d.%06d", whole, frac)
+	return fmt.Sprintf("$%d.%06d", whole, frac)
 }

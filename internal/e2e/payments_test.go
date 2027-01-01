@@ -115,7 +115,11 @@ func TestPaymentsSelfServicePlanUpgrade(t *testing.T) {
 			}
 			// Echo the order amount from the DB so the amount check passes.
 			order, _ := e.st.GetPaymentOrderByOutTradeNo(ctx, outTradeNo)
-			cents := (order.AmountMicro + 9999) / 10000
+			rate := e.cfg.WeChat.CNYRateMicro
+			if rate <= 0 {
+				rate = 1_000_000
+			}
+			cents := (order.AmountMicro*rate + 10_000*1_000_000 - 1) / (10_000 * 1_000_000)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"out_trade_no": outTradeNo, "trade_state": state, "transaction_id": txID,
@@ -131,11 +135,12 @@ func TestPaymentsSelfServicePlanUpgrade(t *testing.T) {
 	// pointer to it).
 	e.cfg.PlanPrices = config.DefaultPlanPrices()
 	e.cfg.Crypto = config.CryptoConfig{
-		Address: "TTestAddress1234567890123456789012", RateMicro: 7_200_000, TronGridURL: tron.URL,
+		Address: "TTestAddress1234567890123456789012", RateMicro: 1_000_000, TronGridURL: tron.URL,
 	}
 	e.cfg.WeChat = config.WeChatConfig{
 		MchID: wechatMchID, AppID: wechatAppID, APIV3Key: wechatV3Key, SerialNo: wechatSerial,
 		PrivateKeyPEM: privPEM, NotifyURL: "https://example.com/api/payments/wechat/notify", APIBase: wechatSrv.URL,
+		CNYRateMicro: 7_200_000,
 	}
 
 	// --- admin + user --------------------------------------------------------
@@ -293,6 +298,14 @@ func TestPaymentsSelfServicePlanUpgrade(t *testing.T) {
 	wxOrderID := wxOrder["id"].(string)
 	if wxPayment["code_url"] != wechatCodeURL || !strings.HasPrefix(wxPayment["qr_data_url"].(string), "data:image/png;base64,") {
 		t.Fatalf("wechat payment instructions wrong: %s", body)
+	}
+	// Orders are priced in USD; WeChat Pay settles in CNY at the configured rate
+	// (pro = $99.00 -> 712.80 CNY).
+	if wxOrder["currency"] != "USD" || wxOrder["amount_micro"].(float64) != 99_000_000 {
+		t.Fatalf("wechat order should be priced in USD: %s", body)
+	}
+	if wxPayment["currency"] != "CNY" || wxPayment["pay_amount"] != "712.80" {
+		t.Fatalf("wechat CNY charge wrong: %s", body)
 	}
 	status, body = user.do(http.MethodPost, e.console.URL+"/api/orders/"+wxOrderID+"/check", nil, csrfHeader)
 	if status != http.StatusOK || decodeMap(t, body)["order"].(map[string]any)["status"] != "pending" {

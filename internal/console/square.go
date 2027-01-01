@@ -167,7 +167,7 @@ func (s *Server) handleSquare(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// walletSummary is the user-facing wallet shape (micro-CNY integers).
+// walletSummary is the user-facing wallet shape (micro-USD integers).
 type walletSummary struct {
 	BalanceMicro        int64      `json:"balance_micro"`
 	TotalRechargedMicro int64      `json:"total_recharged_micro"`
