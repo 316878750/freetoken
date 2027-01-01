@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -18,6 +19,7 @@ import (
 	"github.com/316878750/freetoken/internal/auth"
 	"github.com/316878750/freetoken/internal/gateway"
 	"github.com/316878750/freetoken/internal/httpx"
+	"github.com/316878750/freetoken/internal/metrics"
 	"github.com/316878750/freetoken/internal/store"
 	"github.com/316878750/freetoken/internal/upstream"
 )
@@ -55,11 +57,13 @@ func (s *Server) Router() http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
+	r.Use(metrics.AccessMiddleware("public", s.logger, false))
 	r.Use(securityHeaders)
 
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	r.Get("/metrics", s.metrics)
 
 	r.Route("/v1", func(r chi.Router) {
 		r.Use(s.authenticate)
@@ -98,6 +102,14 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// metrics refreshes DB-backed gauges and renders Prometheus text.
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	metrics.CollectDB(ctx, s.store)
+	metrics.Handler(w, r)
 }
 
 func (s *Server) authenticate(next http.Handler) http.Handler {

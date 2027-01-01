@@ -20,6 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/316878750/freetoken/internal/alerts"
 	"github.com/316878750/freetoken/internal/auth"
 	"github.com/316878750/freetoken/internal/catalog"
 	"github.com/316878750/freetoken/internal/config"
@@ -28,6 +29,7 @@ import (
 	"github.com/316878750/freetoken/internal/egress"
 	"github.com/316878750/freetoken/internal/gateway"
 	"github.com/316878750/freetoken/internal/httpapi"
+	"github.com/316878750/freetoken/internal/metrics"
 	"github.com/316878750/freetoken/internal/store"
 	"github.com/316878750/freetoken/internal/upstream"
 	"github.com/316878750/freetoken/internal/vault"
@@ -173,7 +175,14 @@ func runServe() {
 	}()
 
 	publicHandler := httpapi.New(st, gw, logger, cfg.MaxBodyBytes).Router()
-	consoleHandler := console.New(st, v, gw, cfg, logger, web.Dist()).Router()
+	consoleApp := console.New(st, v, gw, cfg, logger, web.Dist())
+	// Operational alerts: the gateway fires key/quota alerts into the console's
+	// feed and the background monitor evaluates upstream 5xx spikes.
+	gw.SetAlerts(consoleApp.Alerts())
+	monitor := alerts.NewMonitor(st, consoleApp.Alerts(), logger)
+	go monitor.Run(ctx)
+	metrics.Default.Set("freetoken_build_info", 1, map[string]string{"version": version})
+	consoleHandler := consoleApp.Router()
 
 	publicSrv := &http.Server{
 		Addr:              cfg.Addr,

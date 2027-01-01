@@ -46,6 +46,7 @@ func (s *Server) mountAdminRoutes(r chi.Router) {
 
 		r.Get("/overview", s.handleAdminOverview)
 		r.Get("/usage", s.handleAdminUsage)
+		r.Get("/alerts", s.handleAdminListAlerts)
 		r.Get("/providers", s.handleAdminListProviders)
 		r.Post("/providers", s.handleAdminCreateProvider)
 		r.Patch("/providers/{id}", s.handleAdminUpdateProvider)

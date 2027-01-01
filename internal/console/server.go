@@ -21,11 +21,13 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 
+	"github.com/316878750/freetoken/internal/alerts"
 	"github.com/316878750/freetoken/internal/auth"
 	"github.com/316878750/freetoken/internal/config"
 	"github.com/316878750/freetoken/internal/gateway"
 	"github.com/316878750/freetoken/internal/httpx"
 	"github.com/316878750/freetoken/internal/mailer"
+	"github.com/316878750/freetoken/internal/metrics"
 	"github.com/316878750/freetoken/internal/payments"
 	"github.com/316878750/freetoken/internal/plans"
 	"github.com/316878750/freetoken/internal/ratelimit"
@@ -53,9 +55,14 @@ type Server struct {
 	twofaLimiter    *ratelimit.Limiter
 	payments        *payments.Service
 	mailer          *mailer.Mailer
+	alerts          *alerts.Service
 	dummyHash       string
 	webFS           fs.FS
 }
+
+// Alerts returns the console's alert service so the gateway and background
+// monitors can fire into the same feed.
+func (s *Server) Alerts() *alerts.Service { return s.alerts }
 
 // New creates a console server. webFS may be nil when no web console is built.
 func New(st *store.Store, v *vault.Vault, gw *gateway.Gateway, cfg *config.Config, logger *slog.Logger, webFS fs.FS) *Server {
@@ -75,6 +82,7 @@ func New(st *store.Store, v *vault.Vault, gw *gateway.Gateway, cfg *config.Confi
 		twofaLimiter:    ratelimit.New(30, 15*time.Minute),
 		payments:        payments.New(st, cfg, logger),
 		mailer:          mailer.New(cfg, logger),
+		alerts:          alerts.New(logger, cfg.AlertWebhookURL),
 		dummyHash:       dummy,
 		webFS:           webFS,
 	}
@@ -85,11 +93,13 @@ func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RequestID)
+	r.Use(metrics.AccessMiddleware("console", s.logger, s.cfg.TrustProxy))
 	r.Use(securityHeaders)
 
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	r.Get("/metrics", s.handleMetrics)
 
 	r.Route("/api", func(r chi.Router) {
 		r.Use(noStore)

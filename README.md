@@ -188,6 +188,20 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 - **TOTP 2FA（可选）**：`POST /api/auth/2fa/setup`（校验当前密码，生成 pending secret 与 `otpauth://` 链接）→ `POST /api/auth/2fa/enable`（校验 6 位 TOTP 后启用并一次性返回 10 个恢复码，库里只存 SHA-256）→ `POST /api/auth/2fa/disable`（校验当前密码）。启用后 `POST /api/auth/login` 在密码正确时不直接建会话，而是返回 `{twofa_required:true, challenge, expires_in:300}`；客户端再调用 `POST /api/auth/2fa/verify`（challenge + 6 位 TOTP 或恢复码）完成登录。challenge 5 分钟有效、最多 5 次尝试，恢复码一次性使用。
 - **邮件发送**：`internal/mailer` 直接走 SMTP（`starttls` / `ssl` / `none`），配置 `FREETOKEN_SMTP_HOST`、`FREETOKEN_SMTP_FROM` 即启用；邮件中的链接基于 `FREETOKEN_CONSOLE_PUBLIC_URL` 拼接。
 
+## 可观测性（/metrics、访问日志、告警）
+
+- **Prometheus 指标 `/metrics`**：数据面（`FREETOKEN_ADDR/metrics`）与控制面（`FREETOKEN_CONSOLE_ADDR/metrics`）均以 Prometheus 文本格式暴露指标（无第三方依赖，`internal/metrics`）：
+  - HTTP：`freetoken_http_requests_total{plane,method,route,status}`、`freetoken_http_request_duration_seconds_sum/count{plane,route}`、`freetoken_http_response_bytes_total{plane}`（`route` 使用 chi 路由模板，避免原始路径导致基数爆炸）。
+  - 网关：`freetoken_usage_events_total{provider,model,status}`、`freetoken_tokens_total{provider,model,kind}`、`freetoken_cost_micro_total{provider,model}`、`freetoken_upstream_errors_total{provider,code}`。
+  - 告警：`freetoken_alerts_total{rule,severity}`、`freetoken_alerts_last_fired_timestamp_seconds{rule}`。
+  - DB 实时 gauge（每次抓取时刷新）：`freetoken_users_total`、`freetoken_api_tokens_active`、`freetoken_providers_enabled`、`freetoken_models_enabled`、`freetoken_payment_orders_pending`、`freetoken_usage_requests_24h`、`freetoken_usage_errors_24h`。
+- **结构化访问日志**：数据面与控制面所有请求在完成后输出一行 JSON `http_request`（slog）：`plane`、`method`、`path`、`route`、`status`、`bytes`、`duration_ms`、`ip`、`request_id`、`user_agent`；流式响应（SSE）保持 `http.Flusher` 不受影响。
+- **告警规则**（`internal/alerts`）：
+  - `upstream_key_invalid`（critical）：网关收到上游 401/403 并把该上游 API Key 标记为 `invalid` 时触发（labels：`provider`、`key_id`、`http_status`，冷却 1h）。
+  - `quota_exhausted`（warning）：平台套餐配额耗尽（`kind=platform`）、钱包余额不足（`kind=wallet`）或上游 API Key 的 RPM/TPM/TPD 配额全部耗尽（`kind=upstream_key`）时触发（冷却 10–15 分钟）。
+  - `upstream_5xx_spike`（critical）：后台监控每分钟检查最近 5 分钟窗口，单渠道请求数 ≥ 5、上游 5xx ≥ 5 且 5xx 占比 ≥ 25% 时触发（按渠道冷却 10 分钟）。
+  - 告警同时：写入结构化 `alert fired` 日志、计入 `/metrics`、保存在内存最近 200 条（`GET /api/admin/alerts`，管理后台 **告警 Alerts** 页），并可通过 `FREETOKEN_ALERT_WEBHOOK_URL` POST JSON `{id, rule, severity, message, labels, fired_at}` 推送（带 `X-Freetoken-Alert: <rule>` 头）。
+
 ## 管理后台（管理员）
 
 用 CLI 创建或提升管理员账号（`role=admin`），然后用该账号登录控制台即可看到侧栏 **ADMIN** 分组：
@@ -248,6 +262,7 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 | `FREETOKEN_SMTP_PORT` | `587` | SMTP 端口（1–65535；隐式 TLS 常用 465） |
 | `FREETOKEN_SMTP_USER` / `FREETOKEN_SMTP_PASS` | 空 | SMTP 认证用户名与密码；`USER` 为空时不做认证 |
 | `FREETOKEN_SMTP_TLS` | `starttls` | `starttls` / `ssl`（隐式 TLS）/ `none` |
+| `FREETOKEN_ALERT_WEBHOOK_URL` | 空 | 告警 webhook 地址（http/https）；配置后每条告警会 POST JSON 到该地址 |
 
 ## 目录结构
 
@@ -279,6 +294,7 @@ docs/                   选型安全审计报告、技术方案 v1（BYOK 架构
 - **上游 API Key 加密**：`FREETOKEN_MASTER_KEY`（KEK）只存在环境变量；上游 API Key 由 KEK 派生的平台子密钥（`freetoken/platform-credential/v1`）以 AES-256-GCM 加密入库，AAD 绑定 `upstreamAPIKeyID|providerID`，密文搬移到其他 key/厂商无法解密；接口只返回 `••••` 尾号，明文永不落库。
 - **口令与会话**：argon2id（m=65536, t=1, p=4）+ 弱口令黑名单；未知账号登录也执行一次哈希以均衡耗时；会话 token 只存 SHA-256，Cookie 为 `HttpOnly + Secure + SameSite=Lax`。
 - **账户安全**：修改密码保留当前会话并吊销其他会话，重置密码吊销全部会话；邮箱 token / 2FA challenge / 恢复码只存 SHA-256 或哈希摘要，一次性使用且带有效期；忘记密码响应不区分邮箱是否存在；TOTP 启用/关闭与 2FA 设置均需重新校验当前密码。
+- **可观测性**：访问日志只记录路径与路由模板，不记录查询串、请求体或令牌；`/metrics` 不包含密钥明文（上游 key 只出现在告警标签 `key_id` 与日志中的掩码 `key_hint`）；告警 webhook 为异步 POST，超时 5 秒，失败只记日志不阻塞业务请求。
 - **CSRF**：控制面所有写操作要求 `X-Requested-With: freetoken`，并校验 `Origin` 与 Host/允许列表一致。
 - **SSRF 防护**：出站仅允许已登记渠道的域名；自定义 `DialContext` 在 DNS 解析后校验 IP，拒绝回环、私网、链路本地、云元数据、CGNAT、NAT64/6to4 映射地址；禁止跟随重定向。
 - **降级边界**：仅在首字节返回前对 429/5xx/超时重试下一个候选；401/403 把上游 API Key 标记 `invalid` 并剔除出轮询；流式响应一旦开始输出不再重试。
@@ -291,8 +307,8 @@ docs/                   选型安全审计报告、技术方案 v1（BYOK 架构
 go test ./... -timeout 8m
 ```
 
-- 纯单元测试：`config`、`vault`、`auth`、`upstream`、`egress`
-- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、上游 API Key 加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、上游 API Key 标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）、`TestPlatformServableDecoupled`（付费模型 `is_free=false` 走上游 API Key 池并被钱包结算、停用模型后不可见/404、管理员 PATCH 切换持久化）、`TestPlatformPool`（上游 API Key CRUD/加密/探活/坏 key failover/审计）、`TestModelPublicAlias`（对外模型 ID：同别名多渠道 `/v1/models` 只列一次、按优先级路由与停用/改优先级降级、上游 429 跨渠道降级、`provider/model_id` 直连、别名校验与清除、模型广场仅发布有 `public_id` 的模型且不泄漏渠道/上游 key）、`TestAccountSecurityFlow`（邮箱验证、修改密码与其他会话吊销、忘记/重置密码、TOTP 2FA 设置/启用/登录 challenge/恢复码/关闭，内置 mock SMTP 校验真实发信）、`TestAdminUsageExplorer`（管理端全局用量：时间窗口、用户/模型/渠道/状态/错误码/request_id 过滤、聚合与失败原因分布、分页、参数校验与权限）、`TestEndToEndPlatformFlow`（完整平台模式链路，含 `cmd/smoke`）。
+- 纯单元测试：`config`、`vault`、`auth`（含 TOTP RFC 6238 向量）、`upstream`、`egress`、`metrics`（指标渲染、标签转义、访问日志中间件与 SSE Flusher 透传）
+- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、上游 API Key 加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、上游 API Key 标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）、`TestPlatformServableDecoupled`（付费模型 `is_free=false` 走上游 API Key 池并被钱包结算、停用模型后不可见/404、管理员 PATCH 切换持久化）、`TestPlatformPool`（上游 API Key CRUD/加密/探活/坏 key failover/审计）、`TestModelPublicAlias`（对外模型 ID：同别名多渠道 `/v1/models` 只列一次、按优先级路由与停用/改优先级降级、上游 429 跨渠道降级、`provider/model_id` 直连、别名校验与清除、模型广场仅发布有 `public_id` 的模型且不泄漏渠道/上游 key）、`TestAccountSecurityFlow`（邮箱验证、修改密码与其他会话吊销、忘记/重置密码、TOTP 2FA 设置/启用/登录 challenge/恢复码/关闭，内置 mock SMTP 校验真实发信）、`TestAdminUsageExplorer`（管理端全局用量：时间窗口、用户/模型/渠道/状态/错误码/request_id 过滤、聚合与失败原因分布、分页、参数校验与权限）、`TestObservabilityMetricsAlertsAndAccessLogs`（双平面 `/metrics`、路由模板计数、上游 key 失效/配额耗尽/上游 5xx 升高三条告警规则、webhook 推送与去重冷却、管理员告警列表权限）、`TestEndToEndPlatformFlow`（完整平台模式链路，含 `cmd/smoke`）。
 - 首次运行 e2e 需要下载嵌入式 PostgreSQL 二进制，耗时约 1 分钟。
 
 ## 已知限制与路线图
@@ -302,6 +318,7 @@ go test ./... -timeout 8m
 - 对外模型 ID（`public_id` 别名）已支持同别名跨渠道归一化与降级，模型广场与模型管理列表自动同步（无别名的模型以 `provider/model_id` 出现）；更细的别名级定价/别名级配额尚未实现（价格与折扣仍按底层 `provider/model_id` 模型行解析，同一别名下多渠道各自计价）。
 - 在线支付已接入微信支付 Native 与 TRC20 USDT/USDC；ERC20 链上收款与退款/发票流程尚未实现（管理员可通过充值/调整或人工 Mark paid 处理）。
 - 账户体系已支持修改密码、忘记密码重置、邮箱验证（需 SMTP）与可选 TOTP 2FA（含恢复码）；管理员强制 2FA、登录审计异地提醒、恢复码重新生成尚未实现。
+- 可观测性已提供 `/metrics`、结构化访问日志与三类告警（key 失效、配额耗尽、上游 5xx 升高）及通用 webhook；告警仅在进程内存保留最近 200 条（重启清空），`/metrics` 未做鉴权（建议仅在内网/反向代理后暴露），尚未接入邮件/钉钉/企微专用通知模板与日志持久化检索。
 - 管理后台已提供 Web 界面（渠道 / 上游 API Key / 模型 / 模型分组 / 特殊折扣 / 用户管理 / 订单 / 审计）；计费已支持预扣结算与钱包流水，套餐支持在线自助购买（微信支付 Native / TRC20 USDT / USDC）。
 - 中国区（`cn`）未开放，按计划首发只做海外区。
 

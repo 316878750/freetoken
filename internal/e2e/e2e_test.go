@@ -46,16 +46,17 @@ const (
 )
 
 type env struct {
-	t       *testing.T
-	pool    *pgxpool.Pool
-	st      *store.Store
-	v       *vault.Vault
-	gw      *gateway.Gateway
-	cfg     *config.Config
-	console *httptest.Server
-	public  *httptest.Server
-	client  *http.Client
-	mock    *httptest.Server
+	t          *testing.T
+	pool       *pgxpool.Pool
+	st         *store.Store
+	v          *vault.Vault
+	gw         *gateway.Gateway
+	cfg        *config.Config
+	console    *httptest.Server
+	consoleApp *console.Server
+	public     *httptest.Server
+	client     *http.Client
+	mock       *httptest.Server
 }
 
 func freePort(t *testing.T) uint32 {
@@ -271,13 +272,15 @@ func setup(t *testing.T) *env {
 		UpstreamTimeout: 10 * time.Second, MaxBodyBytes: 1 << 20, LogLevel: "error",
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	consoleSrv := httptest.NewServer(console.New(st, v, gw, cfg, logger, nil).Router())
+	consoleApp := console.New(st, v, gw, cfg, logger, nil)
+	gw.SetAlerts(consoleApp.Alerts())
+	consoleSrv := httptest.NewServer(consoleApp.Router())
 	t.Cleanup(consoleSrv.Close)
 	publicSrv := httptest.NewServer(httpapi.New(st, gw, logger, cfg.MaxBodyBytes).Router())
 	t.Cleanup(publicSrv.Close)
 
 	jar, _ := cookiejar.New(nil)
-	return &env{t: t, pool: pool, st: st, v: v, gw: gw, cfg: cfg, console: consoleSrv, public: publicSrv, mock: mock, client: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
+	return &env{t: t, pool: pool, st: st, v: v, gw: gw, cfg: cfg, console: consoleSrv, consoleApp: consoleApp, public: publicSrv, mock: mock, client: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
 }
 
 // do sends a JSON request and returns status + body.

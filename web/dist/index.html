@@ -173,7 +173,7 @@
 
   var state = { user: null, summary: null, catalog: null, tokens: [], usage: null, section: "overview", newToken: null,
     square: null, wallet: null, squareGroup: "", squareQuery: "",
-    admin: { providers: [], models: [], audit: [], stats: null, groups: [], discounts: [], users: [], usage: null },
+    admin: { providers: [], models: [], audit: [], stats: null, groups: [], discounts: [], users: [], usage: null, alerts: [] },
     adminUsage: { days: 7, userId: "", model: "", provider: "", status: "", errorCode: "", requestId: "", limit: 50, offset: 0 },
     adminUsageLoading: false, adminUsageError: null,
     adminEdit: { provider: null, model: null, group: null }, adminUserDetail: null,
@@ -541,6 +541,7 @@
       navButton("account", "账户 Account"),
       state.user.role === "admin" ? el("div", { class: "nav-label", text: "Admin" }) : null,
       state.user.role === "admin" ? navButton("admin-usage", "用量日志 Usage") : null,
+      state.user.role === "admin" ? navButton("admin-alerts", "告警 Alerts") : null,
       state.user.role === "admin" ? navButton("admin-channels", "渠道管理 Channels") : null,
       state.user.role === "admin" ? navButton("admin-models", "模型管理 Models") : null,
       state.user.role === "admin" ? navButton("admin-groups", "模型分组 Groups") : null,
@@ -574,6 +575,7 @@
     else if (state.section === "billing") renderBilling(main);
     else if (state.section === "account") renderAccount(main);
     else if (state.section === "admin-usage") renderAdminUsage(main);
+    else if (state.section === "admin-alerts") renderAdminAlerts(main);
     else if (state.section === "admin-channels") renderAdminChannels(main);
     else if (state.section === "admin-models") renderAdminModels(main);
     else if (state.section === "admin-groups") renderAdminGroups(main);
@@ -615,7 +617,8 @@
         api("/api/admin/model-groups"),
         api("/api/admin/discounts"),
         api("/api/admin/users?limit=100"),
-        api("/api/admin/orders?limit=100")
+        api("/api/admin/orders?limit=100"),
+        api("/api/admin/alerts?limit=100")
       ]);
       state.admin.providers = adminResults[0].providers || [];
       state.admin.models = adminResults[1].models || [];
@@ -625,6 +628,7 @@
       state.admin.discounts = adminResults[5].discounts || [];
       state.admin.users = adminResults[6].users || [];
       state.admin.orders = adminResults[7].orders || [];
+      state.admin.alerts = adminResults[8].alerts || [];
     }
   }
 
@@ -2666,6 +2670,43 @@
         el("span", { class: "muted", style: "font-size:12px", text: "Showing " + start + "–" + end + " of " + total + " · page size " + f.limit }),
         el("button", { class: "btn small", type: "button", text: "Next →", disabled: f.offset + f.limit >= total, onclick: function () { f.offset += f.limit; loadAdminUsage(); } })
       )
+    ));
+  }
+
+  // ------------------------------------------------------------ admin: alerts
+  function renderAdminAlerts(main) {
+    var list = (state.admin && state.admin.alerts) || [];
+    main.appendChild(el("div", { class: "page-head" },
+      el("h1", { text: "告警 Alerts" }),
+      el("span", { class: "hint", text: "Operational alerts: invalid upstream keys, exhausted quotas, upstream 5xx spikes" })
+    ));
+    main.appendChild(el("div", { class: "card" },
+      el("p", { class: "hint", style: "margin:0 0 12px" },
+        "Alerts are kept in memory (last 200), emitted as structured \"alert fired\" log lines, counted in /metrics (freetoken_alerts_total) and pushed to FREETOKEN_ALERT_WEBHOOK_URL when configured. ",
+        el("a", { href: "/metrics", target: "_blank", rel: "noopener noreferrer", text: "Open /metrics" })
+      ),
+      el("div", { class: "row", style: "margin-bottom:12px" },
+        el("button", { class: "btn small", type: "button", text: "Refresh", onclick: async function () {
+          try { await refresh(); renderShell(); } catch (err) { toast(err.message, true); }
+        } })
+      ),
+      list.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Rule" }), el("th", { text: "Severity" }), el("th", { text: "Message" }), el("th", { text: "Labels" }))),
+        el("tbody", null, list.map(function (a) {
+          var labels = "";
+          if (a.labels) {
+            try { labels = Object.keys(a.labels).map(function (k) { return k + "=" + a.labels[k]; }).join(", "); } catch (e) { labels = ""; }
+          }
+          var kind = a.severity === "critical" ? "bad" : "warn";
+          return el("tr", null,
+            el("td", { class: "muted", style: "white-space:nowrap", text: fmtTime(a.fired_at) }),
+            el("td", { class: "mono", text: a.rule }),
+            el("td", null, badge(a.severity || "warning", kind)),
+            el("td", { style: "max-width:420px;white-space:normal", text: a.message }),
+            el("td", { class: "mono", style: "font-size:11px;max-width:240px;white-space:normal;word-break:break-all", text: labels || "—" })
+          );
+        }))
+      )) : el("div", { class: "empty", text: "No alerts have fired yet." })
     ));
   }
 

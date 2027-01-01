@@ -60,6 +60,8 @@ type Config struct {
 	// ConsolePublicURL is the browser-facing base URL used to build links in
 	// outgoing emails (e.g. https://console.example.com).
 	ConsolePublicURL string
+	// AlertWebhookURL receives alert JSON payloads when non-empty.
+	AlertWebhookURL string
 }
 
 // SMTPConfig is the outgoing mail relay configuration.
@@ -377,6 +379,14 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 	}
 	if cfg.SMTP.Enabled() && !strings.Contains(cfg.SMTP.From, "@") {
 		return nil, fmt.Errorf("FREETOKEN_SMTP_FROM must be an email address, got %q", cfg.SMTP.From)
+	}
+
+	cfg.AlertWebhookURL = strings.TrimSpace(getenv("FREETOKEN_ALERT_WEBHOOK_URL"))
+	if cfg.AlertWebhookURL != "" {
+		u, err := url.Parse(cfg.AlertWebhookURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("FREETOKEN_ALERT_WEBHOOK_URL must be an http(s) URL, got %q", cfg.AlertWebhookURL)
+		}
 	}
 
 	return cfg, nil

@@ -20,8 +20,10 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/316878750/freetoken/internal/alerts"
 	"github.com/316878750/freetoken/internal/catalog"
 	"github.com/316878750/freetoken/internal/egress"
+	"github.com/316878750/freetoken/internal/metrics"
 	"github.com/316878750/freetoken/internal/plans"
 	"github.com/316878750/freetoken/internal/store"
 	"github.com/316878750/freetoken/internal/upstream"
@@ -98,6 +100,16 @@ type Gateway struct {
 	cooldown        *Cooldown
 	upstreamTimeout time.Duration
 	now             func() time.Time
+	alerts          *alerts.Service
+}
+
+// SetAlerts attaches the alert service used to emit operational alerts.
+func (g *Gateway) SetAlerts(s *alerts.Service) { g.alerts = s }
+
+func (g *Gateway) fireAlert(rule, severity, message string, labels map[string]string, cooldown time.Duration) {
+	if g.alerts != nil {
+		g.alerts.Fire(rule, severity, message, labels, cooldown)
+	}
 }
 
 // New constructs a Gateway.
@@ -498,6 +510,14 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 					_ = g.store.UpdateUpstreamAPIKeyStatus(ctx, cand.UpstreamAPIKey.ID, "invalid", fmt.Sprintf("http_%d", he.StatusCode))
 					g.cooldown.Set(key, 10*time.Minute)
 					g.recordFailure(user, token, cand, requestID, promptEst, latency, "invalid_key", fmt.Sprintf("http_%d", he.StatusCode))
+					g.fireAlert(alerts.RuleUpstreamKeyInvalid, "critical",
+						fmt.Sprintf("upstream API key %s (%s) on channel %s was rejected with HTTP %d and marked invalid",
+							cand.UpstreamAPIKey.KeyHint, cand.UpstreamAPIKey.Label, cand.Provider.ID, he.StatusCode),
+						map[string]string{
+							"provider":    cand.Provider.ID,
+							"key_id":      cand.UpstreamAPIKey.ID.String(),
+							"http_status": strconv.Itoa(he.StatusCode),
+						}, time.Hour)
 					attempts = append(attempts, upstreamAttempt(cand, "invalid_key", latency, sanitizeUpstreamMessage(he.Body)))
 					continue
 				case he.StatusCode == http.StatusTooManyRequests:
@@ -562,6 +582,9 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 	}
 
 	if insufficientBalance {
+		g.fireAlert(alerts.RuleQuotaExhausted, "warning",
+			fmt.Sprintf("wallet balance exhausted for user %d (%s) while requesting model %s", user.ID, user.Email, chat.Model),
+			map[string]string{"kind": "wallet", "user_id": strconv.FormatInt(user.ID, 10)}, 15*time.Minute)
 		return nil, attempts, &Error{
 			Status:   http.StatusPaymentRequired,
 			Code:     "insufficient_balance",
@@ -574,12 +597,36 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 		if detail == "" {
 			detail = "plan does not allow platform usage"
 		}
+		g.fireAlert(alerts.RuleQuotaExhausted, "warning",
+			fmt.Sprintf("platform quota exhausted for user %d (%s): %s", user.ID, user.Email, detail),
+			map[string]string{"kind": "platform", "user_id": strconv.FormatInt(user.ID, 10)}, 15*time.Minute)
 		return nil, attempts, &Error{
 			Status:   http.StatusTooManyRequests,
 			Code:     "platform_quota_exceeded",
 			Message:  "platform quota reached: " + detail + "; upgrade your plan or wait for the window to reset",
 			Detail:   detail,
 			Attempts: attempts,
+		}
+	}
+	// Per-key upstream quota exhaustion: every candidate was skipped because
+	// its RPM/RPD/TPM/TPD window is full.
+	if len(attempts) > 0 {
+		quotaDenied := true
+		provider := ""
+		modelID := ""
+		for _, a := range attempts {
+			if a.ErrorCode != "rpm_exhausted" && a.ErrorCode != "tpm_exhausted" && a.ErrorCode != "tpd_exhausted" && a.ErrorCode != "platform_quota_exceeded" {
+				quotaDenied = false
+				break
+			}
+			if provider == "" {
+				provider, modelID = a.ProviderID, a.ModelID
+			}
+		}
+		if quotaDenied {
+			g.fireAlert(alerts.RuleQuotaExhausted, "warning",
+				fmt.Sprintf("upstream API key quota exhausted for channel %s model %s", provider, modelID),
+				map[string]string{"kind": "upstream_key", "provider": provider, "model": modelID}, 10*time.Minute)
 		}
 	}
 	return nil, attempts, &Error{
@@ -653,6 +700,17 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 	o.CostMicro = costMicro
 	o.DiscountBps = discountBps
 
+	providerID := o.Candidate.Provider.ID
+	metrics.Default.Inc("freetoken_usage_events_total", map[string]string{"provider": providerID, "model": modelKey, "status": status})
+	metrics.Default.Add("freetoken_tokens_total", float64(usage.PromptTokens), map[string]string{"provider": providerID, "model": modelKey, "kind": "input"})
+	metrics.Default.Add("freetoken_tokens_total", float64(usage.CompletionTokens), map[string]string{"provider": providerID, "model": modelKey, "kind": "output"})
+	if costMicro > 0 {
+		metrics.Default.Add("freetoken_cost_micro_total", float64(costMicro), map[string]string{"provider": providerID, "model": modelKey})
+	}
+	if status != "ok" {
+		metrics.Default.Inc("freetoken_upstream_errors_total", map[string]string{"provider": providerID, "code": errCodeOrStatus(errCode, status)})
+	}
+
 	tokenID := token.ID
 	_ = g.store.InsertUsageEvent(bg, store.UsageEvent{
 		UserID:               user.ID,
@@ -700,6 +758,15 @@ func (g *Gateway) recordFailure(user store.User, token store.APIToken, cand Cand
 		Status:           status,
 		ErrorCode:        errCode,
 	})
+	metrics.Default.Inc("freetoken_usage_events_total", map[string]string{"provider": cand.Provider.ID, "model": cand.Model.ModelID, "status": status})
+	metrics.Default.Inc("freetoken_upstream_errors_total", map[string]string{"provider": cand.Provider.ID, "code": errCodeOrStatus(errCode, status)})
+}
+
+func errCodeOrStatus(errCode, status string) string {
+	if errCode != "" {
+		return errCode
+	}
+	return status
 }
 
 // decryptUpstreamAPIKey decrypts a platform-held upstream key (KEK-derived
