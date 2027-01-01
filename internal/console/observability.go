@@ -13,6 +13,10 @@ import (
 
 // handleMetrics refreshes DB-backed gauges and renders Prometheus text.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if !metrics.Authorized(r, s.cfg.MetricsToken) {
+		httpx.WriteError(w, http.StatusUnauthorized, "metrics_unauthorized", "metrics requires a valid bearer token")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 	metrics.CollectDB(ctx, s.store)

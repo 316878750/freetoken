@@ -214,7 +214,7 @@ func (s *Store) CancelPaymentOrder(ctx context.Context, id uuid.UUID, userID int
 // confused with a transfer that settled an earlier order.
 func (s *Store) RecentCryptoAmounts(ctx context.Context) (map[string]bool, error) {
 	rows, err := s.pool.Query(ctx, `select crypto_amount from payment_orders
-		where provider in ('usdt', 'usdc') and crypto_amount <> ''
+		where provider in ('usdt', 'usdc', 'usdt_erc20', 'usdc_erc20') and crypto_amount <> ''
 		  and status <> 'cancelled' and created_at > now() - interval '6 hours'`)
 	if err != nil {
 		return nil, err

@@ -40,16 +40,20 @@ type callContext struct {
 
 // Server serves the public API.
 type Server struct {
-	store   *store.Store
-	gateway *gateway.Gateway
-	logger  *slog.Logger
-	maxBody int64
+	store        *store.Store
+	gateway      *gateway.Gateway
+	logger       *slog.Logger
+	maxBody      int64
+	metricsToken string
 }
 
 // New creates a public API server.
 func New(st *store.Store, gw *gateway.Gateway, logger *slog.Logger, maxBody int64) *Server {
 	return &Server{store: st, gateway: gw, logger: logger, maxBody: maxBody}
 }
+
+// SetMetricsToken protects /metrics with a bearer token (empty leaves it open).
+func (s *Server) SetMetricsToken(token string) { s.metricsToken = token }
 
 // Router builds the public HTTP handler.
 func (s *Server) Router() http.Handler {
@@ -69,6 +73,7 @@ func (s *Server) Router() http.Handler {
 		r.Use(s.authenticate)
 		r.Get("/models", s.listModels)
 		r.Post("/chat/completions", s.chatCompletions)
+		r.Post("/embeddings", s.embeddings)
 	})
 
 	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
@@ -82,7 +87,7 @@ func (s *Server) Router() http.Handler {
 		switch {
 		case strings.HasPrefix(p, "/v1/v1/"):
 			req.URL.Path = strings.TrimPrefix(p, "/v1")
-		case p == "/chat/completions" || p == "/models":
+		case p == "/chat/completions" || p == "/models" || p == "/embeddings":
 			req.URL.Path = "/v1" + p
 		default:
 			httpx.WriteError(w, http.StatusNotFound, "not_found", "route not found")
@@ -106,6 +111,10 @@ func securityHeaders(next http.Handler) http.Handler {
 
 // metrics refreshes DB-backed gauges and renders Prometheus text.
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	if !metrics.Authorized(r, s.metricsToken) {
+		httpx.WriteError(w, http.StatusUnauthorized, "metrics_unauthorized", "metrics requires a valid bearer token")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 	metrics.CollectDB(ctx, s.store)
@@ -135,6 +144,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			return
 		}
 		_ = s.store.TouchToken(r.Context(), token.ID)
+		metrics.NoteRequest(r.Context(), user.ID, "", "", "")
 		ctx := context.WithValue(r.Context(), ctxKey{}, &callContext{user: user, token: token})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -182,11 +192,27 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[id] = true
 		data = append(data, map[string]any{
-			"id":       id,
-			"object":   "model",
-			"created":  0,
-			"owned_by": ownedBy,
-			"root":     root,
+			"id":             id,
+			"object":         "model",
+			"created":        0,
+			"owned_by":       ownedBy,
+			"root":           root,
+			"parent":         nil,
+			"permission":     []any{},
+			"context_window": m.ContextWindow,
+			"capabilities": map[string]any{
+				"chat":      m.Capabilities.Chat,
+				"tools":     m.Capabilities.Tools,
+				"vision":    m.Capabilities.Vision,
+				"embedding": m.Capabilities.Embedding,
+			},
+			"pricing": map[string]any{
+				"free":              m.IsFree,
+				"input_micro":       m.PriceInputMicro,
+				"output_micro":      m.PriceOutputMicro,
+				"cache_read_micro":  m.PriceCacheReadMicro,
+				"cache_write_micro": m.PriceCacheWriteMicro,
+			},
 		})
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
@@ -232,6 +258,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	outcome, _, err := s.gateway.Execute(r.Context(), cc.user, cc.token, raw, chat)
 	if err != nil {
+		noteGatewayError(r, err)
 		var ge *gateway.Error
 		if errors.As(err, &ge) {
 			if len(ge.Attempts) > 0 {
@@ -257,6 +284,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Provider", outcome.Candidate.Provider.ID)
 	w.Header().Set("X-Model", outcome.Candidate.Model.ModelID)
 	w.Header().Set("X-Fallback-Count", itoa(len(outcome.Attempts)))
+	metrics.NoteRequest(r.Context(), cc.user.ID, outcome.Candidate.Provider.ID, outcome.Candidate.Model.ModelID, "")
 	if len(outcome.QuirkNotes) > 0 {
 		// Rewrites applied to the caller's parameters (e.g. a temperature
 		// snapped to the model's whitelist) are never silent.
@@ -275,6 +303,78 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.relayJSON(w, cc, outcome)
+}
+
+// embeddings implements OpenAI-compatible POST /v1/embeddings.
+func (s *Server) embeddings(w http.ResponseWriter, r *http.Request) {
+	cc := callFrom(r.Context())
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxBody))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			httpx.WriteError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body too large")
+			return
+		}
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_request", "could not read request body")
+		return
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_json", "request body is not valid JSON")
+		return
+	}
+	var emb upstream.EmbeddingsRequest
+	if err := json.Unmarshal(body, &emb); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_request", "request does not match the embeddings schema")
+		return
+	}
+	if strings.TrimSpace(emb.Model) == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_request", "model is required")
+		return
+	}
+	input := strings.TrimSpace(string(emb.Input))
+	if input == "" || input == "null" {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_request", "input is required")
+		return
+	}
+
+	outcome, _, err := s.gateway.ExecuteEmbeddings(r.Context(), cc.user, cc.token, raw, emb)
+	if err != nil {
+		noteGatewayError(r, err)
+		var ge *gateway.Error
+		if errors.As(err, &ge) {
+			if len(ge.Attempts) > 0 {
+				httpx.WriteJSON(w, ge.Status, map[string]any{
+					"error":    httpx.ErrorDetail{Message: ge.Message, Type: ge.Code, Code: ge.Code},
+					"detail":   ge.Detail,
+					"attempts": ge.Attempts,
+				})
+				return
+			}
+			httpx.WriteError(w, ge.Status, ge.Code, ge.Message)
+			return
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+		s.logger.Error("embeddings execution failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	w.Header().Set("X-Request-Id", outcome.RequestID.String())
+	w.Header().Set("X-Provider", outcome.Candidate.Provider.ID)
+	w.Header().Set("X-Model", outcome.Candidate.Model.ModelID)
+	w.Header().Set("X-Fallback-Count", itoa(len(outcome.Attempts)))
+	metrics.NoteRequest(r.Context(), cc.user.ID, outcome.Candidate.Provider.ID, outcome.Candidate.Model.ModelID, "")
+	s.relayJSON(w, cc, outcome)
+}
+
+// noteGatewayError records the gateway error code on the persisted request log.
+func noteGatewayError(r *http.Request, err error) {
+	var ge *gateway.Error
+	if errors.As(err, &ge) {
+		metrics.NoteRequest(r.Context(), 0, "", "", ge.Code)
+	}
 }
 
 func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cc *callContext, outcome *gateway.Outcome) {
@@ -338,7 +438,17 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cc *callCon
 	if outcome.Response.Usage != nil {
 		usage = *outcome.Response.Usage
 	}
+	if status != "ok" {
+		metrics.NoteRequest(r.Context(), 0, "", "", errCodeOrStatus(errCode, status))
+	}
 	s.gateway.Finish(cc.user, cc.token, outcome, usage, status, errCode)
+}
+
+func errCodeOrStatus(errCode, status string) string {
+	if errCode != "" {
+		return errCode
+	}
+	return status
 }
 
 func (s *Server) relayJSON(w http.ResponseWriter, cc *callContext, outcome *gateway.Outcome) {

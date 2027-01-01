@@ -33,11 +33,15 @@ type Alert struct {
 	FiredAt  time.Time         `json:"fired_at"`
 }
 
+// Notifier receives fired alerts (for example an email sender).
+type Notifier func(Alert)
+
 // Service stores recent alerts and delivers them to the optional webhook.
 type Service struct {
 	mu       sync.Mutex
 	logger   *slog.Logger
 	webhook  string
+	notifier Notifier
 	client   *http.Client
 	alerts   []Alert
 	cooldown map[string]time.Time
@@ -63,6 +67,14 @@ func New(logger *slog.Logger, webhook string) *Service {
 func (s *Service) SetWebhook(url string) {
 	s.mu.Lock()
 	s.webhook = strings.TrimSpace(url)
+	s.mu.Unlock()
+}
+
+// SetNotifier installs an additional delivery channel (e.g. email). Passing
+// nil removes it.
+func (s *Service) SetNotifier(fn Notifier) {
+	s.mu.Lock()
+	s.notifier = fn
 	s.mu.Unlock()
 }
 
@@ -94,6 +106,7 @@ func (s *Service) Fire(rule, severity, message string, labels map[string]string,
 		s.alerts = s.alerts[:maxAlerts]
 	}
 	webhook := s.webhook
+	notifier := s.notifier
 	s.mu.Unlock()
 
 	if s.logger != nil {
@@ -104,6 +117,9 @@ func (s *Service) Fire(rule, severity, message string, labels map[string]string,
 	if webhook != "" {
 		payload, _ := json.Marshal(alert)
 		go s.postWebhook(webhook, alert.Rule, payload)
+	}
+	if notifier != nil {
+		go notifier(alert)
 	}
 	return true
 }

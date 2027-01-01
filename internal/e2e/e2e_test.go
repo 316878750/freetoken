@@ -32,6 +32,7 @@ import (
 	"github.com/316878750/freetoken/internal/egress"
 	"github.com/316878750/freetoken/internal/gateway"
 	"github.com/316878750/freetoken/internal/httpapi"
+	"github.com/316878750/freetoken/internal/metrics"
 	"github.com/316878750/freetoken/internal/store"
 	"github.com/316878750/freetoken/internal/upstream"
 	"github.com/316878750/freetoken/internal/vault"
@@ -55,6 +56,7 @@ type env struct {
 	console    *httptest.Server
 	consoleApp *console.Server
 	public     *httptest.Server
+	publicApp  *httpapi.Server
 	client     *http.Client
 	mock       *httptest.Server
 }
@@ -199,6 +201,19 @@ func mockUpstream(t *testing.T) *httptest.Server {
 			})
 			return
 		}
+		if strings.HasSuffix(r.URL.Path, "/embeddings") {
+			if strings.HasSuffix(r.URL.Path, "/cerebras/v1/embeddings") || r.Header.Get("X-Embed-Reject") == "1" {
+				http.Error(w, `{"error":{"message":"embeddings disabled"}}`, http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object": "list", "model": model,
+				"data":  []any{map[string]any{"object": "embedding", "index": 0, "embedding": []float64{0.125, -0.5, 0.75}}},
+				"usage": map[string]any{"prompt_tokens": 7, "total_tokens": 7},
+			})
+			return
+		}
 		if provider == "groq" && model == "openai/gpt-oss-120b" {
 			http.Error(w, `{"error":{"message":"rate limit reached"}}`, http.StatusTooManyRequests)
 			return
@@ -272,15 +287,27 @@ func setup(t *testing.T) *env {
 		UpstreamTimeout: 10 * time.Second, MaxBodyBytes: 1 << 20, LogLevel: "error",
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// Persist HTTP request logs synchronously in e2e tests so admin log queries
+	// see every completed request immediately.
+	metrics.SetRequestLogSink(func(l metrics.RequestLog) {
+		_ = st.InsertRequestLog(context.Background(), store.RequestLogInput{
+			RequestID: l.RequestID, Plane: l.Plane, Method: l.Method, Path: l.Path, Route: l.Route,
+			Status: l.Status, DurationMS: l.DurationMS, Bytes: l.Bytes, IP: l.IP, UserAgent: l.UserAgent,
+			UserID: l.UserID, ProviderID: l.ProviderID, ModelID: l.ModelID, ErrorCode: l.ErrorCode, CreatedAt: l.CreatedAt,
+		})
+	})
+	t.Cleanup(func() { metrics.SetRequestLogSink(nil) })
 	consoleApp := console.New(st, v, gw, cfg, logger, nil)
 	gw.SetAlerts(consoleApp.Alerts())
 	consoleSrv := httptest.NewServer(consoleApp.Router())
 	t.Cleanup(consoleSrv.Close)
-	publicSrv := httptest.NewServer(httpapi.New(st, gw, logger, cfg.MaxBodyBytes).Router())
+	publicApp := httpapi.New(st, gw, logger, cfg.MaxBodyBytes)
+	publicApp.SetMetricsToken(cfg.MetricsToken)
+	publicSrv := httptest.NewServer(publicApp.Router())
 	t.Cleanup(publicSrv.Close)
 
 	jar, _ := cookiejar.New(nil)
-	return &env{t: t, pool: pool, st: st, v: v, gw: gw, cfg: cfg, console: consoleSrv, consoleApp: consoleApp, public: publicSrv, mock: mock, client: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
+	return &env{t: t, pool: pool, st: st, v: v, gw: gw, cfg: cfg, console: consoleSrv, consoleApp: consoleApp, public: publicSrv, publicApp: publicApp, mock: mock, client: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
 }
 
 // do sends a JSON request and returns status + body.

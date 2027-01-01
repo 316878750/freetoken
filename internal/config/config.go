@@ -63,6 +63,17 @@ type Config struct {
 	ConsolePublicURL string
 	// AlertWebhookURL receives alert JSON payloads when non-empty.
 	AlertWebhookURL string
+	// AlertEmails are additional recipients for alert emails (sent through
+	// SMTP when configured).
+	AlertEmails []string
+	// MetricsToken protects /metrics on both planes when non-empty.
+	MetricsToken string
+	// HealthInterval is how often enabled upstream API keys are probed.
+	// Zero disables the background health checker.
+	HealthInterval time.Duration
+	// AdminRequire2FA rejects admin API calls from administrators who have
+	// not enabled TOTP two-factor authentication.
+	AdminRequire2FA bool
 }
 
 // SMTPConfig is the outgoing mail relay configuration.
@@ -99,17 +110,28 @@ func (w WeChatConfig) Enabled() bool {
 	return w.MchID != "" && w.AppID != "" && len(w.APIV3Key) == 32 && w.SerialNo != "" && w.PrivateKeyPEM != "" && w.NotifyURL != ""
 }
 
-// CryptoConfig is the TRC20 stablecoin receiving configuration.
+// CryptoConfig is the stablecoin receiving configuration (TRC20 on TRON and
+// optionally ERC20 on Ethereum).
 type CryptoConfig struct {
 	Address     string
 	RateMicro   int64 // micro-USD per 1 USDT/USDC (e.g. 1_000_000 = 1.00)
 	TronGridURL string
 	TronAPIKey  string
+	// ERC20 (Ethereum) receiving address and explorer API used to verify
+	// ERC20 stablecoin transfers.
+	ERC20Address string
+	ERC20APIURL  string
+	ERC20APIKey  string
 }
 
-// Enabled reports whether crypto payment is configured.
+// Enabled reports whether TRC20 crypto payment is configured.
 func (c CryptoConfig) Enabled() bool {
 	return c.Address != "" && c.RateMicro > 0
+}
+
+// ERC20Enabled reports whether ERC20 crypto payment is configured.
+func (c CryptoConfig) ERC20Enabled() bool {
+	return c.ERC20Address != "" && c.RateMicro > 0
 }
 
 // DefaultPlanPrices are used when FREETOKEN_PLAN_PRICES is not set (USD).
@@ -350,6 +372,22 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 			return nil, fmt.Errorf("FREETOKEN_CRYPTO_ADDRESS must be a TRON (TRC20) address starting with T, got %q", cfg.Crypto.Address)
 		}
 	}
+	cfg.Crypto.ERC20Address = strings.TrimSpace(getenv("FREETOKEN_CRYPTO_ERC20_ADDRESS"))
+	cfg.Crypto.ERC20APIURL = strings.TrimSpace(getenv("FREETOKEN_CRYPTO_ERC20_API_URL"))
+	cfg.Crypto.ERC20APIKey = strings.TrimSpace(getenv("FREETOKEN_CRYPTO_ERC20_API_KEY"))
+	if cfg.Crypto.ERC20APIURL == "" {
+		cfg.Crypto.ERC20APIURL = "https://api.etherscan.io/api"
+	} else {
+		u, err := url.Parse(cfg.Crypto.ERC20APIURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("FREETOKEN_CRYPTO_ERC20_API_URL must be an http(s) URL, got %q", cfg.Crypto.ERC20APIURL)
+		}
+	}
+	if cfg.Crypto.ERC20Address != "" {
+		if !isEVMAddress(cfg.Crypto.ERC20Address) {
+			return nil, fmt.Errorf("FREETOKEN_CRYPTO_ERC20_ADDRESS must be an Ethereum (ERC20) address starting with 0x followed by 40 hex characters, got %q", cfg.Crypto.ERC20Address)
+		}
+	}
 
 	cfg.ConsolePublicURL = strings.TrimRight(strings.TrimSpace(getenv("FREETOKEN_CONSOLE_PUBLIC_URL")), "/")
 	if cfg.ConsolePublicURL == "" {
@@ -401,7 +439,53 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 		}
 	}
 
+	if raw := strings.TrimSpace(getenv("FREETOKEN_ALERT_EMAILS")); raw != "" {
+		for _, item := range strings.Split(raw, ",") {
+			addr := strings.TrimSpace(item)
+			if addr == "" {
+				continue
+			}
+			if !strings.Contains(addr, "@") || strings.ContainsAny(addr, " \t\r\n") {
+				return nil, fmt.Errorf("FREETOKEN_ALERT_EMAILS contains an invalid email address %q", addr)
+			}
+			cfg.AlertEmails = append(cfg.AlertEmails, addr)
+		}
+	}
+
+	cfg.MetricsToken = strings.TrimSpace(getenv("FREETOKEN_METRICS_TOKEN"))
+	if cfg.MetricsToken != "" && (len(cfg.MetricsToken) < 8 || strings.ContainsAny(cfg.MetricsToken, " \t\r\n")) {
+		return nil, errors.New("FREETOKEN_METRICS_TOKEN must be at least 8 characters without whitespace")
+	}
+
+	cfg.HealthInterval = 15 * time.Minute
+	if raw := strings.TrimSpace(getenv("FREETOKEN_HEALTH_INTERVAL")); raw != "" {
+		if raw == "0" || strings.EqualFold(raw, "off") || strings.EqualFold(raw, "disabled") {
+			cfg.HealthInterval = 0
+		} else {
+			d, err := time.ParseDuration(raw)
+			if err != nil || d < time.Minute || d > 24*time.Hour {
+				return nil, fmt.Errorf("FREETOKEN_HEALTH_INTERVAL must be a duration between 1m and 24h (or 0 to disable), got %q", raw)
+			}
+			cfg.HealthInterval = d
+		}
+	}
+
+	cfg.AdminRequire2FA = parseBool(getenv("FREETOKEN_ADMIN_REQUIRE_2FA"), false)
+
 	return cfg, nil
+}
+
+// isEVMAddress reports whether s is a 0x-prefixed 20-byte hex address.
+func isEVMAddress(s string) bool {
+	if len(s) != 42 || (s[:2] != "0x" && s[:2] != "0X") {
+		return false
+	}
+	for _, c := range s[2:] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // parseAmountMicro parses a USD amount with up to 6 decimals into micro-USD.

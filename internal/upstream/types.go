@@ -130,6 +130,18 @@ type Adapter interface {
 	Chat(ctx context.Context, client *http.Client, req Request) (*Response, error)
 }
 
+// EmbeddingsRequest is the parsed subset of an OpenAI-compatible embeddings
+// request used for routing and prompt estimation.
+type EmbeddingsRequest struct {
+	Model string          `json:"model"`
+	Input json.RawMessage `json:"input"`
+}
+
+// EmbeddingAdapter is implemented by adapters that can translate /embeddings.
+type EmbeddingAdapter interface {
+	Embeddings(ctx context.Context, client *http.Client, req Request) (*Response, error)
+}
+
 // Registry maps protocol names to adapters.
 type Registry map[string]Adapter
 

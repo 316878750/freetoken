@@ -34,6 +34,10 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 			httpx.WriteError(w, http.StatusForbidden, "admin_required", "administrator role required")
 			return
 		}
+		if s.cfg.AdminRequire2FA && !u.TOTPEnabled {
+			httpx.WriteError(w, http.StatusForbidden, "admin_2fa_required", "administrator two-factor authentication is required; enable 2FA in Account first")
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -75,7 +79,14 @@ func (s *Server) mountAdminRoutes(r chi.Router) {
 		r.Patch("/users/{id}", s.handleAdminUpdateUser)
 		r.Post("/users/{id}/wallet", s.handleAdminWallet)
 		r.Get("/orders", s.handleAdminListOrders)
+		r.Get("/orders/export", s.handleAdminOrdersExport)
 		r.Post("/orders/{id}/mark-paid", s.handleAdminMarkOrderPaid)
+		r.Get("/invoices", s.handleAdminListInvoices)
+		r.Post("/invoices/{id}/void", s.handleAdminVoidInvoice)
+		r.Get("/health", s.handleAdminHealth)
+		r.Post("/health/check", s.handleAdminHealthCheck)
+		r.Get("/request-logs", s.handleAdminRequestLogs)
+		r.Get("/usage/export", s.handleAdminUsageExport)
 		r.Get("/audit", s.handleAdminAudit)
 	})
 }

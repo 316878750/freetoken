@@ -184,6 +184,10 @@
     selfCheck: null,
     plans: null, orders: [], order: null, orderPolling: false,
     authFeatures: null, totpSetup: null, recoveryCodes: null, resetToken: null,
+    invoices: [], invoiceForm: null,
+    health: null, healthLoading: false,
+    adminRequestLogs: null, adminLogsLoading: false, adminLogsError: null,
+    adminLogsFilter: { hours: 24, plane: "", method: "", status: "", route: "", model: "", requestId: "", q: "", limit: 50, offset: 0 },
     wizard: null };
 
   // ------------------------------------------------------------ helpers
@@ -234,7 +238,7 @@
     var headers = { "X-Requested-With": "freetoken" };
     if (opts.body !== undefined) headers["Content-Type"] = "application/json";
     var ctrl = new AbortController();
-    var timer = setTimeout(function () { ctrl.abort(); }, 15000);
+    var timer = setTimeout(function () { ctrl.abort(); }, opts.timeout || 15000);
     var res;
     try {
       res = await fetch(path, {
@@ -528,6 +532,18 @@
     });
   }
 
+  function adminTwoFABlocked() {
+    return !!(state.user && state.user.role === "admin" && state.authFeatures && state.authFeatures.admin_2fa_required && !state.user.totp_enabled);
+  }
+
+  function renderAdminTwoFAGate(main) {
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Two-factor authentication required" })));
+    main.appendChild(el("div", { class: "card" },
+      el("p", { text: "This deployment enforces two-factor authentication for administrator accounts. Enable TOTP 2FA in your account settings to unlock the admin console." }),
+      el("button", { class: "btn primary", type: "button", text: "Go to Account settings", onclick: function () { state.section = "account"; renderShell(); } })
+    ));
+  }
+
   function renderShell() {
     var app = clear(document.getElementById("app"));
     var main = el("main", { class: "main" });
@@ -541,7 +557,9 @@
       navButton("account", "Account"),
       state.user.role === "admin" ? el("div", { class: "nav-label", text: "Admin" }) : null,
       state.user.role === "admin" ? navButton("admin-usage", "Usage") : null,
+      state.user.role === "admin" ? navButton("admin-logs", "Request logs") : null,
       state.user.role === "admin" ? navButton("admin-alerts", "Alerts") : null,
+      state.user.role === "admin" ? navButton("admin-health", "Health") : null,
       state.user.role === "admin" ? navButton("admin-channels", "Channels") : null,
       state.user.role === "admin" ? navButton("admin-models", "Models") : null,
       state.user.role === "admin" ? navButton("admin-groups", "Groups") : null,
@@ -568,6 +586,10 @@
       )
     );
     app.appendChild(el("div", { class: "shell" }, side, main));
+    if (state.section.indexOf("admin-") === 0 && adminTwoFABlocked()) {
+      renderAdminTwoFAGate(main);
+      return;
+    }
     if (state.section === "overview") renderOverview(main);
     else if (state.section === "square") renderSquare(main);
     else if (state.section === "keys") renderKeys(main);
@@ -575,6 +597,8 @@
     else if (state.section === "billing") renderBilling(main);
     else if (state.section === "account") renderAccount(main);
     else if (state.section === "admin-usage") renderAdminUsage(main);
+    else if (state.section === "admin-logs") renderAdminRequestLogs(main);
+    else if (state.section === "admin-health") renderAdminHealth(main);
     else if (state.section === "admin-alerts") renderAdminAlerts(main);
     else if (state.section === "admin-channels") renderAdminChannels(main);
     else if (state.section === "admin-models") renderAdminModels(main);
@@ -596,7 +620,8 @@
       api("/api/wallet"),
       api("/api/plans"),
       api("/api/orders"),
-      api("/api/auth/features")
+      api("/api/auth/features"),
+      api("/api/invoices")
     ]);
     state.summary = results[0];
     if (results[0] && results[0].user) state.user = results[0].user;
@@ -608,7 +633,8 @@
     state.plans = results[6];
     state.orders = results[7].orders || [];
     state.authFeatures = results[8];
-    if (state.user && state.user.role === "admin") {
+    state.invoices = results[9].invoices || [];
+    if (state.user && state.user.role === "admin" && !adminTwoFABlocked()) {
       var adminResults = await Promise.all([
         api("/api/admin/providers"),
         api("/api/admin/models"),
@@ -618,7 +644,8 @@
         api("/api/admin/discounts"),
         api("/api/admin/users?limit=100"),
         api("/api/admin/orders?limit=100"),
-        api("/api/admin/alerts?limit=100")
+        api("/api/admin/alerts?limit=100"),
+        api("/api/admin/invoices?limit=100")
       ]);
       state.admin.providers = adminResults[0].providers || [];
       state.admin.models = adminResults[1].models || [];
@@ -629,6 +656,7 @@
       state.admin.users = adminResults[6].users || [];
       state.admin.orders = adminResults[7].orders || [];
       state.admin.alerts = adminResults[8].alerts || [];
+      state.admin.invoices = adminResults[9].invoices || [];
     }
   }
 
@@ -819,7 +847,7 @@
   // ------------------------------------------------------------ billing
   // ------------------------------------------------------------ plans & orders
   var PLAN_LABELS = { free: "Free", plus: "Plus", pro: "Pro", team: "Team" };
-  var PROVIDER_LABELS = { wechat: "WeChat Pay", usdt: "USDT (TRC20)", usdc: "USDC (TRC20)" };
+  var PROVIDER_LABELS = { wechat: "WeChat Pay", usdt: "USDT (TRC20)", usdc: "USDC (TRC20)", usdt_erc20: "USDT (ERC20)", usdc_erc20: "USDC (ERC20)" };
   var ORDER_STATUS_KIND = { paid: "ok", pending: "warn", expired: "", cancelled: "", failed: "bad" };
 
   function orderStatusBadge(status) {
@@ -923,15 +951,16 @@
         card.appendChild(el("p", { class: "muted mono", style: "font-size:11px;word-break:break-all", text: pay.code_url || "" }));
         card.appendChild(el("p", { class: "muted", style: "font-size:12px", text: "Scan the QR code with WeChat and pay " + fmtMoney(o.amount_micro) + (pay.pay_amount ? " (WeChat charges " + (pay.currency || "CNY") + " " + pay.pay_amount + ")" : "") + ". This page confirms automatically once WeChat reports the payment." }));
       } else {
+        var netLabel = pay.network === "ERC20" ? "ERC20 (Ethereum)" : "TRC20 (TRON)";
         card.appendChild(el("div", { class: "grid stats" },
-          stat("Send exactly", pay.crypto_amount + " " + (pay.asset || ""), "TRC20 network only"),
+          stat("Send exactly", pay.crypto_amount + " " + (pay.asset || ""), (pay.network || "TRC20") + " network only"),
           stat("To address", pay.address || "", "Copy the address below")
         ));
         card.appendChild(el("div", { class: "row", style: "margin-top:8px" },
           el("button", { class: "btn small", type: "button", text: "Copy address", onclick: function () { copyText(pay.address); } }),
           el("button", { class: "btn small", type: "button", text: "Copy amount", onclick: function () { copyText(pay.crypto_amount); } })
         ));
-        card.appendChild(el("p", { class: "muted", style: "font-size:12px", text: "Send the exact amount above on the TRC20 (TRON) network. The amount carries a small unique offset so your transfer is matched automatically." }));
+        card.appendChild(el("p", { class: "muted", style: "font-size:12px", text: "Send the exact amount above on the " + netLabel + " network. The amount carries a small unique offset so your transfer is matched automatically." }));
       }
       card.appendChild(el("div", { class: "row", style: "margin-top:10px" },
         el("button", { class: "btn primary small", type: "button", text: "I've paid — check now", onclick: async function (ev) {
@@ -1006,6 +1035,21 @@
       );
     });
     main.appendChild(el("div", { class: "card" },
+      el("div", { class: "row", style: "justify-content:space-between;align-items:center" },
+        el("h2", { style: "margin:0", text: "Exports & invoices" }),
+        el("div", { class: "row" },
+          el("a", { class: "btn small", href: "/api/usage/export?days=30", text: "Usage CSV (30d)" }),
+          el("a", { class: "btn small", href: "/api/usage/export?days=90", text: "Usage CSV (90d)" }),
+          el("a", { class: "btn small", href: "/api/wallet/export", text: "Wallet ledger CSV" }),
+          el("a", { class: "btn small", href: "/api/orders/export", text: "Orders CSV" })
+        )
+      ),
+      el("p", { class: "muted", style: "margin:10px 0 0;font-size:12px", text: "Paid orders can be issued an invoice (HTML, printable to PDF) with your billing title and tax ID." })
+    ));
+
+    if (state.invoiceForm) renderInvoiceFormCard(main);
+
+    main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Wallet ledger (" + ledger.length + ")" }),
       ledger.length ? el("div", { class: "table-wrap" }, el("table", null,
         el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Kind" }), el("th", { text: "Amount" }), el("th", { text: "Balance after" }), el("th", { text: "Note" }))),
@@ -1013,26 +1057,91 @@
       )) : el("div", { class: "empty", text: "No wallet activity yet." })
     ));
 
+    var invoiceByOrder = {};
+    (state.invoices || []).forEach(function (inv) { invoiceByOrder[inv.order_id] = inv; });
     var orderList = state.orders || [];
     var orderRows = orderList.map(function (o) {
       var amt = fmtMoney(o.amount_micro) + (o.crypto_amount ? " · " + o.crypto_amount + " " + o.currency : "");
+      var action = "";
+      if (o.status === "paid" && !invoiceByOrder[o.id]) {
+        action = el("button", { class: "btn small", type: "button", text: "Get invoice", onclick: function () {
+          state.invoiceForm = { order: o, title: state.user.display_name || "", tax_id: "", email: state.user.email };
+          renderShell();
+        } });
+      } else if (invoiceByOrder[o.id]) {
+        action = el("a", { class: "btn small", href: "/api/invoices/" + invoiceByOrder[o.id].id + "/download", text: "Invoice" });
+      }
       return el("tr", null,
         el("td", { class: "muted", text: fmtTime(o.created_at) }),
         el("td", { text: PLAN_LABELS[o.plan] || o.plan }),
         el("td", { class: "mono", text: PROVIDER_LABELS[o.provider] || o.provider }),
         el("td", { class: "mono", text: amt }),
         el("td", null, orderStatusBadge(o.status)),
-        el("td", { class: "mono", style: "font-size:11px", text: o.out_trade_no })
+        el("td", { class: "mono", style: "font-size:11px", text: o.out_trade_no }),
+        el("td", null, action)
       );
     });
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Orders (" + orderList.length + ")" }),
       orderRows.length ? el("div", { class: "table-wrap" }, el("table", null,
-        el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Plan" }), el("th", { text: "Method" }), el("th", { text: "Amount" }), el("th", { text: "Status" }), el("th", { text: "Reference" }))),
+        el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Plan" }), el("th", { text: "Method" }), el("th", { text: "Amount" }), el("th", { text: "Status" }), el("th", { text: "Reference" }), el("th", { text: "" }))),
         el("tbody", null, orderRows)
       )) : el("div", { class: "empty", text: "No orders yet." })
     ));
+
+    var invList = state.invoices || [];
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Invoices (" + invList.length + ")" }),
+      invList.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Number" }), el("th", { text: "Issued" }), el("th", { text: "Billing title" }), el("th", { text: "Amount" }), el("th", { text: "Status" }), el("th", { text: "" }))),
+        el("tbody", null, invList.map(function (inv) {
+          return el("tr", null,
+            el("td", { class: "mono", text: inv.number }),
+            el("td", { class: "muted", text: fmtTime(inv.created_at) }),
+            el("td", { text: inv.title }),
+            el("td", { class: "mono", text: fmtMoney(inv.amount_micro) + " " + (inv.currency || "USD") }),
+            el("td", null, badge(inv.status, inv.status === "issued" ? "ok" : "warn")),
+            el("td", null, el("a", { class: "btn small", href: "/api/invoices/" + inv.id + "/download", text: "Download HTML" }))
+          );
+        }))
+      )) : el("div", { class: "empty", text: "No invoices issued yet. Paid orders show a 'Get invoice' button above." })
+    ));
     ensureOrderPolling();
+  }
+
+  function renderInvoiceFormCard(main) {
+    var f = state.invoiceForm;
+    var o = f.order;
+    var titleIn = el("input", { type: "text", value: f.title || "", maxlength: "120", placeholder: "Individual or company name" });
+    var taxIn = el("input", { type: "text", value: f.tax_id || "", maxlength: "60", placeholder: "Optional tax ID" });
+    var emailIn = el("input", { type: "text", value: f.email || "", placeholder: "Billing email" });
+    var submit = el("button", { class: "btn primary", type: "submit", text: "Issue invoice" });
+    main.appendChild(el("div", { class: "card", style: "border-color:var(--accent)" },
+      el("div", { class: "row", style: "justify-content:space-between;align-items:center" },
+        el("h2", { style: "margin:0", text: "Invoice for " + (PLAN_LABELS[o.plan] || o.plan) + " · " + fmtMoney(o.amount_micro) }),
+        el("button", { class: "btn small", type: "button", text: "Close", onclick: function () { state.invoiceForm = null; renderShell(); } })
+      ),
+      el("form", {
+        onsubmit: async function (ev) {
+          ev.preventDefault();
+          submit.disabled = true;
+          try {
+            await api("/api/orders/" + o.id + "/invoice", { method: "POST", body: { title: titleIn.value, tax_id: taxIn.value, email: emailIn.value } });
+            state.invoiceForm = null;
+            toast("Invoice issued");
+            await refresh();
+            renderShell();
+          } catch (err) { toast(err.message, true); submit.disabled = false; }
+        }
+      },
+        el("div", { class: "row", style: "margin-top:12px" },
+          el("div", { class: "field" }, el("label", { text: "Billing title" }), titleIn),
+          el("div", { class: "field" }, el("label", { text: "Tax ID (optional)" }), taxIn),
+          el("div", { class: "field" }, el("label", { text: "Billing email" }), emailIn),
+          submit
+        )
+      )
+    ));
   }
 
   // ------------------------------------------------------------ api keys
@@ -1120,7 +1229,13 @@
   function renderUsage(main) {
     var data = state.usage || { summary: { requests: 0, input_tokens: 0, output_tokens: 0, errors: 0 }, events: [] };
     var sum = data.summary || {};
-    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Usage" }), el("span", { class: "hint", text: "Last 7 days" })));
+    main.appendChild(el("div", { class: "page-head" },
+      el("h1", { text: "Usage" }),
+      el("div", { class: "row", style: "align-items:center" },
+        el("span", { class: "hint", text: "Last 7 days" }),
+        el("a", { class: "btn small", href: "/api/usage/export?days=7", text: "Export CSV" })
+      )
+    ));
     main.appendChild(el("div", { class: "grid stats" },
       stat("Requests", sum.requests || 0),
       stat("Input tokens", (sum.input_tokens || 0).toLocaleString()),
@@ -2409,7 +2524,13 @@
 
   // ------------------------------------------------------------ admin: orders
   function renderAdminOrders(main) {
-    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Orders" }), el("span", { class: "hint", text: "Self-service plan purchases · WeChat Pay / USDT / USDC" })));
+    main.appendChild(el("div", { class: "page-head" },
+      el("h1", { text: "Orders" }),
+      el("div", { class: "row", style: "align-items:center" },
+        el("span", { class: "hint", text: "WeChat Pay / USDT / USDC (TRC20 & ERC20)" }),
+        el("a", { class: "btn small", href: "/api/admin/orders/export", text: "Export CSV" })
+      )
+    ));
     var orders = (state.admin && state.admin.orders) || [];
     var rows = orders.map(function (o) {
       var actions = el("div", { class: "row" });
@@ -2444,6 +2565,32 @@
         el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "User" }), el("th", { text: "Plan" }), el("th", { text: "Method" }), el("th", { text: "Amount" }), el("th", { text: "Status" }), el("th", { text: "Reference" }), el("th", { text: "" }))),
         el("tbody", null, rows)
       )) : el("div", { class: "empty", text: "No orders yet." })
+    ));
+
+    var invs = state.admin.invoices || [];
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Invoices (" + invs.length + ")" }),
+      invs.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Number" }), el("th", { text: "User" }), el("th", { text: "Billing title" }), el("th", { text: "Tax ID" }), el("th", { text: "Amount" }), el("th", { text: "Status" }), el("th", { text: "" }))),
+        el("tbody", null, invs.map(function (inv) {
+          return el("tr", null,
+            el("td", { class: "mono", text: inv.number }),
+            el("td", { text: inv.user_email || ("#" + inv.user_id) }),
+            el("td", { text: inv.title }),
+            el("td", { class: "mono", text: inv.tax_id || "—" }),
+            el("td", { class: "mono", text: fmtMoney(inv.amount_micro) }),
+            el("td", null, badge(inv.status, inv.status === "issued" ? "ok" : "warn")),
+            el("td", null, el("div", { class: "row" },
+              el("a", { class: "btn small", href: "/api/invoices/" + inv.id + "/download", text: "View" }),
+              inv.status === "issued" ? el("button", { class: "btn small danger", type: "button", text: "Void", onclick: async function () {
+                if (!window.confirm("Void invoice " + inv.number + "?")) return;
+                try { await api("/api/admin/invoices/" + inv.id + "/void", { method: "POST", body: {} }); toast("Invoice voided"); await refresh(); renderShell(); }
+                catch (err) { toast(err.message, true); }
+              } }) : null
+            ))
+          );
+        }))
+      )) : el("div", { class: "empty", text: "No invoices issued yet." })
     ));
   }
 
@@ -2572,7 +2719,8 @@
         el("button", { class: "btn", type: "button", text: "Reset", onclick: function () {
           state.adminUsage = { days: 7, userId: "", model: "", provider: "", status: "", errorCode: "", requestId: "", limit: 50, offset: 0 };
           loadAdminUsage();
-        } })
+        } }),
+        el("a", { class: "btn", href: "/api/admin/usage/export?" + usageQueryString(), text: "Export CSV" })
       )
     ));
 
@@ -2673,6 +2821,217 @@
     ));
   }
 
+  // ------------------------------------------------------------ admin: health & request logs
+  async function loadAdminHealth() {
+    state.healthLoading = true;
+    try { state.health = await api("/api/admin/health"); }
+    catch (err) { toast(err.message, true); }
+    state.healthLoading = false;
+    renderShell();
+  }
+
+  function healthStatusBadge(s) {
+    var kind = s === "ok" ? "ok" : (s === "invalid" ? "bad" : "warn");
+    return badge(s || "unknown", kind);
+  }
+
+  function renderAdminHealth(main) {
+    main.appendChild(el("div", { class: "page-head" },
+      el("h1", { text: "Channel & key health" }),
+      el("span", { class: "hint", text: "Scheduled and manual upstream API key probes (GET /models)" })
+    ));
+    if (!state.health) {
+      main.appendChild(el("div", { class: "card" }, el("div", { class: "empty", text: "Loading health status…" })));
+      if (!state.healthLoading) loadAdminHealth();
+      return;
+    }
+    var h = state.health;
+    var last = h.last;
+    var intervalText = h.interval_seconds ? ("every " + Math.round(h.interval_seconds / 60) + " min") : "manual only (disabled)";
+
+    main.appendChild(el("div", { class: "card" },
+      el("div", { class: "row", style: "justify-content:space-between;align-items:center" },
+        el("div", null,
+          el("div", { class: "muted", style: "font-size:12px", text: "Background interval: " + intervalText + " · FREETOKEN_HEALTH_INTERVAL" }),
+          el("div", { class: "muted", style: "font-size:12px", text: last ? ("Last sweep: " + fmtTime(last.finished_at) + " · took " + (last.duration_ms || 0) + " ms") : "No sweep has run yet." })
+        ),
+        el("div", { class: "row" },
+          el("button", { class: "btn small", type: "button", text: "Refresh", onclick: function () { loadAdminHealth(); } }),
+          el("button", { class: "btn primary small", type: "button", text: "Run check now", onclick: async function (ev) {
+            var btn = ev.target; btn.disabled = true; btn.textContent = "Checking…";
+            try {
+              var res = await api("/api/admin/health/check", { method: "POST", body: {}, timeout: 120000 });
+              if (res.last) { state.health.last = res.last; }
+              await api("/api/admin/health").then(function (fresh) { state.health = fresh; });
+              toast("Health check completed");
+              renderShell();
+            } catch (err) { toast(err.message, true); renderShell(); }
+          } })
+        )
+      )
+    ));
+
+    if (last) {
+      main.appendChild(el("div", { class: "grid stats" },
+        stat("Probed keys", last.total || 0, "Enabled upstream keys"),
+        stat("OK", last.ok || 0, "Reachable and authenticated"),
+        stat("Invalid", last.invalid || 0, "401 / 403 from provider"),
+        stat("Other", last.other || 0, "Unreachable or non-2xx errors")
+      ));
+      var rows = (last.results || []).map(function (r) {
+        return el("tr", null,
+          el("td", { class: "mono", text: r.provider_id }),
+          el("td", { class: "mono", text: r.key_hint || "—" }),
+          el("td", { text: r.label || "—" }),
+          el("td", { class: "muted", text: r.previous_status || "—" }),
+          el("td", null, healthStatusBadge(r.status)),
+          el("td", { class: "muted", text: (r.latency_ms || 0) + " ms" }),
+          el("td", { class: "mono", style: "font-size:11px;max-width:320px;white-space:normal;word-break:break-all", text: r.detail || "—" })
+        );
+      });
+      main.appendChild(el("div", { class: "card" },
+        el("h2", { text: "Latest sweep results (" + rows.length + ")" }),
+        rows.length ? el("div", { class: "table-wrap" }, el("table", null,
+          el("thead", null, el("tr", null, el("th", { text: "Channel" }), el("th", { text: "Key hint" }), el("th", { text: "Label" }), el("th", { text: "Before" }), el("th", { text: "Now" }), el("th", { text: "Latency" }), el("th", { text: "Detail" }))),
+          el("tbody", null, rows)
+        )) : el("div", { class: "empty", text: "No enabled upstream keys to probe. Add a key on Channels first." })
+      ));
+    }
+
+    var checks = h.checks || [];
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Recent probe history (" + checks.length + ")" }),
+      checks.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Channel" }), el("th", { text: "Status" }), el("th", { text: "Latency" }), el("th", { text: "Detail" }))),
+        el("tbody", null, checks.slice(0, 50).map(function (c) {
+          return el("tr", null,
+            el("td", { class: "muted", style: "white-space:nowrap", text: fmtTime(c.checked_at) }),
+            el("td", { class: "mono", text: c.provider_id }),
+            el("td", null, healthStatusBadge(c.status)),
+            el("td", { class: "muted", text: (c.latency_ms || 0) + " ms" }),
+            el("td", { class: "mono", style: "font-size:11px;max-width:360px;white-space:normal;word-break:break-all", text: c.detail || "—" })
+          );
+        }))
+      )) : el("div", { class: "empty", text: "No probe history recorded yet." })
+    ));
+  }
+
+  function adminLogsQuery() {
+    var f = state.adminLogsFilter;
+    var p = new URLSearchParams();
+    p.set("hours", String(f.hours));
+    if (f.plane) p.set("plane", f.plane);
+    if (f.method) p.set("method", f.method);
+    if (f.status) p.set("status", f.status);
+    if (f.route) p.set("route", f.route);
+    if (f.model) p.set("model", f.model);
+    if (f.requestId) p.set("request_id", f.requestId);
+    if (f.q) p.set("q", f.q);
+    p.set("limit", String(f.limit));
+    p.set("offset", String(f.offset));
+    return p.toString();
+  }
+
+  async function loadAdminRequestLogs() {
+    state.adminLogsLoading = true;
+    state.adminLogsError = null;
+    try { state.adminRequestLogs = await api("/api/admin/request-logs?" + adminLogsQuery()); }
+    catch (err) { state.adminLogsError = err.message; }
+    state.adminLogsLoading = false;
+    renderShell();
+  }
+
+  function renderAdminRequestLogs(main) {
+    main.appendChild(el("div", { class: "page-head" },
+      el("h1", { text: "HTTP request logs" }),
+      el("span", { class: "hint", text: "Persisted HTTP access log for both public and console planes" })
+    ));
+    var res = state.adminRequestLogs;
+    if (!res) {
+      main.appendChild(el("div", { class: "card" },
+        state.adminLogsError ? el("div", { class: "alert error", text: state.adminLogsError }) : null,
+        el("div", { class: "empty", text: state.adminLogsError ? "Failed to load request logs." : "Loading request logs…" }),
+        state.adminLogsError ? el("button", { class: "btn", type: "button", text: "Retry", onclick: function () { loadAdminRequestLogs(); } }) : null
+      ));
+      if (!state.adminLogsLoading) loadAdminRequestLogs();
+      return;
+    }
+    var f = state.adminLogsFilter;
+    var hourSel = usageSelect("Window", String(f.hours), [
+      { value: "1", label: "Last hour" }, { value: "6", label: "Last 6 hours" }, { value: "24", label: "Last 24 hours" },
+      { value: "72", label: "Last 3 days" }, { value: "168", label: "Last 7 days" }, { value: "720", label: "Last 30 days" }
+    ]);
+    var planeSel = usageSelect("Plane", f.plane, [{ value: "", label: "All planes" }, { value: "public", label: "public (/v1)" }, { value: "console", label: "console" }]);
+    var methodSel = usageSelect("Method", f.method, [{ value: "", label: "All methods" }, { value: "GET", label: "GET" }, { value: "POST", label: "POST" }, { value: "PATCH", label: "PATCH" }, { value: "DELETE", label: "DELETE" }]);
+    var statusIn = el("input", { type: "text", inputmode: "numeric", placeholder: "e.g. 200 or 401", value: f.status || "" });
+    var routeSel = usageSelect("Route", f.route, [{ value: "", label: "All routes" }].concat((res.routes || []).map(function (r) { return { value: r, label: r }; })));
+    var modelIn = el("input", { type: "text", placeholder: "Model id", value: f.model || "" });
+    var reqIn = el("input", { type: "text", placeholder: "Exact request id", value: f.requestId || "" });
+    var qIn = el("input", { type: "text", placeholder: "Search path / route / user agent", value: f.q || "" });
+
+    main.appendChild(el("div", { class: "card" },
+      el("div", { class: "row" },
+        hourSel.wrap, planeSel.wrap, methodSel.wrap, routeSel.wrap,
+        el("div", { class: "field" }, el("label", { text: "HTTP status" }), statusIn),
+        el("div", { class: "field" }, el("label", { text: "Model" }), modelIn),
+        el("div", { class: "field" }, el("label", { text: "Request ID" }), reqIn),
+        el("div", { class: "field" }, el("label", { text: "Keyword" }), qIn),
+        el("button", { class: "btn primary", type: "button", text: "Apply", onclick: function () {
+          f.hours = Number(hourSel.input.value) || 24;
+          f.plane = planeSel.input.value;
+          f.method = methodSel.input.value;
+          f.route = routeSel.input.value;
+          f.status = statusIn.value.trim();
+          f.model = modelIn.value.trim();
+          f.requestId = reqIn.value.trim();
+          f.q = qIn.value.trim();
+          f.offset = 0;
+          loadAdminRequestLogs();
+        } }),
+        el("button", { class: "btn", type: "button", text: "Reset", onclick: function () {
+          state.adminLogsFilter = { hours: 24, plane: "", method: "", status: "", route: "", model: "", requestId: "", q: "", limit: 50, offset: 0 };
+          loadAdminRequestLogs();
+        } }),
+        el("button", { class: "btn", type: "button", text: "Refresh", onclick: function () { loadAdminRequestLogs(); } })
+      )
+    ));
+
+    var logs = res.logs || [];
+    var total = res.total || 0;
+    var start = total ? f.offset + 1 : 0;
+    var end = Math.min(f.offset + logs.length, total);
+    var rows = logs.map(function (l) {
+      var kind = l.status >= 500 ? "bad" : (l.status >= 400 ? "warn" : "ok");
+      return el("tr", null,
+        el("td", { class: "muted", style: "white-space:nowrap", text: fmtTime(l.created_at) }),
+        el("td", null, badge(l.plane, l.plane === "public" ? "ok" : "")),
+        el("td", { class: "mono", text: l.method }),
+        el("td", null,
+          el("div", { class: "mono", style: "font-size:12px", text: l.path }),
+          el("div", { class: "muted mono", style: "font-size:10px", text: l.route })
+        ),
+        el("td", null, badge(String(l.status), kind)),
+        el("td", { text: l.user_email || (l.user_id ? ("#" + l.user_id) : "—") }),
+        el("td", { class: "mono", style: "font-size:11px", text: l.model_id || "—" }),
+        el("td", { class: "muted", text: Math.round(l.duration_ms || 0) + " ms" }),
+        el("td", { class: "mono", style: "font-size:11px", text: l.ip || "—" }),
+        el("td", { class: "mono", style: "font-size:11px;cursor:pointer", title: "Click to copy request id", text: l.request_id || "—", onclick: function () { copyText(l.request_id); } })
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Request logs (" + start + "–" + end + " of " + total + ")" }),
+      logs.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "Plane" }), el("th", { text: "Method" }), el("th", { text: "Path / route" }), el("th", { text: "Status" }), el("th", { text: "User" }), el("th", { text: "Model" }), el("th", { text: "Latency" }), el("th", { text: "IP" }), el("th", { text: "Request ID" }))),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No request logs match the current filters." }),
+      el("div", { class: "row", style: "margin-top:12px;align-items:center" },
+        el("button", { class: "btn small", type: "button", text: "← Prev", disabled: f.offset <= 0, onclick: function () { f.offset = Math.max(0, f.offset - f.limit); loadAdminRequestLogs(); } }),
+        el("span", { class: "muted", style: "font-size:12px", text: "Showing " + start + "–" + end + " of " + total }),
+        el("button", { class: "btn small", type: "button", text: "Next →", disabled: f.offset + f.limit >= total, onclick: function () { f.offset += f.limit; loadAdminRequestLogs(); } })
+      )
+    ));
+  }
+
   // ------------------------------------------------------------ admin: alerts
   function renderAdminAlerts(main) {
     var list = (state.admin && state.admin.alerts) || [];
@@ -2682,7 +3041,7 @@
     ));
     main.appendChild(el("div", { class: "card" },
       el("p", { class: "hint", style: "margin:0 0 12px" },
-        "Alerts are kept in memory (last 200), emitted as structured \"alert fired\" log lines, counted in /metrics (freetoken_alerts_total) and pushed to FREETOKEN_ALERT_WEBHOOK_URL when configured. ",
+        "Alerts are kept in memory (last 200), emitted as structured \"alert fired\" log lines, counted in /metrics (freetoken_alerts_total), pushed to FREETOKEN_ALERT_WEBHOOK_URL when configured and emailed to FREETOKEN_ALERT_EMAILS recipients when SMTP is enabled. ",
         el("a", { href: "/metrics", target: "_blank", rel: "noopener noreferrer", text: "Open /metrics" })
       ),
       el("div", { class: "row", style: "margin-bottom:12px" },
@@ -2863,6 +3222,7 @@
     main.appendChild(el("div", { class: "card" },
       el("h2", { text: "Two-factor authentication " }),
       el("div", { style: "margin-bottom:8px" }, u.totp_enabled ? badge("enabled", "ok") : badge("disabled", "")),
+      u.role === "admin" && state.authFeatures && state.authFeatures.admin_2fa_required ? el("div", { class: "alert ok", style: "margin:8px 0", text: "This server requires administrators to enable two-factor authentication before accessing admin APIs." }) : null,
       twofaBody
     ));
 

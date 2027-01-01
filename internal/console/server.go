@@ -8,10 +8,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +27,7 @@ import (
 	"github.com/316878750/freetoken/internal/auth"
 	"github.com/316878750/freetoken/internal/config"
 	"github.com/316878750/freetoken/internal/gateway"
+	"github.com/316878750/freetoken/internal/health"
 	"github.com/316878750/freetoken/internal/httpx"
 	"github.com/316878750/freetoken/internal/mailer"
 	"github.com/316878750/freetoken/internal/metrics"
@@ -56,6 +59,7 @@ type Server struct {
 	payments        *payments.Service
 	mailer          *mailer.Mailer
 	alerts          *alerts.Service
+	health          *health.Checker
 	dummyHash       string
 	webFS           fs.FS
 }
@@ -64,10 +68,13 @@ type Server struct {
 // monitors can fire into the same feed.
 func (s *Server) Alerts() *alerts.Service { return s.alerts }
 
+// Health returns the upstream API key health checker.
+func (s *Server) Health() *health.Checker { return s.health }
+
 // New creates a console server. webFS may be nil when no web console is built.
 func New(st *store.Store, v *vault.Vault, gw *gateway.Gateway, cfg *config.Config, logger *slog.Logger, webFS fs.FS) *Server {
 	dummy, _ := auth.HashPassword("freetoken-dummy-password-for-timing")
-	return &Server{
+	s := &Server{
 		store:           st,
 		vault:           v,
 		gateway:         gw,
@@ -86,6 +93,39 @@ func New(st *store.Store, v *vault.Vault, gw *gateway.Gateway, cfg *config.Confi
 		dummyHash:       dummy,
 		webFS:           webFS,
 	}
+	s.health = health.New(st, gw, s.alerts, logger, cfg.HealthInterval)
+	// Alert email delivery: fired alerts are emailed through the configured
+	// SMTP relay to every address in FREETOKEN_ALERT_EMAILS.
+	if len(cfg.AlertEmails) > 0 && s.mailer.Enabled() {
+		recipients := append([]string(nil), cfg.AlertEmails...)
+		m := s.mailer
+		s.alerts.SetNotifier(func(a alerts.Alert) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			subject := fmt.Sprintf("[freetoken][%s] %s", a.Severity, a.Rule)
+			var b strings.Builder
+			b.WriteString(a.Message + "\n\n")
+			b.WriteString("Severity: " + a.Severity + "\nRule: " + a.Rule + "\nFired at: " + a.FiredAt.UTC().Format(time.RFC3339) + "\n")
+			if len(a.Labels) > 0 {
+				keys := make([]string, 0, len(a.Labels))
+				for k := range a.Labels {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				b.WriteString("\nLabels:\n")
+				for _, k := range keys {
+					b.WriteString("  " + k + ": " + a.Labels[k] + "\n")
+				}
+			}
+			body := b.String()
+			for _, to := range recipients {
+				if err := m.Send(ctx, mailer.Message{To: to, Subject: subject, Text: body}); err != nil && s.logger != nil {
+					s.logger.Warn("alert email delivery failed", "to", to, "error", err)
+				}
+			}
+		})
+	}
+	return s
 }
 
 // Router builds the console HTTP handler.
@@ -129,16 +169,23 @@ func (s *Server) Router() http.Handler {
 			r.Delete("/tokens/{id}", s.handleDeleteToken)
 
 			r.Get("/usage", s.handleUsage)
+			r.Get("/usage/export", s.handleUsageExport)
 			r.Get("/summary", s.handleSummary)
 			r.Get("/square", s.handleSquare)
 			r.Get("/wallet", s.handleWallet)
+			r.Get("/wallet/export", s.handleWalletExport)
 
 			r.Get("/plans", s.handlePlans)
 			r.Post("/orders", s.handleCreateOrder)
 			r.Get("/orders", s.handleListOrders)
+			r.Get("/orders/export", s.handleOrdersExport)
 			r.Get("/orders/{id}", s.handleGetOrder)
 			r.Post("/orders/{id}/check", s.handleCheckOrder)
 			r.Post("/orders/{id}/cancel", s.handleCancelOrder)
+			r.Post("/orders/{id}/invoice", s.handleCreateInvoice)
+			r.Get("/invoices", s.handleListInvoices)
+			r.Get("/invoices/{id}", s.handleGetInvoice)
+			r.Get("/invoices/{id}/download", s.handleDownloadInvoice)
 
 			s.mountAdminRoutes(r)
 		})
@@ -185,6 +232,7 @@ func (s *Server) sessionAuth(next http.Handler) http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), userKey{}, u)
+		metrics.NoteRequest(ctx, u.ID, "", "", "")
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -401,7 +449,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": u, "limits": plans.For(u.Plan)})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": u, "limits": plans.For(u.Plan), "admin_2fa_required": s.cfg.AdminRequire2FA})
 }
 
 // ---------------------------------------------------------------- catalog

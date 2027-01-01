@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"strings"
 	"testing"
+	"time"
 )
 
 func validEnv() map[string]string {
@@ -191,6 +192,60 @@ func TestLoadUSDPricingDefaults(t *testing.T) {
 		{"FREETOKEN_CRYPTO_USDT_RATE", "abc"},
 		{"FREETOKEN_WECHAT_CNY_RATE", "0"},
 		{"FREETOKEN_WECHAT_CNY_RATE", "-7.2"},
+	} {
+		bad := validEnv()
+		bad[tc.key] = tc.raw
+		if _, err := LoadFrom(lookup(bad)); err == nil {
+			t.Fatalf("%s=%q should be rejected", tc.key, tc.raw)
+		}
+	}
+}
+
+func TestLoadP1P2Options(t *testing.T) {
+	cfg, err := LoadFrom(lookup(validEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Region != "global" || cfg.HealthInterval != 15*time.Minute || cfg.AdminRequire2FA || cfg.MetricsToken != "" {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	if cfg.Crypto.ERC20Enabled() || cfg.Crypto.ERC20APIURL != "https://api.etherscan.io/api" {
+		t.Fatalf("unexpected ERC20 defaults: %+v", cfg.Crypto)
+	}
+
+	env := validEnv()
+	env["FREETOKEN_REGION"] = "cn"
+	env["FREETOKEN_HEALTH_INTERVAL"] = "5m"
+	env["FREETOKEN_ADMIN_REQUIRE_2FA"] = "true"
+	env["FREETOKEN_ALERT_EMAILS"] = "ops@example.com, sre@example.com"
+	env["FREETOKEN_METRICS_TOKEN"] = "super-secret-token"
+	env["FREETOKEN_CRYPTO_ERC20_ADDRESS"] = "0x1111111111111111111111111111111111111111"
+	env["FREETOKEN_CRYPTO_ERC20_API_URL"] = "http://127.0.0.1:9000/api"
+	cfg, err = LoadFrom(lookup(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Region != "cn" || cfg.HealthInterval != 5*time.Minute || !cfg.AdminRequire2FA || cfg.MetricsToken != "super-secret-token" {
+		t.Fatalf("unexpected overrides: %+v", cfg)
+	}
+	if len(cfg.AlertEmails) != 2 || !cfg.Crypto.ERC20Enabled() {
+		t.Fatalf("unexpected emails/crypto: %+v", cfg.Crypto)
+	}
+
+	env["FREETOKEN_HEALTH_INTERVAL"] = "0"
+	cfg, err = LoadFrom(lookup(env))
+	if err != nil || cfg.HealthInterval != 0 {
+		t.Fatalf("health interval 0 should disable: %v %+v", err, cfg)
+	}
+
+	for _, tc := range []struct{ key, raw string }{
+		{"FREETOKEN_HEALTH_INTERVAL", "10s"},
+		{"FREETOKEN_HEALTH_INTERVAL", "48h"},
+		{"FREETOKEN_METRICS_TOKEN", "short"},
+		{"FREETOKEN_ALERT_EMAILS", "not-an-email"},
+		{"FREETOKEN_CRYPTO_ERC20_ADDRESS", "TNotAnEVMAddress"},
+		{"FREETOKEN_CRYPTO_ERC20_API_URL", "ftp://x"},
+		{"FREETOKEN_REGION", "us"},
 	} {
 		bad := validEnv()
 		bad[tc.key] = tc.raw

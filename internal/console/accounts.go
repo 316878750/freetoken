@@ -31,6 +31,7 @@ func (s *Server) handleAuthFeatures(w http.ResponseWriter, _ *http.Request) {
 		"password_reset":     s.cfg.SMTP.Enabled(),
 		"email_verification": s.cfg.SMTP.Enabled(),
 		"totp":               true,
+		"admin_2fa_required": s.cfg.AdminRequire2FA,
 	})
 }
 

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -94,6 +95,8 @@ func (s *Service) Available(provider string) bool {
 		return s.cfg.WeChat.Enabled()
 	case "usdt", "usdc":
 		return s.cfg.Crypto.Enabled()
+	case "usdt_erc20", "usdc_erc20":
+		return s.cfg.Crypto.ERC20Enabled()
 	default:
 		return false
 	}
@@ -102,8 +105,8 @@ func (s *Service) Available(provider string) bool {
 // Plans lists the purchasable plans with their configured prices and the
 // payment methods currently available.
 func (s *Service) Plans() []PlanOffer {
-	methods := make([]string, 0, 3)
-	for _, p := range []string{"wechat", "usdt", "usdc"} {
+	methods := make([]string, 0, 5)
+	for _, p := range []string{"wechat", "usdt", "usdc", "usdt_erc20", "usdc_erc20"} {
 		if s.Available(p) {
 			methods = append(methods, p)
 		}
@@ -171,18 +174,18 @@ func (s *Service) CreateOrder(ctx context.Context, user store.User, plan, provid
 			return nil, nil, fmt.Errorf("render wechat qr: %w", qerr)
 		}
 		intent.QRDataURL = qr
-	case "usdt", "usdc":
+	case "usdt", "usdc", "usdt_erc20", "usdc_erc20":
 		amount, err := s.nextCryptoAmount(ctx, price)
 		if err != nil {
 			return nil, nil, err
 		}
 		order.CryptoAmount = amount
-		order.PayAddress = s.cfg.Crypto.Address
+		order.PayAddress = s.cryptoAddress(provider)
 		order.Currency = cryptoAsset(provider)
 		intent.Address = order.PayAddress
 		intent.CryptoAmount = amount
 		intent.Currency = order.Currency
-		intent.Network = "TRC20"
+		intent.Network = cryptoNetwork(provider)
 		intent.Asset = cryptoAsset(provider)
 	}
 
@@ -214,6 +217,8 @@ func (s *Service) CheckOrder(ctx context.Context, order *store.PaymentOrder) (pa
 		return s.wechatCheck(ctx, order)
 	case "usdt", "usdc":
 		return s.cryptoCheck(ctx, order)
+	case "usdt_erc20", "usdc_erc20":
+		return s.cryptoCheckERC20(ctx, order)
 	default:
 		return false, &Error{Status: http.StatusBadRequest, Code: "provider_unavailable", Message: "unsupported payment method"}
 	}
@@ -233,21 +238,36 @@ func (s *Service) IntentFor(order *store.PaymentOrder) *Intent {
 				intent.QRDataURL = qr
 			}
 		}
-	case "usdt", "usdc":
+	case "usdt", "usdc", "usdt_erc20", "usdc_erc20":
 		intent.Address = order.PayAddress
 		intent.CryptoAmount = order.CryptoAmount
 		intent.Currency = order.Currency
-		intent.Network = "TRC20"
+		intent.Network = cryptoNetwork(order.Provider)
 		intent.Asset = cryptoAsset(order.Provider)
 	}
 	return intent
 }
 
 func cryptoAsset(provider string) string {
-	if provider == "usdc" {
+	if strings.HasPrefix(provider, "usdc") {
 		return "USDC"
 	}
 	return "USDT"
+}
+
+// cryptoNetwork returns the settlement network for a crypto payment provider.
+func cryptoNetwork(provider string) string {
+	if strings.HasSuffix(provider, "_erc20") {
+		return "ERC20"
+	}
+	return "TRC20"
+}
+
+func (s *Service) cryptoAddress(provider string) string {
+	if strings.HasSuffix(provider, "_erc20") {
+		return s.cfg.Crypto.ERC20Address
+	}
+	return s.cfg.Crypto.Address
 }
 
 func qrDataURL(content string) (string, error) {

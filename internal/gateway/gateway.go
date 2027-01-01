@@ -300,12 +300,43 @@ func hasImage(chat upstream.ChatRequest) bool {
 // Errors returned with a *Error type are safe to show to the client. A
 // context.Canceled/DeadlineExceeded error means the client went away.
 func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIToken, raw map[string]json.RawMessage, chat upstream.ChatRequest) (outcome *Outcome, attempts []Attempt, err error) {
+	return g.execute(ctx, user, token, raw, chat, nil)
+}
+
+// ExecuteEmbeddings routes an OpenAI-compatible /embeddings request through
+// the same candidate pool, quota chain, wallet hold and settlement as chat.
+func (g *Gateway) ExecuteEmbeddings(ctx context.Context, user store.User, token store.APIToken, raw map[string]json.RawMessage, emb upstream.EmbeddingsRequest) (outcome *Outcome, attempts []Attempt, err error) {
+	chat := upstream.ChatRequest{Model: emb.Model}
+	return g.execute(ctx, user, token, raw, chat, &emb)
+}
+
+func (g *Gateway) execute(ctx context.Context, user store.User, token store.APIToken, raw map[string]json.RawMessage, chat upstream.ChatRequest, emb *upstream.EmbeddingsRequest) (outcome *Outcome, attempts []Attempt, err error) {
 	started := g.now().UTC()
 	requestID := uuid.New()
+	requestedModel := chat.Model
+	if emb != nil {
+		requestedModel = emb.Model
+	}
 
-	candidates, err := g.Candidates(ctx, user, chat.Model, chat)
+	candidates, err := g.Candidates(ctx, user, requestedModel, chat)
 	if err != nil {
 		return nil, nil, err
+	}
+	if emb != nil {
+		embeddingCandidates := make([]Candidate, 0, len(candidates))
+		for _, cand := range candidates {
+			if cand.Model.Capabilities.Embedding {
+				embeddingCandidates = append(embeddingCandidates, cand)
+			}
+		}
+		if len(embeddingCandidates) == 0 {
+			return nil, nil, &Error{
+				Status:  http.StatusBadRequest,
+				Code:    "no_candidates",
+				Message: fmt.Sprintf("model %q does not declare the embedding capability; enable it on the model row or pick an embedding model", requestedModel),
+			}
+		}
+		candidates = embeddingCandidates
 	}
 
 	limits := plans.For(user.Plan)
@@ -349,9 +380,16 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 		minuteStart := now.Truncate(time.Minute)
 		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 		q := cand.Model.Quota
-		promptEst := EstimatePromptTokens(chat)
+		promptEst := 0
+		if emb != nil {
+			promptEst = EstimateEmbeddingsTokens(emb.Input)
+		} else {
+			promptEst = EstimatePromptTokens(chat)
+		}
 		reserve := promptEst + 512
-		if chat.MaxTokens != nil && *chat.MaxTokens > 0 {
+		if emb != nil {
+			reserve = promptEst + 64
+		} else if chat.MaxTokens != nil && *chat.MaxTokens > 0 {
 			reserve = promptEst + *chat.MaxTokens
 		}
 
@@ -403,7 +441,11 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			// user's wallet before the first upstream call. The hold is reused
 			// for subsequent candidates of the same request.
 			if !walletHeld && !cand.Pricing.Free() {
-				hold := cand.Pricing.HoldMicro(int64(promptEst), maxTokensOf(chat))
+				holdMaxTokens := maxTokensOf(chat)
+				if emb != nil {
+					holdMaxTokens = 0
+				}
+				hold := cand.Pricing.HoldMicro(int64(promptEst), holdMaxTokens)
 				if hold > 0 {
 					okHold, err := g.store.HoldWallet(ctx, requestID, user.ID, hold)
 					if err != nil {
@@ -477,7 +519,12 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 		// Declarative per-model adaptations (temperature whitelist etc.) run
 		// right before the upstream call; the caller sees each rewrite through
 		// Outcome.QuirkNotes instead of finding out from an upstream 400.
-		candRaw, candChat, quirkNotes := applyModelQuirks(raw, chat, cand.Model.Quirks)
+		// Embeddings requests carry no sampling parameters, so quirks are
+		// skipped for them.
+		candRaw, candChat, quirkNotes := raw, chat, []string(nil)
+		if emb == nil {
+			candRaw, candChat, quirkNotes = applyModelQuirks(raw, chat, cand.Model.Quirks)
+		}
 
 		upReq := upstream.Request{
 			Provider: cand.Provider,
@@ -485,12 +532,21 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			APIKey:   apiKey,
 			RawBody:  candRaw,
 			Chat:     candChat,
-			Stream:   candChat.Stream,
+			Stream:   candChat.Stream && emb == nil,
 		}
 
 		var resp *upstream.Response
 		var callErr error
-		if chat.Stream {
+		if emb != nil {
+			embedder, ok := adapter.(upstream.EmbeddingAdapter)
+			if !ok {
+				attempts = append(attempts, attemptOf(cand, "embeddings_unsupported"))
+				continue
+			}
+			callCtx, cancel := context.WithTimeout(ctx, g.upstreamTimeout)
+			resp, callErr = embedder.Embeddings(callCtx, g.egress.Client(), upReq)
+			cancel()
+		} else if chat.Stream {
 			resp, callErr = adapter.Chat(ctx, g.egress.Client(), upReq)
 		} else {
 			callCtx, cancel := context.WithTimeout(ctx, g.upstreamTimeout)
@@ -583,7 +639,7 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 
 	if insufficientBalance {
 		g.fireAlert(alerts.RuleQuotaExhausted, "warning",
-			fmt.Sprintf("wallet balance exhausted for user %d (%s) while requesting model %s", user.ID, user.Email, chat.Model),
+			fmt.Sprintf("wallet balance exhausted for user %d (%s) while requesting model %s", user.ID, user.Email, requestedModel),
 			map[string]string{"kind": "wallet", "user_id": strconv.FormatInt(user.ID, 10)}, 15*time.Minute)
 		return nil, attempts, &Error{
 			Status:   http.StatusPaymentRequired,
@@ -1355,6 +1411,40 @@ func EstimatePromptTokens(chat upstream.ChatRequest) int {
 		return 1
 	}
 	runes := utf8.RuneCount(raw)
+	if runes == 0 {
+		return 1
+	}
+	return runes/4 + 1
+}
+
+// EstimateEmbeddingsTokens returns a coarse token estimate for the input
+// field of an embeddings request (a string or an array of strings/tokens).
+func EstimateEmbeddingsTokens(input json.RawMessage) int {
+	text := ""
+	var s string
+	if err := json.Unmarshal(input, &s); err == nil {
+		text = s
+	} else {
+		var arr []json.RawMessage
+		if err := json.Unmarshal(input, &arr); err == nil {
+			var b strings.Builder
+			for _, item := range arr {
+				var is string
+				if json.Unmarshal(item, &is) == nil {
+					b.WriteString(is)
+					continue
+				}
+				var nums []int
+				if json.Unmarshal(item, &nums) == nil {
+					b.WriteString(strings.Repeat("t", len(nums)*4))
+				}
+			}
+			text = b.String()
+		} else {
+			text = string(input)
+		}
+	}
+	runes := utf8.RuneCountInString(text)
 	if runes == 0 {
 		return 1
 	}

@@ -97,6 +97,63 @@ func (a *OpenAIAdapter) Chat(ctx context.Context, client *http.Client, req Reque
 	}, nil
 }
 
+// Embeddings implements EmbeddingAdapter by forwarding to /embeddings. The
+// request body is forwarded as-is apart from the model ID; the response usage
+// (prompt_tokens / total_tokens) is parsed for billing.
+func (a *OpenAIAdapter) Embeddings(ctx context.Context, client *http.Client, req Request) (*Response, error) {
+	body := make(map[string]any, len(req.RawBody)+1)
+	for k, v := range req.RawBody {
+		var val any
+		if err := json.Unmarshal(v, &val); err != nil {
+			return nil, fmt.Errorf("%w: field %s is not valid JSON", ErrUnsupported, k)
+		}
+		body[k] = val
+	}
+	body["model"] = req.Model.ModelID
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("encode upstream request: %w", err)
+	}
+	endpoint := strings.TrimRight(req.Provider.BaseURL, "/") + "/embeddings"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+req.APIKey)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+	applyQuirkHeaders(httpReq, req.Model.Quirks)
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := readLimited(resp.Body, 4096)
+		_ = resp.Body.Close()
+		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(b))}
+	}
+	defer resp.Body.Close()
+	data, err := readLimited(resp.Body, 32<<20)
+	if err != nil {
+		return nil, err
+	}
+	usage := &Usage{}
+	var parsed struct {
+		Model string        `json:"model"`
+		Usage *UsagePayload `json:"usage"`
+	}
+	if err := json.Unmarshal(data, &parsed); err == nil {
+		applyUsagePayload(usage, parsed.Usage)
+	}
+	return &Response{
+		StatusCode:    resp.StatusCode,
+		ContentType:   "application/json",
+		Body:          io.NopCloser(bytes.NewReader(data)),
+		Usage:         usage,
+		UpstreamModel: parsed.Model,
+	}, nil
+}
+
 // openAIStream passes SSE through unchanged while observing usage and content
 // so the gateway can account for tokens even when a provider omits usage.
 type openAIStream struct {
@@ -199,4 +256,5 @@ func (s *openAIStream) observe(line []byte) {
 func (s *openAIStream) Close() error { return s.rc.Close() }
 
 var _ Adapter = (*OpenAIAdapter)(nil)
+var _ EmbeddingAdapter = (*OpenAIAdapter)(nil)
 var _ = catalog.Model{}
