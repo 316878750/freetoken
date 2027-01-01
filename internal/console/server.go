@@ -25,6 +25,7 @@ import (
 	"github.com/316878750/freetoken/internal/config"
 	"github.com/316878750/freetoken/internal/gateway"
 	"github.com/316878750/freetoken/internal/httpx"
+	"github.com/316878750/freetoken/internal/mailer"
 	"github.com/316878750/freetoken/internal/payments"
 	"github.com/316878750/freetoken/internal/plans"
 	"github.com/316878750/freetoken/internal/ratelimit"
@@ -47,7 +48,11 @@ type Server struct {
 	registerLimiter *ratelimit.Limiter
 	discoverLimiter *ratelimit.Limiter
 	orderLimiter    *ratelimit.Limiter
+	forgotLimiter   *ratelimit.Limiter
+	emailLimiter    *ratelimit.Limiter
+	twofaLimiter    *ratelimit.Limiter
 	payments        *payments.Service
+	mailer          *mailer.Mailer
 	dummyHash       string
 	webFS           fs.FS
 }
@@ -65,7 +70,11 @@ func New(st *store.Store, v *vault.Vault, gw *gateway.Gateway, cfg *config.Confi
 		registerLimiter: ratelimit.New(10, time.Hour),
 		discoverLimiter: ratelimit.New(30, time.Hour),
 		orderLimiter:    ratelimit.New(30, time.Hour),
+		forgotLimiter:   ratelimit.New(10, time.Hour),
+		emailLimiter:    ratelimit.New(5, time.Hour),
+		twofaLimiter:    ratelimit.New(30, 15*time.Minute),
 		payments:        payments.New(st, cfg, logger),
+		mailer:          mailer.New(cfg, logger),
 		dummyHash:       dummy,
 		webFS:           webFS,
 	}
@@ -86,12 +95,22 @@ func (s *Server) Router() http.Handler {
 		r.Use(noStore)
 		r.Post("/auth/register", s.handleRegister)
 		r.Post("/auth/login", s.handleLogin)
+		r.Get("/auth/features", s.handleAuthFeatures)
+		r.Post("/auth/password/forgot", s.handleForgotPassword)
+		r.Post("/auth/password/reset", s.handleResetPassword)
+		r.Post("/auth/email/verify", s.handleVerifyEmail)
+		r.Post("/auth/2fa/verify", s.handle2FAVerify)
 		r.Post("/payments/wechat/notify", s.handleWeChatNotify)
 
 		r.Group(func(r chi.Router) {
 			r.Use(s.sessionAuth)
 			r.Use(s.csrf)
 			r.Post("/auth/logout", s.handleLogout)
+			r.Post("/auth/password/change", s.handleChangePassword)
+			r.Post("/auth/email/verify/send", s.handleSendVerifyEmail)
+			r.Post("/auth/2fa/setup", s.handle2FASetup)
+			r.Post("/auth/2fa/enable", s.handle2FAEnable)
+			r.Post("/auth/2fa/disable", s.handle2FADisable)
 			r.Get("/me", s.handleMe)
 			r.Get("/catalog", s.handleCatalog)
 
@@ -326,6 +345,22 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.loginLimiter.Reset(ip)
+	if u.TOTPEnabled {
+		// Password verified, but a TOTP or recovery code is still required
+		// before a session is issued.
+		challenge, hash := auth.NewToken("", 32)
+		if err := s.store.CreateTwoFAChallenge(r.Context(), hash, u.ID, time.Now().Add(twoFAChallengeTTL)); err != nil {
+			s.logger.Error("create twofa challenge failed", "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"twofa_required": true,
+			"challenge":      challenge,
+			"expires_in":     int(twoFAChallengeTTL.Seconds()),
+		})
+		return
+	}
 	if err := s.startSession(w, r, u, ip); err != nil {
 		s.logger.Error("create session failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")

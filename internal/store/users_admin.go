@@ -16,11 +16,11 @@ type AdminUserView struct {
 	TotalSpentMicro     int64 `json:"total_spent_micro"`
 }
 
-const adminUserColumns = `u.id, u.email, u.password_hash, u.display_name, u.role, u.status, u.region, u.plan, u.plan_expires_at, u.created_at, u.last_login_at`
+const adminUserColumns = `u.id, u.email, u.password_hash, u.display_name, u.role, u.status, u.region, u.plan, u.plan_expires_at, u.email_verified_at, u.totp_enabled, u.totp_secret, u.created_at, u.last_login_at`
 
 func scanAdminUser(row pgx.Row) (AdminUserView, error) {
 	var v AdminUserView
-	err := row.Scan(&v.ID, &v.Email, &v.PasswordHash, &v.DisplayName, &v.Role, &v.Status, &v.Region, &v.Plan, &v.PlanExpiresAt, &v.CreatedAt, &v.LastLoginAt,
+	err := row.Scan(&v.ID, &v.Email, &v.PasswordHash, &v.DisplayName, &v.Role, &v.Status, &v.Region, &v.Plan, &v.PlanExpiresAt, &v.EmailVerifiedAt, &v.TOTPEnabled, &v.TOTPSecret, &v.CreatedAt, &v.LastLoginAt,
 		&v.BalanceMicro, &v.TotalRechargedMicro, &v.TotalSpentMicro)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return AdminUserView{}, ErrNotFound

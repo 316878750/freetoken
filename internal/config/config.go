@@ -54,7 +54,28 @@ type Config struct {
 	WeChat WeChatConfig
 	// Crypto holds the TRC20 USDT/USDC receiving address and pricing.
 	Crypto CryptoConfig
+	// SMTP configures outgoing account emails (email verification, password
+	// reset). Disabled when Host or From is empty.
+	SMTP SMTPConfig
+	// ConsolePublicURL is the browser-facing base URL used to build links in
+	// outgoing emails (e.g. https://console.example.com).
+	ConsolePublicURL string
 }
+
+// SMTPConfig is the outgoing mail relay configuration.
+type SMTPConfig struct {
+	Host string
+	Port int
+	User string
+	Pass string
+	From string
+	// TLS is one of "starttls" (default), "ssl" (implicit TLS, usually port
+	// 465) or "none".
+	TLS string
+}
+
+// Enabled reports whether outgoing email is configured.
+func (s SMTPConfig) Enabled() bool { return s.Host != "" && s.From != "" }
 
 // WeChatConfig is the WeChat Pay v3 Native merchant configuration.
 type WeChatConfig struct {
@@ -314,6 +335,48 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 		if len(cfg.Crypto.Address) < 26 || len(cfg.Crypto.Address) > 64 || !strings.HasPrefix(cfg.Crypto.Address, "T") {
 			return nil, fmt.Errorf("FREETOKEN_CRYPTO_ADDRESS must be a TRON (TRC20) address starting with T, got %q", cfg.Crypto.Address)
 		}
+	}
+
+	cfg.ConsolePublicURL = strings.TrimRight(strings.TrimSpace(getenv("FREETOKEN_CONSOLE_PUBLIC_URL")), "/")
+	if cfg.ConsolePublicURL == "" {
+		cfg.ConsolePublicURL = "http://127.0.0.1:8081"
+	} else {
+		u, err := url.Parse(cfg.ConsolePublicURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("FREETOKEN_CONSOLE_PUBLIC_URL must be an http(s) origin such as https://console.example.com, got %q", cfg.ConsolePublicURL)
+		}
+	}
+
+	cfg.SMTP = SMTPConfig{
+		Host: strings.TrimSpace(getenv("FREETOKEN_SMTP_HOST")),
+		User: strings.TrimSpace(getenv("FREETOKEN_SMTP_USER")),
+		Pass: getenv("FREETOKEN_SMTP_PASS"),
+		From: strings.TrimSpace(getenv("FREETOKEN_SMTP_FROM")),
+		Port: 587,
+		TLS:  strings.ToLower(strings.TrimSpace(getenv("FREETOKEN_SMTP_TLS"))),
+	}
+	if raw := strings.TrimSpace(getenv("FREETOKEN_SMTP_PORT")); raw != "" {
+		p, err := strconv.Atoi(raw)
+		if err != nil || p < 1 || p > 65535 {
+			return nil, fmt.Errorf("FREETOKEN_SMTP_PORT must be a port number between 1 and 65535, got %q", raw)
+		}
+		cfg.SMTP.Port = p
+	}
+	if cfg.SMTP.TLS == "" {
+		cfg.SMTP.TLS = "starttls"
+	}
+	if cfg.SMTP.TLS != "starttls" && cfg.SMTP.TLS != "ssl" && cfg.SMTP.TLS != "none" {
+		return nil, fmt.Errorf("FREETOKEN_SMTP_TLS must be starttls, ssl or none, got %q", cfg.SMTP.TLS)
+	}
+	if cfg.SMTP.From == "" && strings.Contains(cfg.SMTP.User, "@") {
+		cfg.SMTP.From = cfg.SMTP.User
+	}
+	smtpAny := cfg.SMTP.Host != "" || cfg.SMTP.User != "" || cfg.SMTP.Pass != "" || cfg.SMTP.From != ""
+	if smtpAny && !cfg.SMTP.Enabled() {
+		return nil, errors.New("SMTP is partially configured: set FREETOKEN_SMTP_HOST and FREETOKEN_SMTP_FROM (and optionally FREETOKEN_SMTP_PORT, FREETOKEN_SMTP_USER, FREETOKEN_SMTP_PASS, FREETOKEN_SMTP_TLS)")
+	}
+	if cfg.SMTP.Enabled() && !strings.Contains(cfg.SMTP.From, "@") {
+		return nil, fmt.Errorf("FREETOKEN_SMTP_FROM must be an email address, got %q", cfg.SMTP.From)
 	}
 
 	return cfg, nil

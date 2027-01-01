@@ -93,6 +93,8 @@
   .page-head .hint { color: var(--muted); font-size: 13px; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; margin-bottom: 16px; }
   .card h2 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
+  .kv { display: flex; gap: 12px; padding: 6px 0; font-size: 13px; align-items: center; }
+  .kv .k { width: 120px; color: var(--muted); flex: none; }
   .grid { display: grid; gap: 12px; }
   .grid.stats { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
   .stat { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
@@ -171,6 +173,7 @@
     adminUserQuery: "", adminUserStatus: "", adminUserPlan: "",
     selfCheck: null,
     plans: null, orders: [], order: null, orderPolling: false,
+    authFeatures: null, totpSetup: null, recoveryCodes: null, resetToken: null,
     wizard: null };
 
   // ------------------------------------------------------------ helpers
@@ -324,8 +327,26 @@
   }
 
   // ------------------------------------------------------------ auth view
-  function renderAuth(mode) {
+  function authCard(inner) {
     var app = clear(document.getElementById("app"));
+    app.appendChild(el("div", { class: "auth-wrap" },
+      el("div", { class: "auth-card" },
+        el("div", { class: "brand" }, el("span", { class: "dot" }), "freetoken"),
+        el("p", { class: "sub", text: "One OpenAI-compatible endpoint for free and paid models, with automatic fallback across providers." }),
+        inner,
+        el("p", { class: "muted", style: "margin:16px 0 0;font-size:12px" },
+          "AGPL-3.0 · ",
+          el("a", { href: "https://github.com/316878750/freetoken", target: "_blank", rel: "noopener noreferrer", text: "Source code" })
+        )
+      )
+    ));
+  }
+
+  function renderAuth(mode, opts) {
+    opts = opts || {};
+    if (mode === "forgot") return renderForgotPassword();
+    if (mode === "reset") return renderResetPassword();
+    if (mode === "twofa") return renderTwoFALogin(opts.challenge || "");
     var errBox = el("div", { class: "alert error hidden" });
     var email = el("input", { type: "email", autocomplete: "email", placeholder: "you@example.com", required: "required" });
     var password = el("input", { type: "password", autocomplete: mode === "register" ? "new-password" : "current-password", placeholder: "At least 10 characters", required: "required" });
@@ -341,7 +362,11 @@
         try {
           var body = { email: email.value.trim(), password: password.value };
           if (mode === "register" && name.value.trim()) body.display_name = name.value.trim();
-          await api("/api/auth/" + (mode === "register" ? "register" : "login"), { method: "POST", body: body });
+          var res = await api("/api/auth/" + (mode === "register" ? "register" : "login"), { method: "POST", body: body });
+          if (res && res.twofa_required) {
+            renderAuth("twofa", { challenge: res.challenge });
+            return;
+          }
           await boot();
         } catch (err) {
           errBox.textContent = err.message;
@@ -363,18 +388,125 @@
       el("button", { type: "button", class: mode === "register" ? "active" : "", text: "Create account", onclick: function () { renderAuth("register"); } })
     );
 
-    app.appendChild(el("div", { class: "auth-wrap" },
-      el("div", { class: "auth-card" },
-        el("div", { class: "brand" }, el("span", { class: "dot" }), "freetoken"),
-        el("p", { class: "sub", text: "One OpenAI-compatible endpoint for free and paid models, with automatic fallback across providers." }),
-        tabs, form,
-        el("p", { class: "muted", style: "margin:16px 0 0;font-size:12px" },
-          "AGPL-3.0 · ",
-          el("a", { href: "https://github.com/316878750/freetoken", target: "_blank", rel: "noopener noreferrer", text: "Source code" })
-        )
+    authCard(el("div", null,
+      tabs, form,
+      mode === "login" ? el("p", { style: "margin:12px 0 0;font-size:12px;text-align:right" },
+        el("a", { href: "javascript:void(0)", text: "Forgot password?", onclick: function () { renderAuth("forgot"); } })
+      ) : null
+    ));
+    email.focus();
+  }
+
+  function renderTwoFALogin(challenge) {
+    var errBox = el("div", { class: "alert error hidden" });
+    var code = el("input", { type: "text", inputmode: "numeric", autocomplete: "one-time-code", placeholder: "6-digit code or recovery code", required: "required" });
+    var submit = el("button", { class: "btn primary block", type: "submit", text: "Verify" });
+    var form = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        errBox.classList.add("hidden");
+        submit.disabled = true;
+        try {
+          await api("/api/auth/2fa/verify", { method: "POST", body: { challenge: challenge, code: code.value.trim() } });
+          await boot();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove("hidden");
+        } finally {
+          submit.disabled = false;
+        }
+      }
+    },
+      el("p", { class: "sub", text: "Two-factor authentication is enabled for this account. Enter the code from your authenticator app, or one of your recovery codes." }),
+      el("label", { text: "Verification code" }), code,
+      errBox,
+      submit
+    );
+    authCard(el("div", null, form,
+      el("p", { style: "margin:12px 0 0;font-size:12px" },
+        el("a", { href: "javascript:void(0)", text: "← Back to sign in", onclick: function () { renderAuth("login"); } })
+      )
+    ));
+    code.focus();
+  }
+
+  function renderForgotPassword() {
+    var errBox = el("div", { class: "alert error hidden" });
+    var okBox = el("div", { class: "alert ok hidden" });
+    var email = el("input", { type: "email", autocomplete: "email", placeholder: "you@example.com", required: "required" });
+    var submit = el("button", { class: "btn primary block", type: "submit", text: "Send reset link" });
+    var form = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        errBox.classList.add("hidden"); okBox.classList.add("hidden");
+        submit.disabled = true;
+        try {
+          var res = await api("/api/auth/password/forgot", { method: "POST", body: { email: email.value.trim() } });
+          okBox.textContent = (res && res.message) || "If the address belongs to an active account, a reset link has been sent.";
+          okBox.classList.remove("hidden");
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove("hidden");
+        } finally {
+          submit.disabled = false;
+        }
+      }
+    },
+      el("label", { text: "Email" }), email,
+      errBox, okBox,
+      submit
+    );
+    authCard(el("div", null,
+      el("h2", { style: "margin:0 0 8px;font-size:18px", text: "Reset your password" }),
+      form,
+      state.authFeatures && state.authFeatures.smtp_enabled === false ? el("p", { class: "muted", style: "margin:12px 0 0;font-size:12px", text: "Email delivery is not configured on this server, so reset emails cannot be sent. Ask the administrator to configure SMTP." }) : null,
+      el("p", { style: "margin:12px 0 0;font-size:12px" },
+        el("a", { href: "javascript:void(0)", text: "← Back to sign in", onclick: function () { renderAuth("login"); } })
       )
     ));
     email.focus();
+  }
+
+  function renderResetPassword() {
+    var errBox = el("div", { class: "alert error hidden" });
+    var password = el("input", { type: "password", autocomplete: "new-password", placeholder: "At least 10 characters", required: "required" });
+    var confirm = el("input", { type: "password", autocomplete: "new-password", placeholder: "Repeat the new password", required: "required" });
+    var submit = el("button", { class: "btn primary block", type: "submit", text: "Set new password" });
+    var form = el("form", {
+      onsubmit: async function (ev) {
+        ev.preventDefault();
+        errBox.classList.add("hidden");
+        if (password.value !== confirm.value) {
+          errBox.textContent = "Passwords do not match";
+          errBox.classList.remove("hidden");
+          return;
+        }
+        submit.disabled = true;
+        try {
+          await api("/api/auth/password/reset", { method: "POST", body: { token: state.resetToken, password: password.value } });
+          state.resetToken = null;
+          toast("Password updated — sign in with your new password");
+          renderAuth("login");
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove("hidden");
+          submit.disabled = false;
+        }
+      }
+    },
+      el("label", { text: "New password" }), password,
+      el("label", { text: "Confirm password" }), confirm,
+      errBox,
+      submit
+    );
+    authCard(el("div", null,
+      el("h2", { style: "margin:0 0 8px;font-size:18px", text: "Choose a new password" }),
+      form,
+      el("p", { style: "margin:12px 0 0;font-size:12px" },
+        el("a", { href: "javascript:void(0)", text: "← Back to sign in", onclick: function () { state.resetToken = null; renderAuth("login"); } })
+      )
+    ));
+    password.focus();
   }
 
   // ------------------------------------------------------------ shell
@@ -396,6 +528,7 @@
       navButton("keys", "API Keys"),
       navButton("usage", "Usage"),
       navButton("billing", "账单 Billing"),
+      navButton("account", "账户 Account"),
       state.user.role === "admin" ? el("div", { class: "nav-label", text: "Admin" }) : null,
       state.user.role === "admin" ? navButton("admin-channels", "渠道管理 Channels") : null,
       state.user.role === "admin" ? navButton("admin-models", "模型管理 Models") : null,
@@ -428,6 +561,7 @@
     else if (state.section === "keys") renderKeys(main);
     else if (state.section === "usage") renderUsage(main);
     else if (state.section === "billing") renderBilling(main);
+    else if (state.section === "account") renderAccount(main);
     else if (state.section === "admin-channels") renderAdminChannels(main);
     else if (state.section === "admin-models") renderAdminModels(main);
     else if (state.section === "admin-groups") renderAdminGroups(main);
@@ -447,7 +581,8 @@
       api("/api/square"),
       api("/api/wallet"),
       api("/api/plans"),
-      api("/api/orders")
+      api("/api/orders"),
+      api("/api/auth/features")
     ]);
     state.summary = results[0];
     if (results[0] && results[0].user) state.user = results[0].user;
@@ -458,6 +593,7 @@
     state.wallet = results[5];
     state.plans = results[6];
     state.orders = results[7].orders || [];
+    state.authFeatures = results[8];
     if (state.user && state.user.role === "admin") {
       var adminResults = await Promise.all([
         api("/api/admin/providers"),
@@ -2322,8 +2458,165 @@
     ));
   }
 
+  // ------------------------------------------------------------ account
+  function renderAccount(main) {
+    var u = state.user;
+    main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "账户 Account" }), el("span", { class: "hint", text: "Profile, password, email verification and two-factor authentication" })));
+
+    // Profile & email verification
+    var verifyAction = u.email_verified_at
+      ? badge("verified", "ok")
+      : el("div", { class: "row", style: "align-items:center" },
+          badge("not verified", "warn"),
+          state.authFeatures && state.authFeatures.smtp_enabled === false
+            ? el("span", { class: "hint", text: "SMTP is not configured on this server." })
+            : el("button", { class: "btn small", type: "button", text: "Send verification email", onclick: async function (ev) {
+                ev.target.disabled = true;
+                try { await api("/api/auth/email/verify/send", { method: "POST", body: {} }); toast("Verification email sent"); }
+                catch (err) { toast(err.message, true); }
+                finally { ev.target.disabled = false; }
+              } })
+        );
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Profile" }),
+      el("div", { class: "kv" }, el("span", { class: "k", text: "Email" }), el("span", { text: u.email })),
+      el("div", { class: "kv" }, el("span", { class: "k", text: "Email status" }), verifyAction),
+      el("div", { class: "kv" }, el("span", { class: "k", text: "Plan" }), badge(u.plan, "plan")),
+      u.plan_expires_at ? el("div", { class: "kv" }, el("span", { class: "k", text: "Plan expires" }), el("span", { text: fmtTime(u.plan_expires_at) })) : null
+    ));
+
+    // Change password
+    var curPw = el("input", { type: "password", autocomplete: "current-password", placeholder: "Current password" });
+    var newPw = el("input", { type: "password", autocomplete: "new-password", placeholder: "New password (at least 10 characters)" });
+    var confirmPw = el("input", { type: "password", autocomplete: "new-password", placeholder: "Confirm new password" });
+    var pwSubmit = el("button", { class: "btn primary", type: "submit", text: "Change password" });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Change password" }),
+      el("form", {
+        onsubmit: async function (ev) {
+          ev.preventDefault();
+          if (newPw.value !== confirmPw.value) { toast("New passwords do not match", true); return; }
+          pwSubmit.disabled = true;
+          try {
+            await api("/api/auth/password/change", { method: "POST", body: { current_password: curPw.value, new_password: newPw.value } });
+            curPw.value = ""; newPw.value = ""; confirmPw.value = "";
+            toast("Password changed — other sessions were signed out");
+          } catch (err) { toast(err.message, true); }
+          finally { pwSubmit.disabled = false; }
+        }
+      },
+        el("div", { class: "row" },
+          el("div", { class: "field" }, el("label", { text: "Current password" }), curPw),
+          el("div", { class: "field" }, el("label", { text: "New password" }), newPw),
+          el("div", { class: "field" }, el("label", { text: "Confirm new password" }), confirmPw),
+          pwSubmit
+        )
+      )
+    ));
+
+    // Two-factor authentication
+    var twofaBody;
+    if (u.totp_enabled) {
+      var disPw = el("input", { type: "password", autocomplete: "current-password", placeholder: "Current password" });
+      var disBtn = el("button", { class: "btn danger", type: "button", text: "Disable 2FA" });
+      disBtn.addEventListener("click", async function () {
+        disBtn.disabled = true;
+        try {
+          await api("/api/auth/2fa/disable", { method: "POST", body: { current_password: disPw.value } });
+          toast("Two-factor authentication disabled");
+          await refresh(); renderShell();
+        } catch (err) { toast(err.message, true); disBtn.disabled = false; }
+      });
+      twofaBody = el("div", null,
+        el("p", { class: "hint", text: "TOTP two-factor authentication is enabled for this account. A code from your authenticator app is required at every sign-in." }),
+        el("div", { class: "row" },
+          el("div", { class: "field" }, el("label", { text: "Confirm with your password to disable" }), disPw),
+          disBtn
+        )
+      );
+    } else if (state.totpSetup) {
+      var setup = state.totpSetup;
+      var codeIn = el("input", { type: "text", inputmode: "numeric", autocomplete: "one-time-code", placeholder: "6-digit code from your app" });
+      var enableBtn = el("button", { class: "btn primary", type: "button", text: "Enable 2FA" });
+      enableBtn.addEventListener("click", async function () {
+        enableBtn.disabled = true;
+        try {
+          var res = await api("/api/auth/2fa/enable", { method: "POST", body: { code: codeIn.value.trim() } });
+          state.recoveryCodes = res.recovery_codes || [];
+          state.totpSetup = null;
+          toast("Two-factor authentication enabled");
+          await refresh(); renderShell();
+        } catch (err) { toast(err.message, true); enableBtn.disabled = false; }
+      });
+      twofaBody = el("div", null,
+        el("p", { class: "hint", text: "1. Add this secret to your authenticator app (Google Authenticator, 1Password, Authy, …):" }),
+        el("div", { class: "row", style: "align-items:center;margin-bottom:10px" },
+          el("code", { class: "mono", style: "font-size:14px;letter-spacing:1px;word-break:break-all", text: setup.secret }),
+          el("button", { class: "btn small", type: "button", text: "Copy secret", onclick: function () { copyText(setup.secret); } }),
+          el("button", { class: "btn small", type: "button", text: "Copy otpauth link", onclick: function () { copyText(setup.otpauth_url); } })
+        ),
+        el("p", { class: "hint", text: "2. Enter the 6-digit code shown by the app to confirm:" }),
+        el("div", { class: "row" },
+          el("div", { class: "field" }, el("label", { text: "Verification code" }), codeIn),
+          enableBtn,
+          el("button", { class: "btn", type: "button", text: "Cancel", onclick: function () { state.totpSetup = null; renderShell(); } })
+        )
+      );
+    } else {
+      var setupPw = el("input", { type: "password", autocomplete: "current-password", placeholder: "Current password" });
+      var setupBtn = el("button", { class: "btn primary", type: "button", text: "Set up 2FA" });
+      setupBtn.addEventListener("click", async function () {
+        setupBtn.disabled = true;
+        try {
+          var res = await api("/api/auth/2fa/setup", { method: "POST", body: { current_password: setupPw.value } });
+          state.totpSetup = res;
+          renderShell();
+        } catch (err) { toast(err.message, true); setupBtn.disabled = false; }
+      });
+      twofaBody = el("div", null,
+        el("p", { class: "hint", text: "Add a second factor (TOTP, e.g. Google Authenticator) to protect your account. You will get 10 one-time recovery codes." }),
+        el("div", { class: "row" },
+          el("div", { class: "field" }, el("label", { text: "Confirm with your password" }), setupPw),
+          setupBtn
+        )
+      );
+    }
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Two-factor authentication " }),
+      el("div", { style: "margin-bottom:8px" }, u.totp_enabled ? badge("enabled", "ok") : badge("disabled", "")),
+      twofaBody
+    ));
+
+    if (state.recoveryCodes && state.recoveryCodes.length) {
+      var codesText = state.recoveryCodes.join("\n");
+      main.appendChild(el("div", { class: "card" },
+        el("h2", { text: "Recovery codes — save these now" }),
+        el("p", { class: "hint", text: "Each code can be used once to sign in if you lose access to your authenticator app. They will not be shown again." }),
+        el("pre", { class: "mono", style: "white-space:pre-wrap;line-height:1.8;background:var(--bg);padding:12px;border-radius:8px;border:1px solid var(--border)", text: codesText }),
+        el("div", { class: "row", style: "margin-top:10px" },
+          el("button", { class: "btn small primary", type: "button", text: "Copy all codes", onclick: function () { copyText(codesText); } }),
+          el("button", { class: "btn small", type: "button", text: "I have saved them", onclick: function () { state.recoveryCodes = null; renderShell(); } })
+        )
+      ));
+    }
+  }
+
   // ------------------------------------------------------------ boot
   async function boot() {
+    var params = new URLSearchParams(window.location.search);
+    var verifyToken = params.get("verify_email");
+    var resetToken = params.get("reset_token");
+    if (verifyToken) {
+      window.history.replaceState(null, "", window.location.pathname);
+      try { await api("/api/auth/email/verify", { method: "POST", body: { token: verifyToken } }); toast("Email verified"); }
+      catch (err) { toast(err.message, true); }
+    }
+    if (resetToken) {
+      window.history.replaceState(null, "", window.location.pathname);
+      state.resetToken = resetToken;
+      renderAuth("reset");
+      return;
+    }
     // Show the sign-in form right away so the page is never blank while the
     // session check is in flight.
     renderAuth("login");

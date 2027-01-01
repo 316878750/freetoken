@@ -178,6 +178,16 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
   - **用户管理 Users**：按邮箱/昵称、状态、套餐筛选；查看单个用户详情（钱包、流水最近 50 条、近 30 天用量与事件）；修改套餐/状态/角色；钱包充值（`recharge`）或调整（`adjust`，可为负但余额不得低于 0）。内置守卫：不能封禁/降级自己（`self_guard`），至少保留一名 active 管理员（`last_admin`）。
 - 相关管理 API 均位于 `/api/admin/*` 并写审计（`admin.group.*`、`admin.discount.*`、`admin.user.*`）；金额上限 ±¥1,000,000、价格上限 ¥100,000 / 百万 tokens（四个价格字段同限）、`discount_bps` 1..10000。
 
+## 账户安全（密码、邮箱验证与 2FA）
+
+控制台侧栏新增 **账户 Account** 页面，提供以下自助能力（迁移 `0014_accounts`）：
+
+- **修改密码**：`POST /api/auth/password/change`（需会话 + CSRF），校验当前密码与新密码强度（新密码不得与旧密码相同）；修改成功后保留当前会话、吊销该账号的其他所有会话，并写入审计 `auth.password_change`。
+- **忘记密码 / 重置**：`POST /api/auth/password/forgot` 按邮箱发送一次性重置链接（`?reset_token=...`，30 分钟有效，同一用户旧 token 立即失效），无论邮箱是否存在都返回相同的 200 文案以防账号枚举；`POST /api/auth/password/reset` 校验 token 后更新密码并吊销该用户全部会话。需配置 SMTP 才能实际发信，未配置时 forgot 仍返回 200 但仅记录日志、不创建 token；`GET /api/auth/features` 会暴露 `smtp_enabled` 供前端提示。
+- **邮箱验证**：`POST /api/auth/email/verify/send` 发送验证链接（`?verify_email=...`，24 小时有效，每用户每小时最多 5 封），`POST /api/auth/email/verify` 消费 token 并写入 `users.email_verified_at`。前端在 `boot()` 中识别 URL 里的 `verify_email` / `reset_token` 并自动完成验证或打开重置表单。
+- **TOTP 2FA（可选）**：`POST /api/auth/2fa/setup`（校验当前密码，生成 pending secret 与 `otpauth://` 链接）→ `POST /api/auth/2fa/enable`（校验 6 位 TOTP 后启用并一次性返回 10 个恢复码，库里只存 SHA-256）→ `POST /api/auth/2fa/disable`（校验当前密码）。启用后 `POST /api/auth/login` 在密码正确时不直接建会话，而是返回 `{twofa_required:true, challenge, expires_in:300}`；客户端再调用 `POST /api/auth/2fa/verify`（challenge + 6 位 TOTP 或恢复码）完成登录。challenge 5 分钟有效、最多 5 次尝试，恢复码一次性使用。
+- **邮件发送**：`internal/mailer` 直接走 SMTP（`starttls` / `ssl` / `none`），配置 `FREETOKEN_SMTP_HOST`、`FREETOKEN_SMTP_FROM` 即启用；邮件中的链接基于 `FREETOKEN_CONSOLE_PUBLIC_URL` 拼接。
+
 ## 管理后台（管理员）
 
 用 CLI 创建或提升管理员账号（`role=admin`），然后用该账号登录控制台即可看到侧栏 **ADMIN** 分组：
@@ -232,6 +242,11 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 | `FREETOKEN_CRYPTO_USDT_RATE` | `7.2` | 1 USDT/USDC 折合人民币元（用于计算应收金额） |
 | `FREETOKEN_CRYPTO_TRONGRID_URL` | `https://api.trongrid.io` | TronGrid API 基地址（查询 TRC20 转账） |
 | `FREETOKEN_CRYPTO_TRON_API_KEY` | 空 | TronGrid API Key（可选，提高查询限额） |
+| `FREETOKEN_CONSOLE_PUBLIC_URL` | `http://127.0.0.1:8081` | 控制台对外访问地址，用于拼接验证邮件 / 重置密码邮件中的链接（如 `https://console.example.com`） |
+| `FREETOKEN_SMTP_HOST` / `FREETOKEN_SMTP_FROM` | 空 | SMTP 主机与发件人；两者同时配置后启用邮件发送（邮箱验证、忘记密码）。`FROM` 未填且 `USER` 是邮箱时默认取 `USER` |
+| `FREETOKEN_SMTP_PORT` | `587` | SMTP 端口（1–65535；隐式 TLS 常用 465） |
+| `FREETOKEN_SMTP_USER` / `FREETOKEN_SMTP_PASS` | 空 | SMTP 认证用户名与密码；`USER` 为空时不做认证 |
+| `FREETOKEN_SMTP_TLS` | `starttls` | `starttls` / `ssl`（隐式 TLS）/ `none` |
 
 ## 目录结构
 
@@ -262,6 +277,7 @@ docs/                   选型安全审计报告、技术方案 v1（BYOK 架构
 
 - **上游 API Key 加密**：`FREETOKEN_MASTER_KEY`（KEK）只存在环境变量；上游 API Key 由 KEK 派生的平台子密钥（`freetoken/platform-credential/v1`）以 AES-256-GCM 加密入库，AAD 绑定 `upstreamAPIKeyID|providerID`，密文搬移到其他 key/厂商无法解密；接口只返回 `••••` 尾号，明文永不落库。
 - **口令与会话**：argon2id（m=65536, t=1, p=4）+ 弱口令黑名单；未知账号登录也执行一次哈希以均衡耗时；会话 token 只存 SHA-256，Cookie 为 `HttpOnly + Secure + SameSite=Lax`。
+- **账户安全**：修改密码保留当前会话并吊销其他会话，重置密码吊销全部会话；邮箱 token / 2FA challenge / 恢复码只存 SHA-256 或哈希摘要，一次性使用且带有效期；忘记密码响应不区分邮箱是否存在；TOTP 启用/关闭与 2FA 设置均需重新校验当前密码。
 - **CSRF**：控制面所有写操作要求 `X-Requested-With: freetoken`，并校验 `Origin` 与 Host/允许列表一致。
 - **SSRF 防护**：出站仅允许已登记渠道的域名；自定义 `DialContext` 在 DNS 解析后校验 IP，拒绝回环、私网、链路本地、云元数据、CGNAT、NAT64/6to4 映射地址；禁止跟随重定向。
 - **降级边界**：仅在首字节返回前对 429/5xx/超时重试下一个候选；401/403 把上游 API Key 标记 `invalid` 并剔除出轮询；流式响应一旦开始输出不再重试。
@@ -275,7 +291,7 @@ go test ./... -timeout 8m
 ```
 
 - 纯单元测试：`config`、`vault`、`auth`、`upstream`、`egress`
-- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、上游 API Key 加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、上游 API Key 标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）、`TestPlatformServableDecoupled`（付费模型 `is_free=false` 走上游 API Key 池并被钱包结算、停用模型后不可见/404、管理员 PATCH 切换持久化）、`TestPlatformPool`（上游 API Key CRUD/加密/探活/坏 key failover/审计）、`TestModelPublicAlias`（对外模型 ID：同别名多渠道 `/v1/models` 只列一次、按优先级路由与停用/改优先级降级、上游 429 跨渠道降级、`provider/model_id` 直连、别名校验与清除、模型广场仅发布有 `public_id` 的模型且不泄漏渠道/上游 key）、`TestEndToEndPlatformFlow`（完整平台模式链路，含 `cmd/smoke`）。
+- 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、上游 API Key 加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、上游 API Key 标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）、`TestPlatformServableDecoupled`（付费模型 `is_free=false` 走上游 API Key 池并被钱包结算、停用模型后不可见/404、管理员 PATCH 切换持久化）、`TestPlatformPool`（上游 API Key CRUD/加密/探活/坏 key failover/审计）、`TestModelPublicAlias`（对外模型 ID：同别名多渠道 `/v1/models` 只列一次、按优先级路由与停用/改优先级降级、上游 429 跨渠道降级、`provider/model_id` 直连、别名校验与清除、模型广场仅发布有 `public_id` 的模型且不泄漏渠道/上游 key）、`TestAccountSecurityFlow`（邮箱验证、修改密码与其他会话吊销、忘记/重置密码、TOTP 2FA 设置/启用/登录 challenge/恢复码/关闭，内置 mock SMTP 校验真实发信）、`TestEndToEndPlatformFlow`（完整平台模式链路，含 `cmd/smoke`）。
 - 首次运行 e2e 需要下载嵌入式 PostgreSQL 二进制，耗时约 1 分钟。
 
 ## 已知限制与路线图
@@ -284,6 +300,7 @@ go test ./... -timeout 8m
 - 已实现 `openai`、`anthropic`、`gemini` 三种协议适配器；`/v1/embeddings`、`/v1/models` 的完整 OpenAI 兼容字段尚未实现。
 - 对外模型 ID（`public_id` 别名）已支持同别名跨渠道归一化与降级，模型广场与模型管理列表自动同步（无别名的模型以 `provider/model_id` 出现）；更细的别名级定价/别名级配额尚未实现（价格与折扣仍按底层 `provider/model_id` 模型行解析，同一别名下多渠道各自计价）。
 - 在线支付已接入微信支付 Native 与 TRC20 USDT/USDC；ERC20 链上收款与退款/发票流程尚未实现（管理员可通过充值/调整或人工 Mark paid 处理）。
+- 账户体系已支持修改密码、忘记密码重置、邮箱验证（需 SMTP）与可选 TOTP 2FA（含恢复码）；管理员强制 2FA、登录审计异地提醒、恢复码重新生成尚未实现。
 - 管理后台已提供 Web 界面（渠道 / 上游 API Key / 模型 / 模型分组 / 特殊折扣 / 用户管理 / 订单 / 审计）；计费已支持预扣结算与钱包流水，套餐支持在线自助购买（微信支付 Native / TRC20 USDT / USDC）。
 - 中国区（`cn`）未开放，按计划首发只做海外区。
 

@@ -47,8 +47,14 @@ type User struct {
 	// order; nil means no expiry (free plan or admin-granted). Once it has
 	// passed the effective plan falls back to free (see effectivePlan).
 	PlanExpiresAt *time.Time `json:"plan_expires_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	LastLoginAt   *time.Time `json:"last_login_at,omitempty"`
+	// EmailVerifiedAt is nil until the user confirms ownership of the email.
+	EmailVerifiedAt *time.Time `json:"email_verified_at,omitempty"`
+	// TOTPEnabled reports whether TOTP two-factor authentication is active.
+	TOTPEnabled bool `json:"totp_enabled"`
+	// TOTPSecret is the base32 TOTP secret (pending or active); never serialized.
+	TOTPSecret  string     `json:"-"`
+	CreatedAt   time.Time  `json:"created_at"`
+	LastLoginAt *time.Time `json:"last_login_at,omitempty"`
 }
 
 // APIToken is a platform token used against the public /v1 API.
@@ -113,11 +119,11 @@ func IsUniqueViolation(err error) bool { return isUniqueViolation(err) }
 
 // ---------------------------------------------------------------- users
 
-const userColumns = `id, email, password_hash, display_name, role, status, region, plan, plan_expires_at, created_at, last_login_at`
+const userColumns = `id, email, password_hash, display_name, role, status, region, plan, plan_expires_at, email_verified_at, totp_enabled, totp_secret, created_at, last_login_at`
 
 func scanUser(row pgx.Row) (User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.DisplayName, &u.Role, &u.Status, &u.Region, &u.Plan, &u.PlanExpiresAt, &u.CreatedAt, &u.LastLoginAt)
+	err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.DisplayName, &u.Role, &u.Status, &u.Region, &u.Plan, &u.PlanExpiresAt, &u.EmailVerifiedAt, &u.TOTPEnabled, &u.TOTPSecret, &u.CreatedAt, &u.LastLoginAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -181,7 +187,7 @@ func (s *Store) CreateSession(ctx context.Context, tokenHash []byte, userID int6
 
 // GetSessionUser resolves an active session to its user.
 func (s *Store) GetSessionUser(ctx context.Context, tokenHash []byte) (User, error) {
-	return scanUser(s.pool.QueryRow(ctx, `select u.id, u.email, u.password_hash, u.display_name, u.role, u.status, u.region, u.plan, u.plan_expires_at, u.created_at, u.last_login_at
+	return scanUser(s.pool.QueryRow(ctx, `select u.id, u.email, u.password_hash, u.display_name, u.role, u.status, u.region, u.plan, u.plan_expires_at, u.email_verified_at, u.totp_enabled, u.totp_secret, u.created_at, u.last_login_at
 		from sessions s join users u on u.id = s.user_id
 		where s.token_hash = $1 and s.revoked_at is null and s.expires_at > now() and u.status = 'active'`, tokenHash))
 }
@@ -618,11 +624,11 @@ func (s *Store) GetTokenByHash(ctx context.Context, hash []byte) (APIToken, User
 	var t APIToken
 	var u User
 	err := s.pool.QueryRow(ctx, `select t.id, t.user_id, t.name, t.token_prefix, t.token_hash, t.rpm_limit, t.daily_limit, t.expires_at, t.last_used_at, t.revoked_at, t.created_at,
-			u.id, u.email, u.password_hash, u.display_name, u.role, u.status, u.region, u.plan, u.plan_expires_at, u.created_at, u.last_login_at
+			u.id, u.email, u.password_hash, u.display_name, u.role, u.status, u.region, u.plan, u.plan_expires_at, u.email_verified_at, u.totp_enabled, u.totp_secret, u.created_at, u.last_login_at
 		from api_tokens t join users u on u.id = t.user_id
 		where t.token_hash = $1 and t.revoked_at is null and (t.expires_at is null or t.expires_at > now()) and u.status = 'active'`, hash).
 		Scan(&t.ID, &t.UserID, &t.Name, &t.TokenPrefix, &t.TokenHash, &t.RPMLimit, &t.DailyLimit, &t.ExpiresAt, &t.LastUsedAt, &t.RevokedAt, &t.CreatedAt,
-			&u.ID, &u.Email, &u.PasswordHash, &u.DisplayName, &u.Role, &u.Status, &u.Region, &u.Plan, &u.PlanExpiresAt, &u.CreatedAt, &u.LastLoginAt)
+			&u.ID, &u.Email, &u.PasswordHash, &u.DisplayName, &u.Role, &u.Status, &u.Region, &u.Plan, &u.PlanExpiresAt, &u.EmailVerifiedAt, &u.TOTPEnabled, &u.TOTPSecret, &u.CreatedAt, &u.LastLoginAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return APIToken{}, User{}, ErrNotFound
 	}
