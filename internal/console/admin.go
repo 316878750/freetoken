@@ -60,6 +60,7 @@ func (s *Server) mountAdminRoutes(r chi.Router) {
 		r.Patch("/models/{id}", s.handleAdminUpdateModel)
 		r.Delete("/models/{id}", s.handleAdminDeleteModel)
 		r.Post("/models/{id}/probe", s.handleAdminProbeModel)
+		r.Get("/models/{id}/selfcheck", s.handleAdminSelfCheckModel)
 		r.Get("/model-groups", s.handleAdminListModelGroups)
 		r.Post("/model-groups", s.handleAdminCreateModelGroup)
 		r.Patch("/model-groups/{id}", s.handleAdminUpdateModelGroup)
@@ -817,6 +818,29 @@ func (s *Server) handleAdminDeleteModel(w http.ResponseWriter, r *http.Request) 
 	u := userFrom(r.Context())
 	s.audit(r, u.ID, "admin.model.delete", "model", strconv.FormatInt(id, 10), map[string]any{"provider_id": m.ProviderID, "model_id": m.ModelID})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleAdminSelfCheckModel runs the onboarding self-check wizard for one
+// model: static configuration checks + live capability probes + declared vs
+// probed capability consistency, returned as an ordered checklist.
+func (s *Server) handleAdminSelfCheckModel(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil || id <= 0 {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "model id must be a positive integer")
+		return
+	}
+	report, err := s.gateway.SelfCheck(r.Context(), id)
+	if err != nil {
+		var ge *gateway.Error
+		if errors.As(err, &ge) {
+			httpx.WriteError(w, ge.Status, ge.Code, ge.Message)
+			return
+		}
+		s.logger.Error("selfcheck model failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, report)
 }
 
 // handleAdminProbeModel live-tests one model's capabilities against its

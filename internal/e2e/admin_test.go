@@ -333,6 +333,69 @@ func TestAdminCatalog(t *testing.T) {
 		t.Fatalf("probe missing model: expected 404, got %d", status)
 	}
 
+	// --- onboarding self-check ------------------------------------------------
+	// The recreated model has all capabilities applied and a covering key, so
+	// every step of the wizard should pass and ok must be true.
+	status, body = e.do(http.MethodGet, e.console.URL+"/api/admin/models/"+itoa64(recreatedID)+"/selfcheck", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("selfcheck model: %d %s", status, body)
+	}
+	sc := decodeMap(t, body)
+	if sc["ok"] != true {
+		t.Fatalf("selfcheck not ok: %s", body)
+	}
+	itemsByID := map[string]map[string]any{}
+	for _, raw := range sc["items"].([]any) {
+		it := raw.(map[string]any)
+		itemsByID[it["id"].(string)] = it
+	}
+	for _, want := range []string{"model_enabled", "channel", "egress", "key_scope", "probe_chat", "probe_tools", "probe_vision", "pricing"} {
+		it, ok := itemsByID[want]
+		if !ok {
+			t.Fatalf("selfcheck missing item %q: %s", want, body)
+		}
+		if it["status"] != "ok" {
+			t.Fatalf("selfcheck item %q not ok: %v", want, it)
+		}
+	}
+
+	// A model that declares tools disabled while the upstream supports them
+	// gets a capability mismatch warning but still passes the self-check.
+	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/models", map[string]any{
+		"provider_id": "mockrelay", "model_id": "mock-warn", "display_name": "Mock Warn",
+		"capabilities": map[string]any{"chat": true}, "is_free": true,
+	}, csrfHeader)
+	if status != http.StatusCreated {
+		t.Fatalf("create warn model: %d %s", status, body)
+	}
+	warnID := int64(decodeMap(t, body)["model"].(map[string]any)["id"].(float64))
+	status, body = e.do(http.MethodGet, e.console.URL+"/api/admin/models/"+itoa64(warnID)+"/selfcheck", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("selfcheck warn model: %d %s", status, body)
+	}
+	if decodeMap(t, body)["ok"] != true {
+		t.Fatalf("selfcheck warn model should still be ok: %s", body)
+	}
+	foundWarn := false
+	for _, raw := range decodeMap(t, body)["items"].([]any) {
+		it := raw.(map[string]any)
+		if it["id"] == "cap_tools" {
+			if it["status"] != "warn" {
+				t.Fatalf("cap_tools should warn: %v", it)
+			}
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("selfcheck did not report cap_tools mismatch: %s", body)
+	}
+
+	// Self-check a missing model -> 404.
+	status, _ = e.do(http.MethodGet, e.console.URL+"/api/admin/models/999999/selfcheck", nil, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("selfcheck missing model: expected 404, got %d", status)
+	}
+
 	// --- audit log ----------------------------------------------------------
 	status, body = e.do(http.MethodGet, e.console.URL+"/api/admin/audit?limit=50", nil, nil)
 	if status != http.StatusOK {

@@ -169,6 +169,7 @@
     adminKeys: { providerId: null, keys: [] },
     adminModelFilter: "", adminModelQuery: "", adminModelGroup: "",
     adminUserQuery: "", adminUserStatus: "", adminUserPlan: "",
+    selfCheck: null,
     wizard: null };
 
   // ------------------------------------------------------------ helpers
@@ -1511,6 +1512,36 @@
     );
     main.appendChild(el("div", { class: "card" }, el("h2", { text: editing ? "Edit model · " + editing.provider_id + "/" + editing.model_id : "Add model" }), form));
 
+    // Self-check result (from the 自检 button): an ordered onboarding checklist.
+    if (state.selfCheck) {
+      var sc = state.selfCheck;
+      var scKind = function (s) { return s === "ok" ? "ok" : (s === "fail" ? "bad" : "warn"); };
+      var scMark = function (s) { return s === "ok" ? "✓" : (s === "fail" ? "✗" : "!"); };
+      var scRows = (sc.items || []).map(function (it) {
+        return el("tr", null,
+          el("td", { style: "width:44px" }, badge(scMark(it.status), scKind(it.status))),
+          el("td", { style: "min-width:150px", text: it.title }),
+          el("td", null,
+            el("div", { style: "font-size:12px", text: it.detail || "" }),
+            it.hint ? el("div", { class: "muted", style: "font-size:11px;margin-top:2px", text: "Hint: " + it.hint }) : null,
+            it.latency_ms ? el("div", { class: "muted", style: "font-size:11px;margin-top:2px", text: "latency " + it.latency_ms + " ms" }) : null)
+        );
+      });
+      main.appendChild(el("div", { class: "card", style: "border-color:" + (sc.ok ? "rgba(45,212,167,.5)" : "rgba(239,68,68,.5)") },
+        el("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px" },
+          el("h2", { style: "margin:0", text: "接入自检 · " + sc.provider_id + "/" + sc.upstream_model + " (call id: " + sc.call_id + ")" }),
+          el("div", { style: "display:flex;align-items:center;gap:8px" },
+            badge(sc.ok ? "ready" : "needs attention", sc.ok ? "ok" : "bad"),
+            el("button", { class: "btn small", type: "button", text: "Close", onclick: function () { state.selfCheck = null; renderShell(); } })
+          )
+        ),
+        el("div", { class: "table-wrap" }, el("table", null,
+          el("thead", null, el("tr", null, el("th", null), el("th", { text: "Check" }), el("th", { text: "Result" }))),
+          el("tbody", null, scRows)
+        ))
+      ));
+    }
+
     var filterProv = el("select", null, el("option", { value: "", text: "All providers" }), providerOptions(state.adminModelFilter || "", true));
     filterProv.addEventListener("change", function () { state.adminModelFilter = filterProv.value; renderShell(); });
     var filterGroup = el("select", null, el("option", { value: "", text: "All groups" }), el("option", { value: "none", text: "Ungrouped only" }), state.admin.groups.map(function (g) {
@@ -1581,6 +1612,19 @@
           } catch (err) { toast(err.message, true); probeBtn.disabled = false; probeBtn.textContent = "Probe"; }
         }
       });
+      var checkBtn = el("button", {
+        class: "btn small", text: "自检", title: "Run the onboarding self-check: channel, key scope, chat/tools/vision probes, capabilities and pricing",
+        onclick: async function () {
+          checkBtn.disabled = true; checkBtn.textContent = "…";
+          try {
+            var rep = await api("/api/admin/models/" + m.id + "/selfcheck", { method: "GET" });
+            state.selfCheck = rep;
+            state.adminEdit.model = null;
+            await refresh();
+            renderShell();
+          } catch (err) { toast(err.message, true); checkBtn.disabled = false; checkBtn.textContent = "自检"; }
+        }
+      });
       var bps = m.discount_bps || 10000;
       var pIn = m.price_input_micro || 0, pOut = m.price_output_micro || 0;
       var pCR = m.price_cache_read_micro || 0, pCW = m.price_cache_write_micro || 0;
@@ -1612,7 +1656,7 @@
         el("td", { class: "mono", text: String(m.priority) }),
         el("td", { class: "muted", style: "font-size:11px", text: quotaText(m.quota) }),
         el("td", null, m.enabled ? badge("enabled", "ok") : badge("disabled", "warn")),
-        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, editBtn, probeBtn, toggleBtn, deleteBtn))
+        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, checkBtn, editBtn, probeBtn, toggleBtn, deleteBtn))
       );
     });
     main.appendChild(el("div", { class: "card" },
