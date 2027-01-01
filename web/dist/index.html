@@ -101,6 +101,14 @@
   .stat .k { color: var(--muted); font-size: 12px; }
   .stat .v { font-size: 22px; font-weight: 650; margin-top: 4px; font-variant-numeric: tabular-nums; }
   .stat .s { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .chart { display: flex; align-items: flex-end; gap: 6px; height: 170px; padding: 6px 4px 0; border-bottom: 1px solid var(--border); overflow-x: auto; }
+  .chart-col { flex: 1 0 22px; min-width: 22px; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; }
+  .chart-bars { display: flex; align-items: flex-end; gap: 2px; height: 130px; }
+  .chart-bar { width: 9px; border-radius: 2px 2px 0 0; min-height: 1px; }
+  .chart-bar.ok { background: var(--accent); }
+  .chart-bar.err { background: var(--danger); }
+  .chart-day { font-size: 10px; color: var(--muted); margin-top: 4px; white-space: nowrap; }
+  .share-bar { height: 6px; border-radius: 3px; background: var(--danger); min-width: 2px; }
 
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
   .row .field { flex: 1 1 160px; min-width: 140px; }
@@ -165,7 +173,9 @@
 
   var state = { user: null, summary: null, catalog: null, tokens: [], usage: null, section: "overview", newToken: null,
     square: null, wallet: null, squareGroup: "", squareQuery: "",
-    admin: { providers: [], models: [], audit: [], stats: null, groups: [], discounts: [], users: [] },
+    admin: { providers: [], models: [], audit: [], stats: null, groups: [], discounts: [], users: [], usage: null },
+    adminUsage: { days: 7, userId: "", model: "", provider: "", status: "", errorCode: "", requestId: "", limit: 50, offset: 0 },
+    adminUsageLoading: false, adminUsageError: null,
     adminEdit: { provider: null, model: null, group: null }, adminUserDetail: null,
     discover: null,
     adminKeys: { providerId: null, keys: [] },
@@ -530,6 +540,7 @@
       navButton("billing", "账单 Billing"),
       navButton("account", "账户 Account"),
       state.user.role === "admin" ? el("div", { class: "nav-label", text: "Admin" }) : null,
+      state.user.role === "admin" ? navButton("admin-usage", "用量日志 Usage") : null,
       state.user.role === "admin" ? navButton("admin-channels", "渠道管理 Channels") : null,
       state.user.role === "admin" ? navButton("admin-models", "模型管理 Models") : null,
       state.user.role === "admin" ? navButton("admin-groups", "模型分组 Groups") : null,
@@ -562,6 +573,7 @@
     else if (state.section === "usage") renderUsage(main);
     else if (state.section === "billing") renderBilling(main);
     else if (state.section === "account") renderAccount(main);
+    else if (state.section === "admin-usage") renderAdminUsage(main);
     else if (state.section === "admin-channels") renderAdminChannels(main);
     else if (state.section === "admin-models") renderAdminModels(main);
     else if (state.section === "admin-groups") renderAdminGroups(main);
@@ -2428,6 +2440,232 @@
         el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "User" }), el("th", { text: "Plan" }), el("th", { text: "Method" }), el("th", { text: "Amount" }), el("th", { text: "Status" }), el("th", { text: "Reference" }), el("th", { text: "" }))),
         el("tbody", null, rows)
       )) : el("div", { class: "empty", text: "No orders yet." })
+    ));
+  }
+
+  // ------------------------------------------------------------ admin: usage & logs
+  function usageStatusBadge(status) {
+    var kind = status === "ok" ? "ok" : (status === "rate_limited" ? "warn" : "bad");
+    return badge(status || "unknown", kind);
+  }
+
+  function usageQueryString() {
+    var f = state.adminUsage;
+    var p = new URLSearchParams();
+    p.set("days", String(f.days));
+    if (f.userId) p.set("user_id", f.userId);
+    if (f.model) p.set("model", f.model);
+    if (f.provider) p.set("provider", f.provider);
+    if (f.status) p.set("status", f.status);
+    if (f.errorCode) p.set("error_code", f.errorCode);
+    if (f.requestId) p.set("request_id", f.requestId);
+    p.set("limit", String(f.limit));
+    p.set("offset", String(f.offset));
+    return p.toString();
+  }
+
+  async function loadAdminUsage() {
+    state.adminUsageLoading = true;
+    state.adminUsageError = null;
+    try {
+      state.admin.usage = await api("/api/admin/usage?" + usageQueryString());
+    } catch (err) {
+      state.adminUsageError = err.message;
+    }
+    state.adminUsageLoading = false;
+    renderShell();
+  }
+
+  function usageSelect(labelText, value, options) {
+    var sel = el("select");
+    options.forEach(function (o) { sel.appendChild(el("option", { value: o.value, text: o.label })); });
+    sel.value = value;
+    return { wrap: el("div", { class: "field" }, el("label", { text: labelText }), sel), input: sel };
+  }
+
+  function usageBucketTable(title, buckets, keyLabel, isUser) {
+    var rows = (buckets || []).map(function (b) {
+      return el("tr", null,
+        el("td", { class: "mono", text: isUser ? (b.email || ("#" + b.user_id)) : b.key }),
+        el("td", { text: Number(b.requests).toLocaleString() }),
+        el("td", { class: b.errors ? "inline-bad" : "muted", text: Number(b.errors).toLocaleString() }),
+        el("td", { text: Number(b.input_tokens).toLocaleString() }),
+        el("td", { text: Number(b.output_tokens).toLocaleString() }),
+        el("td", { class: "mono", text: fmtYuan(b.cost_micro) }),
+        el("td", { class: "muted", text: Math.round(b.avg_latency_ms || 0) + " ms" })
+      );
+    });
+    return el("div", { class: "card" },
+      el("h2", { text: title + " (" + rows.length + ")" }),
+      rows.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: keyLabel }), el("th", { text: "Requests" }), el("th", { text: "Errors" }), el("th", { text: "Input tok" }), el("th", { text: "Output tok" }), el("th", { text: "Cost" }), el("th", { text: "Avg latency" }))),
+        el("tbody", null, rows)
+      )) : el("div", { class: "empty", text: "No usage in this window." })
+    );
+  }
+
+  function renderAdminUsage(main) {
+    main.appendChild(el("div", { class: "page-head" },
+      el("h1", { text: "用量与请求日志 Usage & logs" }),
+      el("span", { class: "hint", text: "Global request log with aggregates by user, model, channel and failure reason" })
+    ));
+    var u = state.admin.usage;
+    if (!u) {
+      if (state.adminUsageError) {
+        main.appendChild(el("div", { class: "card" },
+          el("div", { class: "alert error", text: "Could not load usage: " + state.adminUsageError }),
+          el("button", { class: "btn", style: "margin-top:12px", type: "button", text: "Retry", onclick: function () { loadAdminUsage(); } })
+        ));
+      } else {
+        main.appendChild(el("div", { class: "card" }, el("div", { class: "empty", text: "Loading usage…" })));
+        if (!state.adminUsageLoading) loadAdminUsage();
+      }
+      return;
+    }
+
+    var f = state.adminUsage;
+    var allUsers = state.admin.users || [];
+    var userOpts = [{ value: "", label: "All users" }].concat(allUsers.map(function (x) { return { value: String(x.id), label: x.email || ("#" + x.id) }; }));
+    if (f.userId && !allUsers.some(function (x) { return String(x.id) === String(f.userId); })) {
+      userOpts.push({ value: String(f.userId), label: "User #" + f.userId });
+    }
+    var dayOpts = [{ value: "1", label: "Last 24 hours" }, { value: "7", label: "Last 7 days" }, { value: "14", label: "Last 14 days" }, { value: "30", label: "Last 30 days" }, { value: "90", label: "Last 90 days" }];
+    var modelOpts = [{ value: "", label: "All models" }].concat((u.models || []).map(function (m) { return { value: m, label: m }; }));
+    if (f.model && (u.models || []).indexOf(f.model) < 0) modelOpts.push({ value: f.model, label: f.model });
+    var providerOpts = [{ value: "", label: "All channels" }].concat((u.providers || []).map(function (p) { return { value: p, label: p }; }));
+    if (f.provider && (u.providers || []).indexOf(f.provider) < 0) providerOpts.push({ value: f.provider, label: f.provider });
+    var statusOpts = [{ value: "", label: "All statuses" }, { value: "ok", label: "ok" }, { value: "error", label: "error (any failure)" }];
+    (u.statuses || []).forEach(function (s) {
+      if (s !== "ok" && s !== "error") statusOpts.push({ value: s, label: s });
+    });
+    if (f.status && f.status !== "ok" && f.status !== "error" && (u.statuses || []).indexOf(f.status) < 0) statusOpts.push({ value: f.status, label: f.status });
+    var errOpts = [{ value: "", label: "All error codes" }].concat((u.error_codes || []).map(function (c) { return { value: c, label: c }; }));
+    if (f.errorCode && (u.error_codes || []).indexOf(f.errorCode) < 0) errOpts.push({ value: f.errorCode, label: f.errorCode });
+
+    var selDays = usageSelect("Window", String(f.days), dayOpts);
+    var selUser = usageSelect("User", f.userId, userOpts);
+    var selModel = usageSelect("Model", f.model, modelOpts);
+    var selProvider = usageSelect("Channel", f.provider, providerOpts);
+    var selStatus = usageSelect("Status", f.status, statusOpts);
+    var selError = usageSelect("Error code", f.errorCode, errOpts);
+    var reqIn = el("input", { type: "text", placeholder: "Exact request id", value: f.requestId || "" });
+
+    main.appendChild(el("div", { class: "card" },
+      el("div", { class: "row" },
+        selDays.wrap, selUser.wrap, selModel.wrap, selProvider.wrap, selStatus.wrap, selError.wrap,
+        el("div", { class: "field" }, el("label", { text: "Request ID" }), reqIn),
+        el("button", { class: "btn primary", type: "button", text: "Apply filters", onclick: function () {
+          f.days = Number(selDays.input.value) || 7;
+          f.userId = selUser.input.value;
+          f.model = selModel.input.value;
+          f.provider = selProvider.input.value;
+          f.status = selStatus.input.value;
+          f.errorCode = selError.input.value;
+          f.requestId = reqIn.value.trim();
+          f.offset = 0;
+          loadAdminUsage();
+        } }),
+        el("button", { class: "btn", type: "button", text: "Reset", onclick: function () {
+          state.adminUsage = { days: 7, userId: "", model: "", provider: "", status: "", errorCode: "", requestId: "", limit: 50, offset: 0 };
+          loadAdminUsage();
+        } })
+      )
+    ));
+
+    var sm = u.summary || { requests: 0, ok: 0, errors: 0, input_tokens: 0, output_tokens: 0, cost_micro: 0, avg_latency_ms: 0 };
+    var okRate = sm.requests ? ((sm.ok * 100) / sm.requests).toFixed(1) + "%" : "—";
+    var errRate = sm.requests ? ((sm.errors * 100) / sm.requests).toFixed(1) + "%" : "—";
+    main.appendChild(el("div", { class: "grid stats" },
+      stat("Requests", Number(sm.requests).toLocaleString(), "Last " + u.days + " day(s) · " + (u.total || 0) + " matching log rows"),
+      stat("Success rate", okRate, Number(sm.ok).toLocaleString() + " ok"),
+      stat("Errors", Number(sm.errors).toLocaleString(), errRate + " of requests"),
+      stat("Tokens", (Number(sm.input_tokens) + Number(sm.output_tokens)).toLocaleString(), Number(sm.input_tokens).toLocaleString() + " in · " + Number(sm.output_tokens).toLocaleString() + " out"),
+      stat("Cost", fmtYuan(sm.cost_micro), "Settled usage cost"),
+      stat("Avg latency", Math.round(sm.avg_latency_ms || 0) + " ms", "Across all recorded attempts")
+    ));
+
+    // Daily chart: green bars = ok requests, red bars = failed requests.
+    var series = u.series || [];
+    var maxReq = 1;
+    series.forEach(function (d) { if (d.requests > maxReq) maxReq = d.requests; });
+    var chart = el("div", { class: "chart" });
+    series.forEach(function (d) {
+      var okH = Math.round((d.ok / maxReq) * 130);
+      var errH = Math.round((d.errors / maxReq) * 130);
+      chart.appendChild(el("div", {
+        class: "chart-col",
+        title: d.day + " · requests " + d.requests + " · ok " + d.ok + " · errors " + d.errors + " · tokens " + (d.input_tokens + d.output_tokens) + " · " + fmtYuan(d.cost_micro)
+      },
+        el("div", { class: "chart-bars" },
+          el("div", { class: "chart-bar ok", style: "height:" + Math.max(d.ok ? 2 : 0, okH) + "px" }),
+          el("div", { class: "chart-bar err", style: "height:" + Math.max(d.errors ? 2 : 0, errH) + "px" })
+        ),
+        el("div", { class: "chart-day", text: d.day.slice(5) })
+      ));
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Daily requests (UTC) — green: ok, red: errors" }),
+      series.length ? chart : el("div", { class: "empty", text: "No usage in this window." })
+    ));
+
+    // Failure reason distribution
+    var reasons = u.error_reasons || [];
+    var maxReason = 1;
+    reasons.forEach(function (r) { if (r.count > maxReason) maxReason = r.count; });
+    var reasonRows = reasons.map(function (r) {
+      var pct = Math.round((r.count / maxReason) * 100);
+      return el("tr", null,
+        el("td", null, usageStatusBadge(r.status)),
+        el("td", { class: "mono", text: r.error_code || "—" }),
+        el("td", { text: Number(r.count).toLocaleString() }),
+        el("td", { style: "width:45%" }, el("div", { style: "display:flex;align-items:center;gap:8px" },
+          el("div", { class: "share-bar", style: "width:" + pct + "%" }),
+          el("span", { class: "muted", style: "font-size:11px", text: sm.errors ? ((r.count * 100) / sm.errors).toFixed(1) + "%" : "" })
+        ))
+      );
+    });
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Failure reasons (" + reasons.length + ")" }),
+      reasons.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Status" }), el("th", { text: "Error code" }), el("th", { text: "Count" }), el("th", { text: "Share of failures" }))),
+        el("tbody", null, reasonRows)
+      )) : el("div", { class: "empty", text: "No failures match the current filters." })
+    ));
+
+    main.appendChild(usageBucketTable("By model", u.by_model, "Model", false));
+    main.appendChild(usageBucketTable("By channel", u.by_provider, "Channel", false));
+    main.appendChild(usageBucketTable("By user", u.by_user, "User", true));
+
+    // Request log with pagination
+    var events = u.events || [];
+    var total = u.total || 0;
+    var eventRows = events.map(function (e) {
+      return el("tr", null,
+        el("td", { class: "muted", style: "white-space:nowrap", text: fmtTime(e.created_at) }),
+        el("td", { text: e.user_email || ("#" + e.user_id) }),
+        el("td", { class: "mono", text: e.provider_id }),
+        el("td", { class: "mono", text: e.model_id }),
+        el("td", null, usageStatusBadge(e.status)),
+        el("td", { class: "mono", text: e.error_code || "—" }),
+        el("td", { class: "mono", text: Number(e.input_tokens).toLocaleString() + " / " + Number(e.output_tokens).toLocaleString() }),
+        el("td", { class: "muted", text: e.latency_ms + " ms" }),
+        el("td", { class: "mono", text: fmtYuan(e.cost_micro) }),
+        el("td", { class: "mono", style: "font-size:11px;cursor:pointer", title: "Click to copy " + e.request_id, text: String(e.request_id).slice(0, 8) + "…", onclick: function () { copyText(e.request_id); } })
+      );
+    });
+    var start = total ? f.offset + 1 : 0;
+    var end = Math.min(f.offset + events.length, total);
+    main.appendChild(el("div", { class: "card" },
+      el("h2", { text: "Request log (" + start + "–" + end + " of " + total + ")" }),
+      events.length ? el("div", { class: "table-wrap" }, el("table", null,
+        el("thead", null, el("tr", null, el("th", { text: "Time" }), el("th", { text: "User" }), el("th", { text: "Channel" }), el("th", { text: "Model" }), el("th", { text: "Status" }), el("th", { text: "Error code" }), el("th", { text: "Tokens in / out" }), el("th", { text: "Latency" }), el("th", { text: "Cost" }), el("th", { text: "Request ID" }))),
+        el("tbody", null, eventRows)
+      )) : el("div", { class: "empty", text: "No requests match the current filters." }),
+      el("div", { class: "row", style: "margin-top:12px;align-items:center" },
+        el("button", { class: "btn small", type: "button", text: "← Prev", disabled: f.offset <= 0, onclick: function () { f.offset = Math.max(0, f.offset - f.limit); loadAdminUsage(); } }),
+        el("span", { class: "muted", style: "font-size:12px", text: "Showing " + start + "–" + end + " of " + total + " · page size " + f.limit }),
+        el("button", { class: "btn small", type: "button", text: "Next →", disabled: f.offset + f.limit >= total, onclick: function () { f.offset += f.limit; loadAdminUsage(); } })
+      )
     ));
   }
 
