@@ -42,6 +42,7 @@ const (
 	cerebrasKey   = "cerebras-good-key-123456"
 	openrouterKey = "openrouter-good-key-123456"
 	customKey     = "custom-good-key-123456"
+	anthropicKey  = "sk-ant-mock-key-123456"
 )
 
 type env struct {
@@ -117,6 +118,45 @@ func mockUpstream(t *testing.T) *httptest.Server {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		model, _ := body["model"].(string)
 		stream, _ := body["stream"].(bool)
+
+		// Native Anthropic Messages API mock (protocol "anthropic").
+		if strings.HasPrefix(r.URL.Path, "/anthropic/") {
+			if r.Header.Get("x-api-key") != anthropicKey {
+				http.Error(w, `{"error":{"type":"authentication_error","message":"invalid x-api-key"}}`, http.StatusUnauthorized)
+				return
+			}
+			if r.URL.Path != "/anthropic/v1/messages" {
+				http.NotFound(w, r)
+				return
+			}
+			if !stream {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": "msg_mock", "type": "message", "role": "assistant", "model": model,
+					"content":     []any{map[string]any{"type": "text", "text": "Hello from anthropic"}},
+					"stop_reason": "end_turn",
+					"usage":       map[string]any{"input_tokens": 11, "output_tokens": 4, "cache_read_input_tokens": 6},
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			events := []string{
+				`{"type":"message_start","message":{"id":"msg_mock","type":"message","role":"assistant","model":"` + model + `","content":[],"usage":{"input_tokens":11,"output_tokens":0,"cache_read_input_tokens":6}}}`,
+				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello from anthropic"}}`,
+				`{"type":"content_block_stop","index":0}`,
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`,
+				`{"type":"message_stop"}`,
+			}
+			for _, ev := range events {
+				_, _ = io.WriteString(w, "data: "+ev+"\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			return
+		}
 
 		provider := ""
 		expectedAuth := ""

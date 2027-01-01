@@ -20,7 +20,7 @@
                                       ├─ 候选：上游 API Key 池（有可用上游 API Key 的渠道 + 启用模型：0 价免费 / 付费钱包计费）
                                       ├─ 解密上游 API Key（KEK → 平台子密钥 → AES-256-GCM）
                                       ├─ 出站防护（域名 allowlist、DNS 校验、禁重定向）
-                                      └─ 适配器（openai / gemini）→ 首字节前 429/5xx 冷却换候选
+                                      └─ 适配器（openai / anthropic / gemini）→ 首字节前 429/5xx 冷却换候选
                                       
  浏览器 ── cookie ──▶ 127.0.0.1:8081  /api/* + 内嵌控制台
                          注册登录 · API Keys · 模型广场 · 钱包/账单 · 用量
@@ -161,7 +161,7 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 - **平台资格**：一个模型可被平台路由/售卖的条件 = 模型启用 + 所属渠道启用 + 渠道至少有一个可用上游 API Key（未吊销、启用、状态不是 `invalid`/`disabled`）+ 用户套餐允许平台调用（`PlatformAllowed()`）。`is_free` 仅作为“免费层/展示”语义用于模型广场标记；是否收费只看四个价格是否全为 0（`Pricing.Free()`）。管理员停用模型或渠道、或吊销最后一个上游 API Key 后，该模型从 `/v1/models`、`/api/square` 消失，调用返回 404 / 400 `no_candidates`。
 
 - **定价与折扣**：模型有四个原价字段：`price_input_micro` / `price_output_micro` / `price_cache_read_micro` / `price_cache_write_micro`（单位：微元 / 百万 tokens，1 元 = 1,000,000 微元；全为 0 表示不计费）。缓存价 `0` 表示“不单独设缓存价”，缓存 token 回退按输入价计费。折扣统一用倍率 `discount_bps`（1..10000，10000 = 1.0000 原价，8000 = 0.80）。解析优先级（命中即停，不叠乘）：**特殊折扣（用户 × 模型，未过期）> 分组折扣（分组启用）> 模型折扣 > 10000 原价**。实际费用 `cost = ceil((uncached×pin + cacheRead×pcacheRead + cacheWrite×pcacheWrite + out×pout) × bps / 10^10)` 微元，其中 `uncached = in − cacheRead − cacheWrite`（缓存 token 是输入 token 的子集，折扣作用于整个小计）。
-- **缓存 token 计量**：适配器把各协议的 prompt-cache 字段归一到 `upstream.Usage.CacheReadTokens` / `CacheWriteTokens`：OpenAI 兼容协议读 `usage.prompt_tokens_details.cached_tokens`（流式与一次性响应都解析；兼容 `prompt_cache_hit_tokens`），Gemini 读 `usageMetadata.cachedContentTokenCount` 并在转发的 OpenAI 形状 `usage` 里补回 `prompt_tokens_details.cached_tokens`；Anthropic 的 `cache_read_input_tokens` / `cache_creation_input_tokens` 待接入该协议适配器时沿用同一对字段。`usage_events` 记录 `cache_read_tokens` / `cache_write_tokens` 及价格快照 `cache_read_price_micro` / `cache_write_price_micro`。
+- **缓存 token 计量**：适配器把各协议的 prompt-cache 字段归一到 `upstream.Usage.CacheReadTokens` / `CacheWriteTokens`：OpenAI 兼容协议读 `usage.prompt_tokens_details.cached_tokens`（流式与一次性响应都解析；兼容 `prompt_cache_hit_tokens`），Gemini 读 `usageMetadata.cachedContentTokenCount` 并在转发的 OpenAI 形状 `usage` 里补回 `prompt_tokens_details.cached_tokens`；Anthropic 适配器把 `cache_read_input_tokens` / `cache_creation_input_tokens` 归一为同一对缓存字段，并按 `input_tokens + 缓存读写` 还原总提示词 token。`usage_events` 记录 `cache_read_tokens` / `cache_write_tokens` 及价格快照 `cache_read_price_micro` / `cache_write_price_micro`。
 - **预扣与结算**：付费平台请求在转发前按“提示词估算 + max_tokens（默认 1024）”预扣一笔 `hold`（`HoldWallet` 条件扣减，余额不足返回 **402 `insufficient_balance`**）；请求结束后按实际 token 结算（`SettleWallet`，多退少补，余额可为负并写 `consume` 流水、累加 `total_spent_micro`）；上游失败或客户端断开且没有 usage 时全额退回（`ReleaseHold`）；进程崩溃遗留超过 15 分钟的 hold 在启动时回收。
 - **注册赠送**：`FREETOKEN_SIGNUP_BONUS_MICRO`（默认 0，允许 0–1,000,000,000,000 微元，即最高 ¥1,000,000）开启后，新注册用户自动建钱包并写入 `signup_bonus` 流水。
 - **用户侧 API**：`GET /api/square`（模型广场：与模型管理列表自动同步，列出所有启用的平台模型——设置了 `public_id` 的以别名作为 `call_id`，未设置的以 `provider/model_id` 出现（与 `/v1/models` 一致），字段为 `call_id`/`display_name`/`public_id` + 分组、原价/折后价含缓存价、折扣倍率与来源、余额状态 `ok`/`insufficient`/`free`；不返回渠道/上游 key 等路由信息；另含平台配额）；`GET /api/wallet`（钱包汇总 + 最近 100 条流水）；`GET /api/summary` 增加 `wallet` 块；`/api/usage` 事件含 `cost_micro`、折扣与价格快照、`cache_read_tokens` / `cache_write_tokens`。
@@ -234,7 +234,7 @@ internal/store/         所有 SQL 访问（用户/会话/上游 API Key/token/�
 internal/vault/         KEK → 平台子密钥 → 上游 API Key AES-256-GCM 信封加密
 internal/auth/          argon2id 口令、邮箱与密码校验、token 生成与哈希
 internal/catalog/       厂商/模型类型 + Top 10 种子（37 个模型）
-internal/upstream/      openai / gemini 协议适配器（SSE 归一化）
+internal/upstream/      openai / anthropic / gemini 协议适配器（SSE 归一化）
 internal/gateway/       候选路由、配额预占、冷却、失败分类与降级、探活、计费预扣与结算
 internal/egress/        出站防护：域名 allowlist、DNS→IP 校验、禁重定向
 internal/httpapi/       数据面 /v1（Bearer ft_ 鉴权、SSE 透传、记账）
@@ -270,7 +270,7 @@ go test ./... -timeout 8m
 ## 已知限制与路线图
 
 - 目录里的免费额度（RPM/RPD/TPM/TPD）是快照数据，需要定期复核；目前无后台自动刷新。
-- 目前仅实现 `openai` 与 `gemini` 协议适配器；`anthropic` 协议、`/v1/embeddings`、`/v1/models` 的完整 OpenAI 兼容字段尚未实现。
+- 已实现 `openai`、`anthropic`、`gemini` 三种协议适配器；`/v1/embeddings`、`/v1/models` 的完整 OpenAI 兼容字段尚未实现。
 - 对外模型 ID（`public_id` 别名）已支持同别名跨渠道归一化与降级，模型广场与模型管理列表自动同步（无别名的模型以 `provider/model_id` 出现）；更细的别名级定价/别名级配额尚未实现（价格与折扣仍按底层 `provider/model_id` 模型行解析，同一别名下多渠道各自计价）。
 - 支付/套餐升级（`payment_events` 表已建）尚未接入。
 - 管理后台已提供 Web 界面（渠道 / 上游 API Key / 模型 / 模型分组 / 特殊折扣 / 用户管理 / 审计）；计费已支持预扣结算与钱包流水，但**在线支付/套餐自助升级**尚未接入（`payment_events` 表已建，目前由管理员手工充值）。

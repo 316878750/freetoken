@@ -136,8 +136,9 @@ type Registry map[string]Adapter
 // NewRegistry returns the adapters available in this build.
 func NewRegistry() Registry {
 	return Registry{
-		"openai": &OpenAIAdapter{},
-		"gemini": &GeminiAdapter{},
+		"openai":    &OpenAIAdapter{},
+		"anthropic": &AnthropicAdapter{},
+		"gemini":    &GeminiAdapter{},
 	}
 }
 

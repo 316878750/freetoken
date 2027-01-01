@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
+	"strings"
 
 	"github.com/316878750/freetoken/internal/catalog"
 	"github.com/316878750/freetoken/internal/store"
@@ -88,7 +90,7 @@ func (g *Gateway) SelfCheck(ctx context.Context, modelID int64) (*SelfCheckRepor
 			Hint: "enable the channel on the Channels page"})
 	} else if _, ok := g.adapters[provider.Protocol]; !ok {
 		add(SelfCheckItem{ID: "channel", Title: "Channel", Status: "fail", Detail: "protocol not supported: " + provider.Protocol,
-			Hint: "use protocol openai, anthropic or gemini"})
+			Hint: "use one of the supported protocols: " + strings.Join(g.supportedProtocols(), ", ")})
 	} else {
 		add(SelfCheckItem{ID: "channel", Title: "Channel", Status: "ok", Detail: provider.ID + " · " + provider.Protocol + " · " + provider.BaseURL})
 	}
@@ -182,6 +184,17 @@ func (g *Gateway) SelfCheck(ctx context.Context, modelID int64) (*SelfCheckRepor
 		}
 	}
 	return rep, nil
+}
+
+// supportedProtocols lists the protocols this build can actually talk to, so
+// self-check hints never advertise a protocol without an adapter.
+func (g *Gateway) supportedProtocols() []string {
+	out := make([]string, 0, len(g.adapters))
+	for p := range g.adapters {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func probeItem(id, title string, chk ProbeCheck) SelfCheckItem {
