@@ -141,12 +141,23 @@ func TestAdminCatalog(t *testing.T) {
 	// The zero-priced mock model is reported free, the priced one paid.
 	discovered := decodeMap(t, body)["models"].([]any)
 	freeByID := map[string]bool{}
+	hintsByID := map[string]map[string]any{}
 	for _, raw := range discovered {
 		entry := raw.(map[string]any)
-		freeByID[entry["id"].(string)] = entry["free"] == true
+		id := entry["id"].(string)
+		freeByID[id] = entry["free"] == true
+		hintsByID[id] = entry
 	}
 	if !freeByID["mock-model"] || freeByID["mock-model-mini"] {
 		t.Fatalf("discover free hints wrong: %v", freeByID)
+	}
+	// OpenRouter-style metadata is carried through normalization so the console
+	// can prefill tools/vision instead of guessing.
+	if hintsByID["mock-model"]["tools"] != true || hintsByID["mock-model"]["vision"] != true {
+		t.Fatalf("discover capability hints lost: %v", hintsByID["mock-model"])
+	}
+	if _, has := hintsByID["mock-model-mini"]["tools"]; has {
+		t.Fatalf("model without metadata must not carry a tools hint: %v", hintsByID["mock-model-mini"])
 	}
 
 	// --- egress allowlist was refreshed: bob can route to the new provider --
@@ -288,13 +299,46 @@ func TestAdminCatalog(t *testing.T) {
 	if status != http.StatusCreated {
 		t.Fatalf("recreate deleted model: %d %s", status, body)
 	}
+	recreatedID := int64(decodeMap(t, body)["model"].(map[string]any)["id"].(float64))
+
+	// --- capability probe -----------------------------------------------------
+	// The mock upstream accepts any chat request, so all three probes succeed
+	// and apply=true writes the suggested capabilities onto the model row
+	// (vision was not set at creation time).
+	status, body = e.do(http.MethodPost, e.console.URL+"/api/admin/models/"+itoa64(recreatedID)+"/probe", map[string]any{"apply": true}, csrfHeader)
+	if status != http.StatusOK {
+		t.Fatalf("probe model: %d %s", status, body)
+	}
+	probe := decodeMap(t, body)
+	for _, kind := range []string{"chat", "tools", "vision"} {
+		chk := probe[kind].(map[string]any)
+		if chk["ok"] != true {
+			t.Fatalf("probe %s not ok: %v", kind, chk)
+		}
+	}
+	suggested := probe["suggested"].(map[string]any)
+	if suggested["tools"] != true || suggested["vision"] != true || suggested["chat"] != true {
+		t.Fatalf("unexpected suggested capabilities: %v", suggested)
+	}
+	probed, err := e.st.GetModelByID(ctx, recreatedID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !probed.Capabilities.Tools || !probed.Capabilities.Vision || !probed.Capabilities.Chat {
+		t.Fatalf("probe did not apply capabilities: %+v", probed.Capabilities)
+	}
+	// Probe a missing model -> 404.
+	status, _ = e.do(http.MethodPost, e.console.URL+"/api/admin/models/999999/probe", map[string]any{"apply": true}, csrfHeader)
+	if status != http.StatusNotFound {
+		t.Fatalf("probe missing model: expected 404, got %d", status)
+	}
 
 	// --- audit log ----------------------------------------------------------
 	status, body = e.do(http.MethodGet, e.console.URL+"/api/admin/audit?limit=50", nil, nil)
 	if status != http.StatusOK {
 		t.Fatalf("audit: %d %s", status, body)
 	}
-	for _, want := range []string{"admin.provider.create", "admin.model.create", "admin.model.delete", "admin.provider.update", "admin.model.update"} {
+	for _, want := range []string{"admin.provider.create", "admin.model.create", "admin.model.delete", "admin.provider.update", "admin.model.update", "admin.model.probe"} {
 		if !strings.Contains(string(body), want) {
 			t.Fatalf("audit log missing %q: %s", want, body)
 		}

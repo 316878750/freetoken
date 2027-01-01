@@ -142,7 +142,12 @@ func mockUpstream(t *testing.T) *httptest.Server {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"object": "list",
 				"data": []any{
-					map[string]any{"id": "mock-model", "pricing": map[string]any{"prompt": "0", "completion": "0"}},
+					map[string]any{
+						"id": "mock-model", "pricing": map[string]any{"prompt": "0", "completion": "0"},
+						// OpenRouter-style metadata: the console pre-fills tools/vision from it.
+						"supported_parameters": []string{"temperature", "tools"},
+						"architecture":         map[string]any{"input_modalities": []string{"text", "image"}},
+					},
 					map[string]any{"id": "mock-model-mini", "pricing": map[string]any{"prompt": "0.000001", "completion": "0.000002"}},
 				},
 			})
@@ -490,6 +495,38 @@ func TestEndToEndPlatformFlow(t *testing.T) {
 	}, map[string]string{"Authorization": "Bearer " + token})
 	if status != http.StatusTooManyRequests || !strings.Contains(string(body), "all_candidates_exhausted") {
 		t.Fatalf("invalid key should exhaust candidates with 429, got %d %s", status, body)
+	}
+	// The aggregated 429 must expose the real per-attempt failures, not mask
+	// them: each attempt carries the upstream key hint, error code and the
+	// sanitized upstream detail (401 from the mock).
+	var errBody struct {
+		Error    map[string]any `json:"error"`
+		Attempts []struct {
+			ProviderID string `json:"provider_id"`
+			Key        string `json:"key"`
+			ErrorCode  string `json:"error_code"`
+			Detail     string `json:"detail"`
+		} `json:"attempts"`
+	}
+	if err := json.Unmarshal(body, &errBody); err != nil {
+		t.Fatalf("exhausted response not JSON: %v: %s", err, body)
+	}
+	if len(errBody.Attempts) == 0 {
+		t.Fatalf("exhausted response must include attempts trace: %s", body)
+	}
+	for _, at := range errBody.Attempts {
+		if at.ProviderID != "mistral" {
+			t.Fatalf("unexpected attempt provider %q", at.ProviderID)
+		}
+		if !strings.HasPrefix(at.Key, "••••") {
+			t.Fatalf("attempt missing key hint: %+v", at)
+		}
+		if at.ErrorCode == "" {
+			t.Fatalf("attempt missing error_code: %+v", at)
+		}
+		if at.ErrorCode == "invalid_key" && at.Detail == "" {
+			t.Fatalf("invalid_key attempt must carry upstream detail: %+v", at)
+		}
 	}
 	badKey, err := e.st.GetUpstreamAPIKey(ctx, mustUUID(t, badKeyID))
 	if err != nil {

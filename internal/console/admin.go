@@ -2,7 +2,9 @@ package console
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -15,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/316878750/freetoken/internal/catalog"
+	"github.com/316878750/freetoken/internal/gateway"
 	"github.com/316878750/freetoken/internal/httpx"
 	"github.com/316878750/freetoken/internal/store"
 	"github.com/316878750/freetoken/internal/vault"
@@ -54,6 +57,7 @@ func (s *Server) mountAdminRoutes(r chi.Router) {
 		r.Post("/models", s.handleAdminCreateModel)
 		r.Patch("/models/{id}", s.handleAdminUpdateModel)
 		r.Delete("/models/{id}", s.handleAdminDeleteModel)
+		r.Post("/models/{id}/probe", s.handleAdminProbeModel)
 		r.Get("/model-groups", s.handleAdminListModelGroups)
 		r.Post("/model-groups", s.handleAdminCreateModelGroup)
 		r.Patch("/model-groups/{id}", s.handleAdminUpdateModelGroup)
@@ -734,6 +738,65 @@ func (s *Server) handleAdminDeleteModel(w http.ResponseWriter, r *http.Request) 
 	u := userFrom(r.Context())
 	s.audit(r, u.ID, "admin.model.delete", "model", strconv.FormatInt(id, 10), map[string]any{"provider_id": m.ProviderID, "model_id": m.ModelID})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleAdminProbeModel live-tests one model's capabilities against its
+// channel's upstream keys (chat / tools / vision micro requests). With
+// {"apply": true} the probed result is written back onto the model row, so
+// onboarding stops relying on manual capability guesses.
+func (s *Server) handleAdminProbeModel(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	if err != nil || id <= 0 {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "model id must be a positive integer")
+		return
+	}
+	var req struct {
+		Apply bool `json:"apply"`
+	}
+	if r.Body != nil {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &req)
+		}
+	}
+
+	report, err := s.gateway.ProbeModel(r.Context(), id)
+	if err != nil {
+		var ge *gateway.Error
+		if errors.As(err, &ge) {
+			httpx.WriteError(w, ge.Status, ge.Code, ge.Message)
+			return
+		}
+		s.logger.Error("probe model failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	if req.Apply && report.Suggested != nil {
+		// Only write back when the chat probe itself succeeded: a failed probe
+		// (network blip, upstream hiccup) must never downgrade what the
+		// operator already configured.
+		if report.Chat.OK {
+			caps := catalog.Capabilities{
+				Chat:      report.Suggested["chat"],
+				Tools:     report.Suggested["tools"],
+				Vision:    report.Suggested["vision"],
+				Embedding: report.Suggested["embedding"],
+			}
+			if err := s.store.SetModelCapabilities(r.Context(), id, caps); err != nil {
+				s.logger.Error("apply probe capabilities failed", "error", err)
+				httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+				return
+			}
+		}
+	}
+	u := userFrom(r.Context())
+	s.audit(r, u.ID, "admin.model.probe", "model", strconv.FormatInt(id, 10), map[string]any{
+		"apply":  req.Apply,
+		"chat":   report.Chat.OK,
+		"tools":  report.Tools.OK,
+		"vision": report.Vision.OK,
+	})
+	httpx.WriteJSON(w, http.StatusOK, report)
 }
 
 // ---------------------------------------------------------------- audit

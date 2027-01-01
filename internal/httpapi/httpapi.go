@@ -222,6 +222,14 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var ge *gateway.Error
 		if errors.As(err, &ge) {
+			if len(ge.Attempts) > 0 {
+				httpx.WriteJSON(w, ge.Status, map[string]any{
+					"error":    httpx.ErrorDetail{Message: ge.Message, Type: ge.Code, Code: ge.Code},
+					"detail":   ge.Detail,
+					"attempts": ge.Attempts,
+				})
+				return
+			}
 			httpx.WriteError(w, ge.Status, ge.Code, ge.Message)
 			return
 		}

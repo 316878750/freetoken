@@ -33,6 +33,11 @@ type Error struct {
 	Status  int
 	Code    string
 	Message string
+	// Detail is an optional human-readable root cause (e.g. which quota limit
+	// was hit). Attempt carries the per-candidate trace when candidates were
+	// tried, so aggregated errors never mask the underlying failure.
+	Detail   string
+	Attempts []Attempt
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -51,7 +56,14 @@ type Candidate struct {
 type Attempt struct {
 	ProviderID string `json:"provider_id"`
 	ModelID    string `json:"model_id"`
-	ErrorCode  string `json:"error_code,omitempty"`
+	// Key is the upstream API key hint (e.g. "••••be3c") so multi-key pools
+	// show which key was tried.
+	Key       string `json:"key,omitempty"`
+	ErrorCode string `json:"error_code,omitempty"`
+	// Detail is the sanitized upstream response snippet when the failure came
+	// from the upstream itself.
+	Detail    string `json:"detail,omitempty"`
+	LatencyMs int    `json:"latency_ms,omitempty"`
 }
 
 // Outcome is a successful upstream call ready to be relayed to the client.
@@ -139,12 +151,16 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 	}
 
 	var out []Candidate
+	// skipReasons records why models were filtered out, so a no_candidates
+	// rejection can name the real cause (capability mismatch vs no keys).
+	var skipNoKeys, skipCapability []string
 	for _, m := range resolved {
 		p, ok := providerByID[m.ProviderID]
 		if !ok {
 			continue
 		}
 		if !supportsRequest(m, chat) {
+			skipCapability = append(skipCapability, m.QualifiedID())
 			continue
 		}
 		// Every candidate is a upstream API key. Free models cost nothing; priced
@@ -159,11 +175,23 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 				key := upstreamAPIKeys[m.ProviderID][i]
 				out = append(out, Candidate{Provider: p, Model: m, UpstreamAPIKey: &key, Pricing: pricing})
 			}
+		} else {
+			skipNoKeys = append(skipNoKeys, m.QualifiedID())
 		}
 	}
 	if len(out) == 0 {
-		return nil, &Error{Status: http.StatusBadRequest, Code: "no_candidates",
-			Message: "no upstream API key is available for the requested model; pick a model listed by GET /v1/models"}
+		msg := "no upstream API key is available for the requested model; pick a model listed by GET /v1/models"
+		switch {
+		case len(skipCapability) > 0 && len(skipNoKeys) > 0:
+			msg = fmt.Sprintf("models filtered out — capability mismatch: %v; no usable upstream API key: %v", skipCapability, skipNoKeys)
+		case len(skipCapability) > 0:
+			msg = fmt.Sprintf("model %v does not declare the capabilities this request needs (tools/vision); enable them on the model row or drop the feature from the request", skipCapability)
+		case len(skipNoKeys) > 0 && !platformAllowed:
+			msg = "your plan does not allow platform model usage; upgrade your plan"
+		case len(skipNoKeys) > 0:
+			msg = fmt.Sprintf("models %v have no enabled upstream API key; add a key on the channel", skipNoKeys)
+		}
+		return nil, &Error{Status: http.StatusBadRequest, Code: "no_candidates", Message: msg}
 	}
 	return out, nil
 }
@@ -249,6 +277,10 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 	userPlatformDenied := false
 	insufficientBalance := false
 	walletHeld := false
+	// quotaLimit names the platform limit that denied the request (e.g.
+	// "RPM: 10 requests/min on the free plan"), surfaced to the client so a
+	// quota rejection never reads as a generic failure.
+	quotaLimit := ""
 
 	// Any error path that never produced an Outcome must release the hold so
 	// the user is not charged for a failed request.
@@ -288,29 +320,41 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 		}
 
 		// The user's platform quota is consumed once per request, before the
-		// first upstream API key is tried.
+		// first upstream API key is tried. The quota is a chain of checks
+		// (RPM → RPD → TPM → TPD); record which link denied the request so
+		// the client sees the real reason instead of a generic rejection.
 		if !userPlatformConsumed {
+			namedOK := func(ok bool, limit string) bool {
+				if !ok && quotaLimit == "" {
+					quotaLimit = limit
+				}
+				return ok
+			}
 			ok, err := g.store.ConsumeUserPlatformRequest(ctx, user.ID, "minute", minuteStart, limits.PlatformRPM)
 			if err != nil {
 				return nil, attempts, err
 			}
+			ok = namedOK(ok, fmt.Sprintf("RPM: %d requests/min on the %s plan", limits.PlatformRPM, user.Plan))
 			if ok {
 				ok, err = g.store.ConsumeUserPlatformRequest(ctx, user.ID, "day", dayStart, limits.PlatformRPD)
 				if err != nil {
 					return nil, attempts, err
 				}
+				ok = namedOK(ok, fmt.Sprintf("RPD: %d requests/day on the %s plan", limits.PlatformRPD, user.Plan))
 			}
 			if ok && limits.PlatformTPM > 0 {
 				ok, err = g.store.ReserveUserPlatformTokens(ctx, user.ID, "minute", minuteStart, limits.PlatformTPM, reserve)
 				if err != nil {
 					return nil, attempts, err
 				}
+				ok = namedOK(ok, fmt.Sprintf("TPM: %d tokens/min on the %s plan", limits.PlatformTPM, user.Plan))
 			}
 			if ok && limits.PlatformTPD > 0 {
 				ok, err = g.store.ReserveUserPlatformTokens(ctx, user.ID, "day", dayStart, limits.PlatformTPD, reserve)
 				if err != nil {
 					return nil, attempts, err
 				}
+				ok = namedOK(ok, fmt.Sprintf("TPD: %d tokens/day on the %s plan", limits.PlatformTPD, user.Plan))
 			}
 			if !ok {
 				userPlatformDenied = true
@@ -425,27 +469,32 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 					_ = g.store.UpdateUpstreamAPIKeyStatus(ctx, cand.UpstreamAPIKey.ID, "invalid", fmt.Sprintf("http_%d", he.StatusCode))
 					g.cooldown.Set(key, 10*time.Minute)
 					g.recordFailure(user, token, cand, requestID, promptEst, latency, "invalid_key", fmt.Sprintf("http_%d", he.StatusCode))
-					attempts = append(attempts, attemptOf(cand, "invalid_key"))
+					attempts = append(attempts, upstreamAttempt(cand, "invalid_key", latency, sanitizeUpstreamMessage(he.Body)))
 					continue
 				case he.StatusCode == http.StatusTooManyRequests:
 					_ = g.store.UpdateUpstreamAPIKeyStatus(ctx, cand.UpstreamAPIKey.ID, "rate_limited", "http_429")
 					g.cooldown.Set(key, 60*time.Second)
 					g.recordFailure(user, token, cand, requestID, promptEst, latency, "rate_limited", "http_429")
-					attempts = append(attempts, attemptOf(cand, "rate_limited"))
+					attempts = append(attempts, upstreamAttempt(cand, "rate_limited", latency, sanitizeUpstreamMessage(he.Body)))
 					continue
 				case he.StatusCode >= 500:
 					g.cooldown.Set(key, 20*time.Second)
 					g.recordFailure(user, token, cand, requestID, promptEst, latency, "upstream_error", fmt.Sprintf("http_%d", he.StatusCode))
-					attempts = append(attempts, attemptOf(cand, "upstream_error"))
+					attempts = append(attempts, upstreamAttempt(cand, "upstream_error", latency, sanitizeUpstreamMessage(he.Body)))
 					continue
 				case he.StatusCode == http.StatusNotFound:
 					g.cooldown.Set(key, 5*time.Minute)
 					g.recordFailure(user, token, cand, requestID, promptEst, latency, "upstream_error", "http_404")
-					attempts = append(attempts, attemptOf(cand, "upstream_404"))
+					attempts = append(attempts, upstreamAttempt(cand, "upstream_404", latency, sanitizeUpstreamMessage(he.Body)))
 					continue
 				default:
 					g.recordFailure(user, token, cand, requestID, promptEst, latency, "upstream_bad_request", fmt.Sprintf("http_%d", he.StatusCode))
-					return nil, attempts, &Error{Status: http.StatusBadRequest, Code: "upstream_bad_request", Message: sanitizeUpstreamMessage(he.Body)}
+					return nil, attempts, &Error{
+						Status:   http.StatusBadRequest,
+						Code:     "upstream_bad_request",
+						Message:  sanitizeUpstreamMessage(he.Body),
+						Attempts: []Attempt{upstreamAttempt(cand, "upstream_bad_request", latency, sanitizeUpstreamMessage(he.Body))},
+					}
 				}
 			}
 			if ctx.Err() != nil {
@@ -457,7 +506,7 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			}
 			g.cooldown.Set(key, 15*time.Second)
 			g.recordFailure(user, token, cand, requestID, promptEst, latency, code, "")
-			attempts = append(attempts, attemptOf(cand, code))
+			attempts = append(attempts, upstreamAttempt(cand, code, latency, callErr.Error()))
 			continue
 		}
 
@@ -484,22 +533,30 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 
 	if insufficientBalance {
 		return nil, attempts, &Error{
-			Status:  http.StatusPaymentRequired,
-			Code:    "insufficient_balance",
-			Message: "insufficient wallet balance for this paid model; top up in the console or pick a free model",
+			Status:   http.StatusPaymentRequired,
+			Code:     "insufficient_balance",
+			Message:  "insufficient wallet balance for this paid model; top up in the console or pick a free model",
+			Attempts: attempts,
 		}
 	}
 	if userPlatformDenied {
+		detail := quotaLimit
+		if detail == "" {
+			detail = "plan does not allow platform usage"
+		}
 		return nil, attempts, &Error{
-			Status:  http.StatusTooManyRequests,
-			Code:    "platform_quota_exceeded",
-			Message: "platform quota reached for your plan (requests or tokens); upgrade your plan or wait for the window to reset",
+			Status:   http.StatusTooManyRequests,
+			Code:     "platform_quota_exceeded",
+			Message:  "platform quota reached: " + detail + "; upgrade your plan or wait for the window to reset",
+			Detail:   detail,
+			Attempts: attempts,
 		}
 	}
 	return nil, attempts, &Error{
-		Status:  http.StatusTooManyRequests,
-		Code:    "all_candidates_exhausted",
-		Message: "every eligible provider is cooling down, rate-limited, or out of free quota; try again later",
+		Status:   http.StatusTooManyRequests,
+		Code:     "all_candidates_exhausted",
+		Message:  "no eligible upstream API key could serve this model; see the attempts array for each candidate's real failure",
+		Attempts: attempts,
 	}
 }
 
@@ -771,14 +828,172 @@ func (g *Gateway) RefreshEgressAllowlist(ctx context.Context) error {
 	return g.egress.SetAllowedBaseURLs(urls)
 }
 
+// probeImageURL is a 1x1 red PNG data URI used for the vision probe.
+const probeImageURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP8z8AAAwAC/AF+9I6CAAAAAElFTkSuQmCC"
+
+// ProbeCheck is one capability probe result.
+type ProbeCheck struct {
+	OK        bool   `json:"ok"`
+	Detail    string `json:"detail,omitempty"`
+	LatencyMs int    `json:"latency_ms,omitempty"`
+}
+
+// ProbeReport is a live capability probe of one model: three micro requests
+// (plain chat, chat + tools, chat + image) sent to the real upstream through
+// the normal candidate path. It never bills the wallet or consumes quota.
+type ProbeReport struct {
+	Chat      ProbeCheck      `json:"chat"`
+	Tools     ProbeCheck      `json:"tools"`
+	Vision    ProbeCheck      `json:"vision"`
+	Suggested map[string]bool `json:"suggested,omitempty"`
+}
+
+// ProbeModel live-tests the capabilities of one model against its channel's
+// upstream API key pool. The chat probe picks the first usable key; tools and
+// vision probes run on the same key so the report reflects one concrete route.
+func (g *Gateway) ProbeModel(ctx context.Context, modelID int64) (*ProbeReport, error) {
+	m, err := g.store.GetModelByID(ctx, modelID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, &Error{Status: http.StatusNotFound, Code: "model_not_found", Message: "model not found"}
+		}
+		return nil, err
+	}
+	providers, err := g.store.ListProviders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var provider *catalog.Provider
+	for i := range providers {
+		if providers[i].ID == m.ProviderID {
+			provider = &providers[i]
+			break
+		}
+	}
+	if provider == nil {
+		return nil, &Error{Status: http.StatusNotFound, Code: "provider_not_found", Message: "channel not found: " + m.ProviderID}
+	}
+	adapter := g.adapters[provider.Protocol]
+	if adapter == nil {
+		return nil, &Error{Status: http.StatusBadRequest, Code: "protocol_unsupported", Message: "protocol not supported: " + provider.Protocol}
+	}
+	if err := g.checkProviderURL(*provider); err != nil {
+		return nil, &Error{Status: http.StatusBadRequest, Code: "egress_blocked", Message: err.Error()}
+	}
+	keys, err := g.store.ListUsableUpstreamAPIKeys(ctx, m.ProviderID)
+	if err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return nil, &Error{Status: http.StatusBadRequest, Code: "no_keys", Message: "channel has no enabled upstream API key; add one first"}
+	}
+
+	rep := &ProbeReport{}
+	var workingKey string
+	for i := range keys {
+		plain, derr := g.decryptUpstreamAPIKey(&keys[i])
+		if derr != nil {
+			continue
+		}
+		chk := g.probeCall(ctx, adapter, provider, m, plain, "chat")
+		if chk.OK {
+			workingKey = plain
+			rep.Chat = chk
+			break
+		}
+		rep.Chat = chk
+	}
+	if workingKey == "" {
+		return rep, nil
+	}
+	rep.Tools = g.probeCall(ctx, adapter, provider, m, workingKey, "tools")
+	rep.Vision = g.probeCall(ctx, adapter, provider, m, workingKey, "vision")
+	rep.Suggested = map[string]bool{
+		"chat":      rep.Chat.OK,
+		"tools":     rep.Tools.OK,
+		"vision":    rep.Vision.OK,
+		"embedding": false,
+	}
+	return rep, nil
+}
+
+// probeCall sends one micro chat request for the given probe kind through the
+// normal adapter path (non-streaming), reporting upstream errors verbatim.
+func (g *Gateway) probeCall(ctx context.Context, adapter upstream.Adapter, provider *catalog.Provider, m catalog.Model, apiKey, kind string) ProbeCheck {
+	start := g.now()
+	body := map[string]any{
+		"model":      m.ModelID,
+		"messages":   []any{map[string]any{"role": "user", "content": "ping"}},
+		"max_tokens": 256,
+	}
+	switch kind {
+	case "tools":
+		body["tools"] = []any{map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "ping",
+				"description": "returns pong",
+				"parameters":  map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+		}}
+	case "vision":
+		body["messages"] = []any{map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "text", "text": "what color is this image? answer with one word"},
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": probeImageURL}},
+		}}}
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return ProbeCheck{OK: false, Detail: err.Error()}
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		return ProbeCheck{OK: false, Detail: err.Error()}
+	}
+	rawMap["stream"] = json.RawMessage("false")
+	chat := upstream.ChatRequest{}
+	if err := json.Unmarshal(raw, &chat); err != nil {
+		return ProbeCheck{OK: false, Detail: err.Error()}
+	}
+	chat.Stream = false
+
+	callCtx, cancel := context.WithTimeout(ctx, g.upstreamTimeout)
+	defer cancel()
+	resp, err := adapter.Chat(callCtx, g.egress.Client(), upstream.Request{
+		Provider: *provider,
+		Model:    m,
+		APIKey:   apiKey,
+		RawBody:  rawMap,
+		Chat:     chat,
+		Stream:   false,
+	})
+	latency := int(g.now().Sub(start).Milliseconds())
+	if err != nil {
+		detail := err.Error()
+		var he *upstream.HTTPError
+		if errors.As(err, &he) && he.Body != "" {
+			detail = sanitizeUpstreamMessage(he.Body)
+		}
+		return ProbeCheck{OK: false, Detail: detail, LatencyMs: latency}
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	return ProbeCheck{OK: true, LatencyMs: latency}
+}
+
 // DiscoveredModel is one model reported by an upstream /models endpoint. Free
 // is set when the endpoint exposes pricing (for example OpenRouter's
 // pricing.prompt / pricing.completion): true when the upstream charges
-// nothing, false when it charges. It is omitted when the endpoint only returns
-// model ids, in which case the operator has to mark the model manually.
+// nothing, false when it charges. Tools/Vision are prefilled from upstream
+// metadata when available (OpenRouter's supported_parameters and
+// architecture.modality); nil means the endpoint does not say, in which case
+// the capability probe should decide. They are omitted when the endpoint only
+// returns model ids.
 type DiscoveredModel struct {
-	ID   string `json:"id"`
-	Free *bool  `json:"free,omitempty"`
+	ID     string `json:"id"`
+	Free   *bool  `json:"free,omitempty"`
+	Tools  *bool  `json:"tools,omitempty"`
+	Vision *bool  `json:"vision,omitempty"`
 }
 
 // DiscoverModels calls GET {baseURL}/models with the given key and returns the
@@ -855,6 +1070,9 @@ func parseDiscoveredModel(raw json.RawMessage, allowString bool) (DiscoveredMode
 		Name    string          `json:"name"`
 		Free    *bool           `json:"free"`
 		Pricing json.RawMessage `json:"pricing"`
+		// OpenRouter-style metadata used to prefill capabilities.
+		Architecture json.RawMessage `json:"architecture"`
+		Supported    json.RawMessage `json:"supported_parameters"`
 	}
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return DiscoveredModel{}, false
@@ -873,7 +1091,47 @@ func parseDiscoveredModel(raw json.RawMessage, allowString bool) (DiscoveredMode
 	} else if free == nil {
 		free = suffixFree(id)
 	}
-	return DiscoveredModel{ID: id, Free: free}, true
+	tools, vision := capabilityHints(obj.Architecture, obj.Supported)
+	return DiscoveredModel{ID: id, Free: free, Tools: tools, Vision: vision}, true
+}
+
+// capabilityHints extracts tools/vision hints from OpenRouter-style metadata:
+// supported_parameters containing "tools" and an input modality that includes
+// images. Both return nil when the metadata is absent.
+func capabilityHints(architecture, supported json.RawMessage) (*bool, *bool) {
+	var tools, vision *bool
+	if len(supported) > 0 {
+		var params []string
+		if json.Unmarshal(supported, &params) == nil {
+			for _, p := range params {
+				if strings.EqualFold(p, "tools") {
+					t := true
+					tools = &t
+					break
+				}
+			}
+		}
+	}
+	if len(architecture) > 0 {
+		var arch struct {
+			InputModality   string   `json:"input_modality"`
+			InputModalities []string `json:"input_modalities"`
+		}
+		if json.Unmarshal(architecture, &arch) == nil {
+			inputs := arch.InputModalities
+			if len(inputs) == 0 && arch.InputModality != "" {
+				inputs = strings.Split(strings.ToLower(arch.InputModality), ",")
+			}
+			for _, in := range inputs {
+				if strings.Contains(strings.ToLower(in), "image") {
+					v := true
+					vision = &v
+					break
+				}
+			}
+		}
+	}
+	return tools, vision
 }
 
 // suffixFree recognises the OpenRouter-style ":free" model suffix.
@@ -927,7 +1185,8 @@ func priceValue(raw json.RawMessage) (float64, bool) {
 }
 
 // normalizeDiscoveredModels trims, de-duplicates and bounds discovered models.
-// When the same id appears twice, an entry carrying a free/paid hint wins.
+// When the same id appears twice, an entry carrying a free/paid or capability
+// hint wins.
 func normalizeDiscoveredModels(in []DiscoveredModel) []DiscoveredModel {
 	seen := make(map[string]int, len(in))
 	out := make([]DiscoveredModel, 0, len(in))
@@ -940,10 +1199,16 @@ func normalizeDiscoveredModels(in []DiscoveredModel) []DiscoveredModel {
 			if out[i].Free == nil && m.Free != nil {
 				out[i].Free = m.Free
 			}
+			if out[i].Tools == nil && m.Tools != nil {
+				out[i].Tools = m.Tools
+			}
+			if out[i].Vision == nil && m.Vision != nil {
+				out[i].Vision = m.Vision
+			}
 			continue
 		}
 		seen[id] = len(out)
-		out = append(out, DiscoveredModel{ID: id, Free: m.Free})
+		out = append(out, DiscoveredModel{ID: id, Free: m.Free, Tools: m.Tools, Vision: m.Vision})
 		if len(out) >= 100 {
 			break
 		}
@@ -1008,7 +1273,20 @@ func sanitizeUpstreamMessage(body string) string {
 }
 
 func attemptOf(c Candidate, code string) Attempt {
-	return Attempt{ProviderID: c.Provider.ID, ModelID: c.Model.ModelID, ErrorCode: code}
+	at := Attempt{ProviderID: c.Provider.ID, ModelID: c.Model.ModelID, ErrorCode: code}
+	if c.UpstreamAPIKey != nil {
+		at.Key = c.UpstreamAPIKey.KeyHint
+	}
+	return at
+}
+
+// upstreamAttempt builds an Attempt for a failure observed during the actual
+// upstream call, attaching the sanitized upstream response and latency.
+func upstreamAttempt(c Candidate, code string, latencyMs int, detail string) Attempt {
+	at := attemptOf(c, code)
+	at.LatencyMs = latencyMs
+	at.Detail = detail
+	return at
 }
 
 // cooldownKeyFor namespaces the in-memory cooldown by upstream API key and model.

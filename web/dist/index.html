@@ -1320,21 +1320,31 @@
       var rows = list.map(function (item) {
         var mid = typeof item === "string" ? item : (item.id || "");
         var free = typeof item === "string" ? null : item.free;
+        var tools = typeof item === "string" ? null : item.tools;
+        var vision = typeof item === "string" ? null : item.vision;
         var exists = !!existing[state.discover.providerId + "|" + mid];
         var addBtn = el("button", {
           class: "btn small" + (exists ? "" : " primary"), text: exists ? "Added" : "Add", disabled: exists,
           onclick: async function () {
             addBtn.disabled = true;
             try {
-              await api("/api/admin/models", { method: "POST", body: { provider_id: state.discover.providerId, model_id: mid, display_name: mid, capabilities: { chat: true, tools: true, vision: true }, is_free: free === false ? false : true, priority: 200 } });
-              toast("Model added: " + mid);
+              await api("/api/admin/models", { method: "POST", body: { provider_id: state.discover.providerId, model_id: mid, display_name: mid, capabilities: { chat: true, tools: tools === false ? false : true, vision: vision === false ? false : true }, is_free: free === false ? false : true, priority: 200 } });
+              toast("Model added: " + mid + (tools === false || vision === false ? " (Probe it to verify capabilities)" : ""));
               await refresh();
               drawResults();
             } catch (err) { toast(err.message, true); addBtn.disabled = false; }
           }
         });
-        var tag = free === true ? badge("free", "ok") : (free === false ? badge("paid", "") : el("span", { class: "muted", style: "font-size:11px", text: "—" }));
-        return el("tr", null, el("td", { class: "mono", text: mid }), el("td", { style: "width:64px" }, tag), el("td", null, addBtn));
+        var mark = function (v, name) {
+          if (v === true) return badge(name, "ok");
+          if (v === false) return badge("no-" + name, "warn");
+          return el("span", { class: "muted", style: "font-size:11px", text: name + "?" });
+        };
+        var tag = el("div", { style: "display:flex;gap:4px;align-items:center" },
+          free === true ? badge("free", "ok") : (free === false ? badge("paid", "") : el("span", { class: "muted", style: "font-size:11px", text: "—" })),
+          mark(tools, "tools"),
+          mark(vision, "vision"));
+        return el("tr", null, el("td", { class: "mono", text: mid }), el("td", { style: "width:150px" }, tag), el("td", null, addBtn));
       });
       resultBox.appendChild(el("div", { class: "table-wrap", style: "max-height:260px;overflow:auto" }, el("table", null, el("tbody", null, rows))));
       resultBox.appendChild(el("p", { class: "muted", style: "margin:8px 0 0;font-size:11px", text: "Free / paid is read from the upstream /models pricing when the provider exposes it (e.g. OpenRouter). Providers that only return model ids show —; mark those manually in 模型管理 Models. Adding a paid model sets is_free off." }));
@@ -1526,6 +1536,26 @@
           } catch (err) { toast(err.message, true); }
         }
       });
+      var probeBtn = el("button", {
+        class: "btn small", text: "Probe", title: "Live-test chat/tools/vision against the upstream and update the capability flags",
+        onclick: async function () {
+          probeBtn.disabled = true; probeBtn.textContent = "…";
+          try {
+            var rep = await api("/api/admin/models/" + m.id + "/probe", { method: "POST", body: { apply: true } });
+            var mark = function (c) { return c && c.ok ? "✓" : "✗"; };
+            var bits = "chat " + mark(rep.chat) + " · tools " + mark(rep.tools) + " · vision " + mark(rep.vision);
+            if (rep.chat && rep.chat.ok) {
+              bits += " — capabilities updated";
+              if (!rep.tools.ok && rep.tools.detail) bits += " (tools: " + rep.tools.detail + ")";
+              if (!rep.vision.ok && rep.vision.detail) bits += " (vision: " + rep.vision.detail + ")";
+              toast(bits);
+            } else {
+              toast("Chat probe failed: " + ((rep.chat && rep.chat.detail) || "unknown error"), true);
+            }
+            await refresh(); renderShell();
+          } catch (err) { toast(err.message, true); probeBtn.disabled = false; probeBtn.textContent = "Probe"; }
+        }
+      });
       var bps = m.discount_bps || 10000;
       var pIn = m.price_input_micro || 0, pOut = m.price_output_micro || 0;
       var pCR = m.price_cache_read_micro || 0, pCW = m.price_cache_write_micro || 0;
@@ -1557,7 +1587,7 @@
         el("td", { class: "mono", text: String(m.priority) }),
         el("td", { class: "muted", style: "font-size:11px", text: quotaText(m.quota) }),
         el("td", null, m.enabled ? badge("enabled", "ok") : badge("disabled", "warn")),
-        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, editBtn, toggleBtn, deleteBtn))
+        el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, editBtn, probeBtn, toggleBtn, deleteBtn))
       );
     });
     main.appendChild(el("div", { class: "card" },

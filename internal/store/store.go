@@ -353,6 +353,23 @@ func (s *Store) DeleteModel(ctx context.Context, id int64) error {
 	return nil
 }
 
+// SetModelCapabilities overwrites only the capabilities column of a model row
+// (used by the admin capability probe).
+func (s *Store) SetModelCapabilities(ctx context.Context, id int64, caps catalog.Capabilities) error {
+	raw, err := json.Marshal(caps)
+	if err != nil {
+		return err
+	}
+	tag, err := s.pool.Exec(ctx, `update models set capabilities = $1::jsonb where id = $2`, raw, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func marshalModelJSON(m catalog.Model) (caps, quota, quirks string, err error) {
 	capsRaw, err := json.Marshal(m.Capabilities)
 	if err != nil {
