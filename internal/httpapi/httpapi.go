@@ -245,6 +245,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Provider", outcome.Candidate.Provider.ID)
 	w.Header().Set("X-Model", outcome.Candidate.Model.ModelID)
 	w.Header().Set("X-Fallback-Count", itoa(len(outcome.Attempts)))
+	if len(outcome.QuirkNotes) > 0 {
+		// Rewrites applied to the caller's parameters (e.g. a temperature
+		// snapped to the model's whitelist) are never silent.
+		w.Header().Set("X-Freetoken-Quirks", strings.Join(outcome.QuirkNotes, "; "))
+	}
 
 	// The client may already be gone before we relay; release any wallet hold
 	// so an aborted request never leaves money on hold.

@@ -134,8 +134,13 @@ func mockUpstream(t *testing.T) *httptest.Server {
 			return
 		}
 		if r.Header.Get("Authorization") != expectedAuth {
-			http.Error(w, `{"error":{"message":"invalid api key"}}`, http.StatusUnauthorized)
-			return
+			// The quirk tests scope multiple keys to one channel; accept them so
+			// the routing assertions exercise the filter instead of auth.
+			authKey := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !(provider == "custom" && strings.HasPrefix(authKey, "quirk-key-")) {
+				http.Error(w, `{"error":{"message":"invalid api key"}}`, http.StatusUnauthorized)
+				return
+			}
 		}
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/models") {
 			w.Header().Set("Content-Type", "application/json")

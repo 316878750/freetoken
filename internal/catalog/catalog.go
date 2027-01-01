@@ -53,8 +53,15 @@ type Model struct {
 	IsFree        bool           `json:"is_free"`
 	Quota         Quota          `json:"quota"`
 	Quirks        map[string]any `json:"-"`
-	Priority      int            `json:"priority"`
-	Enabled       bool           `json:"enabled"`
+	// TemperatureAllowed is the declared temperature whitelist of the model
+	// (quirks.temperature.allowed, e.g. [0, 0.6, 1]); requests carrying a
+	// temperature outside it are snapped to the nearest allowed value. Empty
+	// means no whitelist. It is a serialized projection of Quirks for the
+	// admin API so the console can display and edit it without exposing the
+	// raw quirks blob.
+	TemperatureAllowed []float64 `json:"temperature_allowed,omitempty"`
+	Priority           int       `json:"priority"`
+	Enabled            bool      `json:"enabled"`
 	// GroupID references model_groups (nil = ungrouped).
 	GroupID *int64 `json:"group_id,omitempty"`
 	// Pricing in micro-CNY per million tokens; zero price means the platform

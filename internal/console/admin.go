@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -123,6 +125,63 @@ func validatePublicID(alias string) string {
 		}
 	}
 	return ""
+}
+
+// normalizeModelFilter canonicalizes an upstream API key model scope: a
+// comma-separated list of model IDs (prefix* allowed). Empty clears the scope
+// (the key serves every model of its channel).
+func normalizeModelFilter(raw string) (string, string) {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if len(p) > 200 {
+			return "", "each model_filter entry must be at most 200 characters"
+		}
+		for _, r := range p {
+			if unicode.IsSpace(r) || unicode.IsControl(r) {
+				return "", "model_filter entries must not contain whitespace or control characters"
+			}
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	joined := strings.Join(out, ",")
+	if len(joined) > 500 {
+		return "", "model_filter must be at most 500 characters"
+	}
+	return joined, ""
+}
+
+// normalizeTemperatureAllowed validates a model's temperature whitelist: each
+// value must be a finite number between 0 and 2 (OpenAI's accepted range).
+// Empty means "no whitelist" (temperature passes through untouched).
+func normalizeTemperatureAllowed(in []float64) ([]float64, string) {
+	if len(in) == 0 {
+		return nil, ""
+	}
+	if len(in) > 20 {
+		return nil, "temperature_allowed must have at most 20 values"
+	}
+	out := make([]float64, 0, len(in))
+	seen := make(map[float64]bool, len(in))
+	for _, v := range in {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 2 {
+			return nil, "each temperature_allowed value must be a number between 0 and 2"
+		}
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	sort.Float64s(out)
+	return out, ""
 }
 
 // ---------------------------------------------------------------- overview
@@ -435,6 +494,9 @@ type modelPatch struct {
 	PriceCacheWriteMicro *int64 `json:"price_cache_write_micro"`
 	// DiscountBps is the model-level discount (10000 = list price).
 	DiscountBps *int `json:"discount_bps"`
+	// TemperatureAllowed sets (or clears, with []) the model's temperature
+	// whitelist; nil leaves the existing whitelist untouched.
+	TemperatureAllowed *[]float64 `json:"temperature_allowed"`
 }
 
 // maxPriceMicro caps a model price at ¥100,000 per million tokens.
@@ -500,6 +562,7 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 		PriceCacheReadMicro  *int64                `json:"price_cache_read_micro"`
 		PriceCacheWriteMicro *int64                `json:"price_cache_write_micro"`
 		DiscountBps          *int                  `json:"discount_bps"`
+		TemperatureAllowed   *[]float64            `json:"temperature_allowed"`
 	}
 	if status, msg, err := httpx.DecodeJSON(w, r, &req, 16<<10); err != nil {
 		httpx.WriteError(w, status, "invalid_request", msg)
@@ -580,6 +643,14 @@ func (s *Server) handleAdminCreateModel(w http.ResponseWriter, r *http.Request) 
 		}
 	} else {
 		m.GroupID = nil
+	}
+	if req.TemperatureAllowed != nil {
+		allowed, terr := normalizeTemperatureAllowed(*req.TemperatureAllowed)
+		if terr != "" {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_temperature_allowed", terr)
+			return
+		}
+		m.TemperatureAllowed = allowed
 	}
 	if code, msg := normalizeModel(&m); msg != "" {
 		httpx.WriteError(w, http.StatusBadRequest, code, msg)
@@ -684,6 +755,14 @@ func (s *Server) handleAdminUpdateModel(w http.ResponseWriter, r *http.Request) 
 		} else {
 			existing.GroupID = nil
 		}
+	}
+	if patch.TemperatureAllowed != nil {
+		allowed, terr := normalizeTemperatureAllowed(*patch.TemperatureAllowed)
+		if terr != "" {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_temperature_allowed", terr)
+			return
+		}
+		existing.TemperatureAllowed = allowed
 	}
 	if existing.DiscountBps <= 0 {
 		existing.DiscountBps = 10000
@@ -862,8 +941,9 @@ func (s *Server) handleAdminCreateUpstreamAPIKey(w http.ResponseWriter, r *http.
 		return
 	}
 	var req struct {
-		APIKey string `json:"api_key"`
-		Label  string `json:"label"`
+		APIKey      string `json:"api_key"`
+		Label       string `json:"label"`
+		ModelFilter string `json:"model_filter"`
 	}
 	if status, msg, err := httpx.DecodeJSON(w, r, &req, 8<<10); err != nil {
 		httpx.WriteError(w, status, "invalid_request", msg)
@@ -882,6 +962,11 @@ func (s *Server) handleAdminCreateUpstreamAPIKey(w http.ResponseWriter, r *http.
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_label", "label must be at most 60 characters")
 		return
 	}
+	modelFilter, ferr := normalizeModelFilter(req.ModelFilter)
+	if ferr != "" {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_model_filter", ferr)
+		return
+	}
 	keyID := uuid.New()
 	nonce, ciphertext, err := s.vault.EncryptUpstreamAPIKey(keyID.String(), provider.ID, apiKey)
 	if err != nil {
@@ -897,6 +982,7 @@ func (s *Server) handleAdminCreateUpstreamAPIKey(w http.ResponseWriter, r *http.
 		KeyNonce:       nonce,
 		KeyFingerprint: s.vault.Fingerprint("platform:"+provider.ID, apiKey),
 		KeyHint:        vault.KeyHint(apiKey),
+		ModelFilter:    modelFilter,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
@@ -907,7 +993,7 @@ func (s *Server) handleAdminCreateUpstreamAPIKey(w http.ResponseWriter, r *http.
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	s.audit(r, u.ID, "admin.key.create", "upstream_api_key", keyID.String(), map[string]any{"provider_id": provider.ID, "label": label})
+	s.audit(r, u.ID, "admin.key.create", "upstream_api_key", keyID.String(), map[string]any{"provider_id": provider.ID, "label": label, "model_filter": modelFilter})
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"key": created})
 }
 
@@ -947,8 +1033,9 @@ func (s *Server) handleAdminUpdateUpstreamAPIKey(w http.ResponseWriter, r *http.
 		return
 	}
 	var patch struct {
-		Label   *string `json:"label"`
-		Enabled *bool   `json:"enabled"`
+		Label       *string `json:"label"`
+		Enabled     *bool   `json:"enabled"`
+		ModelFilter *string `json:"model_filter"`
 	}
 	if status, msg, err := httpx.DecodeJSON(w, r, &patch, 8<<10); err != nil {
 		httpx.WriteError(w, status, "invalid_request", msg)
@@ -977,7 +1064,20 @@ func (s *Server) handleAdminUpdateUpstreamAPIKey(w http.ResponseWriter, r *http.
 			return
 		}
 	}
-	s.audit(r, u.ID, "admin.key.update", "upstream_api_key", key.ID.String(), map[string]any{"provider_id": key.ProviderID, "enabled": updated.Enabled, "status": updated.Status})
+	if patch.ModelFilter != nil {
+		filter, ferr := normalizeModelFilter(*patch.ModelFilter)
+		if ferr != "" {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_model_filter", ferr)
+			return
+		}
+		updated, err = s.store.UpdateUpstreamAPIKeyModelFilter(r.Context(), key.ID, filter)
+		if err != nil {
+			s.logger.Error("update upstream API key model filter failed", "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+	}
+	s.audit(r, u.ID, "admin.key.update", "upstream_api_key", key.ID.String(), map[string]any{"provider_id": key.ProviderID, "enabled": updated.Enabled, "status": updated.Status, "model_filter": updated.ModelFilter})
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"key": updated})
 }
 

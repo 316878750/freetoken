@@ -83,6 +83,10 @@ type Outcome struct {
 	WalletHeld  bool
 	CostMicro   int64
 	DiscountBps int
+	// QuirkNotes records request rewrites applied for this candidate's model
+	// quirks (e.g. "temperature 0.7 -> 0.6"), surfaced to the caller so a
+	// deviation from the sent parameters is never silent.
+	QuirkNotes []string
 }
 
 // Gateway coordinates the data plane.
@@ -153,7 +157,7 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 	var out []Candidate
 	// skipReasons records why models were filtered out, so a no_candidates
 	// rejection can name the real cause (capability mismatch vs no keys).
-	var skipNoKeys, skipCapability []string
+	var skipNoKeys, skipCapability, skipFiltered []string
 	for _, m := range resolved {
 		p, ok := providerByID[m.ProviderID]
 		if !ok {
@@ -167,12 +171,28 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 		// models are held and settled against the user's wallet in
 		// Execute/Finish.
 		if platformAllowed && len(upstreamAPIKeys[m.ProviderID]) > 0 {
+			// A key with a model_filter only serves the models it names; keys
+			// without a filter serve every model of the channel.
+			matched := 0
+			for i := range upstreamAPIKeys[m.ProviderID] {
+				if !KeyMatchesModel(upstreamAPIKeys[m.ProviderID][i].ModelFilter, m.ModelID) {
+					continue
+				}
+				matched++
+			}
+			if matched == 0 {
+				skipFiltered = append(skipFiltered, m.QualifiedID())
+				continue
+			}
 			pricing, err := g.store.ResolvePricing(ctx, user.ID, m.ID)
 			if err != nil {
 				return nil, err
 			}
 			for i := range upstreamAPIKeys[m.ProviderID] {
 				key := upstreamAPIKeys[m.ProviderID][i]
+				if !KeyMatchesModel(key.ModelFilter, m.ModelID) {
+					continue
+				}
 				out = append(out, Candidate{Provider: p, Model: m, UpstreamAPIKey: &key, Pricing: pricing})
 			}
 		} else {
@@ -182,10 +202,14 @@ func (g *Gateway) Candidates(ctx context.Context, user store.User, requestedMode
 	if len(out) == 0 {
 		msg := "no upstream API key is available for the requested model; pick a model listed by GET /v1/models"
 		switch {
-		case len(skipCapability) > 0 && len(skipNoKeys) > 0:
-			msg = fmt.Sprintf("models filtered out — capability mismatch: %v; no usable upstream API key: %v", skipCapability, skipNoKeys)
+		case len(skipCapability) > 0 && (len(skipNoKeys) > 0 || len(skipFiltered) > 0):
+			msg = fmt.Sprintf("models filtered out — capability mismatch: %v; no usable upstream API key: %v", skipCapability, append(append([]string{}, skipNoKeys...), skipFiltered...))
 		case len(skipCapability) > 0:
 			msg = fmt.Sprintf("model %v does not declare the capabilities this request needs (tools/vision); enable them on the model row or drop the feature from the request", skipCapability)
+		case len(skipFiltered) > 0 && len(skipNoKeys) == 0:
+			msg = fmt.Sprintf("models %v have no upstream API key scoped to serve them (check the key model_filter on the channel)", skipFiltered)
+		case len(skipNoKeys) > 0 && len(skipFiltered) > 0:
+			msg = fmt.Sprintf("models %v have no enabled upstream API key; and %v are not covered by any key's model_filter", skipNoKeys, skipFiltered)
 		case len(skipNoKeys) > 0 && !platformAllowed:
 			msg = "your plan does not allow platform model usage; upgrade your plan"
 		case len(skipNoKeys) > 0:
@@ -438,13 +462,18 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			continue
 		}
 
+		// Declarative per-model adaptations (temperature whitelist etc.) run
+		// right before the upstream call; the caller sees each rewrite through
+		// Outcome.QuirkNotes instead of finding out from an upstream 400.
+		candRaw, candChat, quirkNotes := applyModelQuirks(raw, chat, cand.Model.Quirks)
+
 		upReq := upstream.Request{
 			Provider: cand.Provider,
 			Model:    cand.Model,
 			APIKey:   apiKey,
-			RawBody:  raw,
-			Chat:     chat,
-			Stream:   chat.Stream,
+			RawBody:  candRaw,
+			Chat:     candChat,
+			Stream:   candChat.Stream,
 		}
 
 		var resp *upstream.Response
@@ -528,6 +557,7 @@ func (g *Gateway) Execute(ctx context.Context, user store.User, token store.APIT
 			UpstreamAPIKeyID: upstreamAPIKeyID,
 			Pricing:          cand.Pricing,
 			WalletHeld:       walletHeld,
+			QuirkNotes:       quirkNotes,
 		}, attempts, nil
 	}
 
@@ -884,14 +914,26 @@ func (g *Gateway) ProbeModel(ctx context.Context, modelID int64) (*ProbeReport, 
 	if err != nil {
 		return nil, err
 	}
+	// Only keys whose model_filter permits this model can serve it; probe with
+	// those so the report reflects the route a caller would actually take.
+	usable := make([]store.UpstreamAPIKey, 0, len(keys))
+	for i := range keys {
+		if KeyMatchesModel(keys[i].ModelFilter, m.ModelID) {
+			usable = append(usable, keys[i])
+		}
+	}
 	if len(keys) == 0 {
 		return nil, &Error{Status: http.StatusBadRequest, Code: "no_keys", Message: "channel has no enabled upstream API key; add one first"}
+	}
+	if len(usable) == 0 {
+		return nil, &Error{Status: http.StatusBadRequest, Code: "no_keys",
+			Message: fmt.Sprintf("no enabled upstream API key is scoped to serve %s (check the key model_filter on the channel)", m.QualifiedID())}
 	}
 
 	rep := &ProbeReport{}
 	var workingKey string
-	for i := range keys {
-		plain, derr := g.decryptUpstreamAPIKey(&keys[i])
+	for i := range usable {
+		plain, derr := g.decryptUpstreamAPIKey(&usable[i])
 		if derr != nil {
 			continue
 		}

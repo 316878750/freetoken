@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -271,7 +272,68 @@ func scanModel(row pgx.Row) (catalog.Model, error) {
 	if len(quirks) > 0 {
 		_ = json.Unmarshal(quirks, &m.Quirks)
 	}
+	m.TemperatureAllowed = deriveTemperatureAllowed(m.Quirks)
 	return m, nil
+}
+
+// deriveTemperatureAllowed projects quirks.temperature.allowed into the
+// serialized TemperatureAllowed slice (sorted ascending, deduplicated).
+func deriveTemperatureAllowed(quirks map[string]any) []float64 {
+	if quirks == nil {
+		return nil
+	}
+	tq, ok := quirks["temperature"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	raw, ok := tq["allowed"].([]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make([]float64, 0, len(raw))
+	for _, v := range raw {
+		switch n := v.(type) {
+		case float64:
+			out = append(out, n)
+		case int:
+			out = append(out, float64(n))
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Float64s(out)
+	// Deduplicate after sorting.
+	uniq := out[:0]
+	for _, v := range out {
+		if len(uniq) == 0 || uniq[len(uniq)-1] != v {
+			uniq = append(uniq, v)
+		}
+	}
+	return uniq
+}
+
+// applyTemperatureAllowed merges the serialized TemperatureAllowed field back
+// into the quirks map before persisting, so the admin API can edit only the
+// whitelist without knowing the raw quirks structure.
+func applyTemperatureAllowed(quirks map[string]any, allowed []float64) map[string]any {
+	if allowed == nil {
+		return quirks
+	}
+	q := make(map[string]any, len(quirks)+1)
+	for k, v := range quirks {
+		q[k] = v
+	}
+	if len(allowed) == 0 {
+		delete(q, "temperature")
+		return q
+	}
+	list := make([]any, 0, len(allowed))
+	for _, v := range allowed {
+		list = append(list, v)
+	}
+	q["temperature"] = map[string]any{"allowed": list}
+	return q
 }
 
 // ListModels returns every enabled model whose provider is enabled.
@@ -383,6 +445,9 @@ func marshalModelJSON(m catalog.Model) (caps, quota, quirks string, err error) {
 	if q == nil {
 		q = map[string]any{}
 	}
+	// The admin API edits the temperature whitelist through the serialized
+	// TemperatureAllowed field; fold it back into quirks before persisting.
+	q = applyTemperatureAllowed(q, m.TemperatureAllowed)
 	quirksRaw, err := json.Marshal(q)
 	if err != nil {
 		return "", "", "", err

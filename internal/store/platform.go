@@ -12,27 +12,31 @@ import (
 // UpstreamAPIKey is one encrypted upstream API key owned by the platform and
 // shared across users through the platform pool. It never belongs to a user.
 type UpstreamAPIKey struct {
-	ID             uuid.UUID  `json:"id"`
-	ProviderID     string     `json:"provider_id"`
-	Label          string     `json:"label"`
-	KeyCiphertext  []byte     `json:"-"`
-	KeyNonce       []byte     `json:"-"`
-	KeyFingerprint []byte     `json:"-"`
-	KeyHint        string     `json:"key_hint"`
-	Status         string     `json:"status"`
-	Enabled        bool       `json:"enabled"`
-	LastCheckedAt  *time.Time `json:"last_checked_at,omitempty"`
-	LastErrorCode  *string    `json:"last_error_code,omitempty"`
-	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
+	ID             uuid.UUID `json:"id"`
+	ProviderID     string    `json:"provider_id"`
+	Label          string    `json:"label"`
+	KeyCiphertext  []byte    `json:"-"`
+	KeyNonce       []byte    `json:"-"`
+	KeyFingerprint []byte    `json:"-"`
+	KeyHint        string    `json:"key_hint"`
+	Status         string    `json:"status"`
+	Enabled        bool      `json:"enabled"`
+	// ModelFilter scopes the key to a subset of the channel's models: a
+	// comma-separated list of upstream model IDs, `prefix*` allowed. Empty
+	// means the key serves every model of the channel.
+	ModelFilter   string     `json:"model_filter,omitempty"`
+	LastCheckedAt *time.Time `json:"last_checked_at,omitempty"`
+	LastErrorCode *string    `json:"last_error_code,omitempty"`
+	LastUsedAt    *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
 }
 
-const upstreamAPIKeyColumns = `id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled, last_checked_at, last_error_code, last_used_at, created_at, revoked_at`
+const upstreamAPIKeyColumns = `id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled, model_filter, last_checked_at, last_error_code, last_used_at, created_at, revoked_at`
 
 func scanUpstreamAPIKey(row pgx.Row) (UpstreamAPIKey, error) {
 	var k UpstreamAPIKey
-	err := row.Scan(&k.ID, &k.ProviderID, &k.Label, &k.KeyCiphertext, &k.KeyNonce, &k.KeyFingerprint, &k.KeyHint, &k.Status, &k.Enabled, &k.LastCheckedAt, &k.LastErrorCode, &k.LastUsedAt, &k.CreatedAt, &k.RevokedAt)
+	err := row.Scan(&k.ID, &k.ProviderID, &k.Label, &k.KeyCiphertext, &k.KeyNonce, &k.KeyFingerprint, &k.KeyHint, &k.Status, &k.Enabled, &k.ModelFilter, &k.LastCheckedAt, &k.LastErrorCode, &k.LastUsedAt, &k.CreatedAt, &k.RevokedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return UpstreamAPIKey{}, ErrNotFound
 	}
@@ -42,9 +46,9 @@ func scanUpstreamAPIKey(row pgx.Row) (UpstreamAPIKey, error) {
 // CreateUpstreamAPIKey inserts an encrypted upstream API key. Duplicate fingerprint
 // for the same provider returns ErrConflict.
 func (s *Store) CreateUpstreamAPIKey(ctx context.Context, k UpstreamAPIKey) (UpstreamAPIKey, error) {
-	row := s.pool.QueryRow(ctx, `insert into upstream_api_keys (id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled)
-		values ($1, $2, $3, $4, $5, $6, $7, 'unknown', true) returning `+upstreamAPIKeyColumns,
-		k.ID, k.ProviderID, k.Label, k.KeyCiphertext, k.KeyNonce, k.KeyFingerprint, k.KeyHint)
+	row := s.pool.QueryRow(ctx, `insert into upstream_api_keys (id, provider_id, label, key_ciphertext, key_nonce, key_fingerprint, key_hint, status, enabled, model_filter)
+		values ($1, $2, $3, $4, $5, $6, $7, 'unknown', true, $8) returning `+upstreamAPIKeyColumns,
+		k.ID, k.ProviderID, k.Label, k.KeyCiphertext, k.KeyNonce, k.KeyFingerprint, k.KeyHint, k.ModelFilter)
 	out, err := scanUpstreamAPIKey(row)
 	if isUniqueViolation(err) {
 		return UpstreamAPIKey{}, ErrConflict
@@ -94,6 +98,13 @@ func (s *Store) SetUpstreamAPIKeyEnabled(ctx context.Context, id uuid.UUID, enab
 // UpdateUpstreamAPIKeyLabel renames a upstream API key.
 func (s *Store) UpdateUpstreamAPIKeyLabel(ctx context.Context, id uuid.UUID, label string) (UpstreamAPIKey, error) {
 	row := s.pool.QueryRow(ctx, `update upstream_api_keys set label = $2 where id = $1 and revoked_at is null returning `+upstreamAPIKeyColumns, id, label)
+	return scanUpstreamAPIKey(row)
+}
+
+// UpdateUpstreamAPIKeyModelFilter sets (or clears, with "") the model scope of
+// a upstream API key.
+func (s *Store) UpdateUpstreamAPIKeyModelFilter(ctx context.Context, id uuid.UUID, filter string) (UpstreamAPIKey, error) {
+	row := s.pool.QueryRow(ctx, `update upstream_api_keys set model_filter = $2 where id = $1 and revoked_at is null returning `+upstreamAPIKeyColumns, id, filter)
 	return scanUpstreamAPIKey(row)
 }
 

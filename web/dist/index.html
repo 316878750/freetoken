@@ -1211,6 +1211,7 @@
 
     var keyIn = el("input", { type: "password", autocomplete: "off", placeholder: "Paste upstream API key", spellcheck: "false" });
     var labelIn = el("input", { type: "text", placeholder: "e.g. groq-1", maxlength: "60" });
+    var filterIn = el("input", { type: "text", placeholder: "e.g. kimi-k3.2-flash or kimi-* (empty = all models)", maxlength: "500" });
     var addBtn = el("button", { class: "btn primary", type: "submit", text: "Add upstream API key" });
     provSel.addEventListener("change", async function () {
       state.adminKeys.providerId = provSel.value;
@@ -1223,9 +1224,9 @@
         ev.preventDefault();
         addBtn.disabled = true;
         try {
-          await api("/api/admin/providers/" + encodeURIComponent(state.adminKeys.providerId) + "/keys", { method: "POST", body: { api_key: keyIn.value.trim(), label: labelIn.value.trim() } });
+          await api("/api/admin/providers/" + encodeURIComponent(state.adminKeys.providerId) + "/keys", { method: "POST", body: { api_key: keyIn.value.trim(), label: labelIn.value.trim(), model_filter: filterIn.value.trim() } });
           toast("Upstream API key added");
-          keyIn.value = ""; labelIn.value = "";
+          keyIn.value = ""; labelIn.value = ""; filterIn.value = "";
           await refresh();
           await loadAdminKeys();
           renderShell();
@@ -1234,8 +1235,9 @@
     },
       el("div", { class: "row" },
         el("div", { class: "field" }, el("label", { text: "Provider" }), provSel),
-        el("div", { class: "field", style: "flex:2 1 240px" }, el("label", { text: "Upstream API key (encrypted)" }), keyIn),
+        el("div", { class: "field", style: "flex:2 1 200px" }, el("label", { text: "Upstream API key (encrypted)" }), keyIn),
         el("div", { class: "field" }, el("label", { text: "Label" }), labelIn),
+        el("div", { class: "field", style: "flex:2 1 200px" }, el("label", { text: "Model filter (optional, comma-separated, * suffix = prefix)" }), filterIn),
         addBtn
       )
     );
@@ -1277,18 +1279,32 @@
             } catch (err) { toast(err.message, true); }
           }
         });
+        var filterBtn = el("button", {
+          class: "btn small", text: "Filter",
+          title: "Scope this key to specific upstream models (comma-separated, * suffix = prefix); empty serves every model",
+          onclick: async function () {
+            var next = window.prompt("Model filter for this key (comma-separated upstream model IDs, e.g. kimi-k3.2-flash,kimi-*; empty = all models)", k.model_filter || "");
+            if (next === null) return;
+            try {
+              await api("/api/admin/keys/" + k.id, { method: "PATCH", body: { model_filter: next.trim() } });
+              toast("Model filter updated");
+              await loadAdminKeys(); renderShell();
+            } catch (err) { toast(err.message, true); }
+          }
+        });
         var checked = k.last_checked_at ? fmtTime(k.last_checked_at) : "never";
         var used = k.last_used_at ? fmtTime(k.last_used_at) : "never";
         return el("tr", null,
           el("td", null, el("div", null, k.label), el("div", { class: "muted mono", style: "font-size:11px", text: k.key_hint })),
           el("td", null, keyStatusBadge(k)),
+          el("td", { class: "muted mono", style: "font-size:11px", text: k.model_filter || "all models" }),
           el("td", { class: "muted", style: "font-size:11px", text: checked + (k.last_error_code ? " · " + k.last_error_code : "") }),
           el("td", { class: "muted", style: "font-size:11px", text: used }),
-          el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, testBtn, toggleBtn, revokeBtn))
+          el("td", null, el("div", { style: "display:flex;gap:6px;justify-content:flex-end" }, testBtn, filterBtn, toggleBtn, revokeBtn))
         );
       });
       listWrap.appendChild(el("div", { class: "table-wrap" }, el("table", null,
-        el("thead", null, el("tr", null, el("th", { text: "Key" }), el("th", { text: "Status" }), el("th", { text: "Last check" }), el("th", { text: "Last used" }), el("th", null))),
+        el("thead", null, el("tr", null, el("th", { text: "Key" }), el("th", { text: "Status" }), el("th", { text: "Model filter" }), el("th", { text: "Last check" }), el("th", { text: "Last used" }), el("th", null))),
         el("tbody", null, rows)
       )));
     }
@@ -1397,6 +1413,7 @@
     var priceCacheRead = el("input", { type: "text", placeholder: "e.g. 0.50 (0 = input price)", value: editing ? fmtPriceInput(editing.price_cache_read_micro) : "", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
     var priceCacheWrite = el("input", { type: "text", placeholder: "e.g. 2.50 (0 = input price)", value: editing ? fmtPriceInput(editing.price_cache_write_micro) : "", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
     var rateIn = el("input", { type: "text", placeholder: "1.0000 = list, 0.80 = 8折", value: editing ? bpsToRate(editing.discount_bps) : "1", oninput: function (ev) { ev.target.value = ev.target.value.replace(/[^\d.]/g, ""); } });
+    var tempAllowedIn = el("input", { type: "text", placeholder: "e.g. 0, 0.6, 1 (empty = no whitelist)", value: editing && editing.temperature_allowed && editing.temperature_allowed.length ? editing.temperature_allowed.join(", ") : "" });
     var groupSel = el("select", null, adminGroupOptions(editing && editing.group_id ? editing.group_id : ""));
     var caps = editing && editing.capabilities ? editing.capabilities : { chat: true, tools: false, vision: false, embedding: false };
     var chatCb = checkWrap("chat", caps.chat);
@@ -1420,6 +1437,12 @@
         if (pinMicro === null || poutMicro === null || pcacheReadMicro === null || pcacheWriteMicro === null) { toast("Price must be a non-negative number with up to 6 decimals (CNY per 1M tokens)", true); return; }
         var bps = parseRateToBps(rateIn.value);
         if (bps === null) { toast("Discount must be between 0.0001 and 1.0000 (e.g. 0.80), up to 4 decimals", true); return; }
+        var tempAllowed = null;
+        var rawTemp = tempAllowedIn.value.trim();
+        if (rawTemp) {
+          tempAllowed = rawTemp.split(",").map(function (s) { return Number(s.trim()); });
+          if (tempAllowed.some(function (v) { return !isFinite(v) || v < 0 || v > 2; })) { toast("Temperature whitelist must be numbers between 0 and 2, e.g. 0, 0.6, 1", true); return; }
+        }
         saveBtn.disabled = true;
         try {
           var body = {
@@ -1436,7 +1459,8 @@
             price_output_micro: poutMicro,
             price_cache_read_micro: pcacheReadMicro,
             price_cache_write_micro: pcacheWriteMicro,
-            discount_bps: bps
+            discount_bps: bps,
+            temperature_allowed: tempAllowed === null ? [] : tempAllowed
           };
           if (editing) {
             await api("/api/admin/models/" + editing.id, { method: "PATCH", body: body });
@@ -1475,7 +1499,8 @@
       ),
       el("div", { class: "form-grid", style: "margin-top:10px" },
         fieldWrap("Discount (1 = list, 0.80 = 8折)", rateIn),
-        fieldWrap("Model group", groupSel)
+        fieldWrap("Model group", groupSel),
+        fieldWrap("Temperature whitelist (optional)", tempAllowedIn)
       ),
       el("p", { class: "muted", style: "margin:8px 0 0;font-size:12px", text: "Public ID: the model name callers pass as \"model\" and see in GET /v1/models; only models with a Public ID are published on the 模型广场 Model square (which shows just the model name, price and discount — never the upstream model ID). Leave it empty to keep the model addressable only as provider/model_id. Give several models (across channels or model variants) the same public ID to serve them under one name — requests try them by priority (lower first), then provider, then model ID, falling back to the next on rate limits or errors. \"auto\" is reserved. The upstream model ID sent to the provider is never changed. Pricing: free when all four prices are 0, otherwise every call is billed to the user's wallet. \"Free tier model\" is only a display/pricing hint for the model square. Set all prices to 0 for an unbilled model. Cache prices: 0 means no separate cache price — cached tokens fall back to the input price (e.g. a prompt-cache read costs the same as a fresh input token). Discount applies to the whole subtotal. Effective discount priority: special discount > group discount (if enabled) > model discount > list price. Group and special discounts override the model-level value without multiplying." }),
       el("div", { class: "row", style: "margin-top:12px;align-items:center" },
