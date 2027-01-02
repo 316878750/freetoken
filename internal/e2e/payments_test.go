@@ -38,15 +38,24 @@ func TestPaymentsSelfServicePlanUpgrade(t *testing.T) {
 	// --- mock TronGrid -------------------------------------------------------
 	var tronMu sync.Mutex
 	var transfers []map[string]any
+	tronBlocks := map[string]int64{}
+	tronNowBlock := int64(50_000_000)
 	tron := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.URL.Path, "/v1/accounts/") || !strings.HasSuffix(r.URL.Path, "/transactions/trc20") {
-			http.NotFound(w, r)
-			return
-		}
+		w.Header().Set("Content-Type", "application/json")
 		tronMu.Lock()
 		defer tronMu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": transfers})
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/wallet/getnowblock":
+			_ = json.NewEncoder(w).Encode(map[string]any{"block_header": map[string]any{"raw_data": map[string]any{"number": tronNowBlock}}})
+		case r.Method == http.MethodPost && r.URL.Path == "/wallet/gettransactioninfobyid":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"blockNumber": tronBlocks[body["value"]], "receipt": map[string]any{"result": "SUCCESS"}})
+		case strings.Contains(r.URL.Path, "/v1/accounts/") && strings.HasSuffix(r.URL.Path, "/transactions/trc20"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": transfers})
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer tron.Close()
 
@@ -136,6 +145,7 @@ func TestPaymentsSelfServicePlanUpgrade(t *testing.T) {
 	e.cfg.PlanPrices = config.DefaultPlanPrices()
 	e.cfg.Crypto = config.CryptoConfig{
 		Address: "TTestAddress1234567890123456789012", RateMicro: 1_000_000, TronGridURL: tron.URL,
+		TRC20Confirmations: 19,
 	}
 	e.cfg.WeChat = config.WeChatConfig{
 		MchID: wechatMchID, AppID: wechatAppID, APIV3Key: wechatV3Key, SerialNo: wechatSerial,
@@ -234,6 +244,15 @@ func TestPaymentsSelfServicePlanUpgrade(t *testing.T) {
 		"block_timestamp": time.Now().UnixMilli(), "from": "TSender", "to": e.cfg.Crypto.Address,
 		"type": "Transfer", "value": micro,
 	})
+	tronBlocks["txhash_usdt_1"] = tronNowBlock - 4 // only 5 confirmations (< 19)
+	tronMu.Unlock()
+	// Under-confirmed transfer must not settle the order (F-3).
+	status, body = user.do(http.MethodPost, e.console.URL+"/api/orders/"+orderID+"/check", nil, csrfHeader)
+	if status != http.StatusOK || decodeMap(t, body)["order"].(map[string]any)["status"] != "pending" {
+		t.Fatalf("under-confirmed TRC20 transfer must stay pending: %d %s", status, body)
+	}
+	tronMu.Lock()
+	tronBlocks["txhash_usdt_1"] = tronNowBlock - 25 // 26 confirmations >= 19
 	tronMu.Unlock()
 	status, body = user.do(http.MethodPost, e.console.URL+"/api/orders/"+orderID+"/check", nil, csrfHeader)
 	if status != http.StatusOK {
@@ -277,6 +296,7 @@ func TestPaymentsSelfServicePlanUpgrade(t *testing.T) {
 		"block_timestamp": time.Now().UnixMilli(), "from": "TSender", "to": e.cfg.Crypto.Address,
 		"type": "Transfer", "value": amountToMicro(t, renewal["crypto_amount"].(string)),
 	})
+	tronBlocks["txhash_usdt_2"] = tronNowBlock - 25
 	tronMu.Unlock()
 	status, body = user.do(http.MethodPost, e.console.URL+"/api/orders/"+renewalID+"/check", nil, csrfHeader)
 	if status != http.StatusOK || decodeMap(t, body)["order"].(map[string]any)["status"] != "paid" {

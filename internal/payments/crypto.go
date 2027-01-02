@@ -1,8 +1,10 @@
 package payments
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -52,10 +54,84 @@ type tronTransfer struct {
 	Value          string `json:"value"`
 }
 
+func (s *Service) tronPost(ctx context.Context, base, path string, body any, out any) error {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(base, "/")+path, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	if s.cfg.Crypto.TronAPIKey != "" {
+		req.Header.Set("TRON-PRO-API-KEY", s.cfg.Crypto.TronAPIKey)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return &Error{Status: http.StatusBadGateway, Code: "payment_provider_error", Message: "TRON grid is unreachable"}
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		s.logger.Warn("trongrid wallet rpc failed", "path", path, "status", resp.StatusCode, "body", string(data))
+		return &Error{Status: http.StatusBadGateway, Code: "payment_provider_error", Message: "TRON grid query failed"}
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return &Error{Status: http.StatusBadGateway, Code: "payment_provider_error", Message: "TRON grid returned an unreadable response"}
+	}
+	return nil
+}
+
+func (s *Service) tronNowBlock(ctx context.Context, base string) (int64, error) {
+	var out struct {
+		BlockHeader struct {
+			RawData struct {
+				Number int64 `json:"number"`
+			} `json:"raw_data"`
+		} `json:"block_header"`
+	}
+	if err := s.tronPost(ctx, base, "/wallet/getnowblock", map[string]any{}, &out); err != nil {
+		return 0, err
+	}
+	if out.BlockHeader.RawData.Number <= 0 {
+		return 0, &Error{Status: http.StatusBadGateway, Code: "payment_provider_error", Message: "TRON grid returned an invalid block height"}
+	}
+	return out.BlockHeader.RawData.Number, nil
+}
+
+// tronTxConfirmation returns (confirmed, err): confirmed is false when the
+// transaction failed on-chain, is not yet in a block, or has fewer than
+// required confirmations.
+func (s *Service) tronTxConfirmation(ctx context.Context, base, txID string, nowBlock int64, required int) (bool, error) {
+	if txID == "" {
+		return false, nil
+	}
+	var out struct {
+		BlockNumber int64 `json:"blockNumber"`
+		Receipt     struct {
+			Result string `json:"result"`
+		} `json:"receipt"`
+	}
+	if err := s.tronPost(ctx, base, "/wallet/gettransactioninfobyid", map[string]string{"value": txID}, &out); err != nil {
+		return false, err
+	}
+	if out.Receipt.Result != "" && !strings.EqualFold(out.Receipt.Result, "SUCCESS") {
+		return false, nil
+	}
+	if out.BlockNumber <= 0 || out.BlockNumber > nowBlock {
+		return false, nil
+	}
+	conf := nowBlock - out.BlockNumber + 1
+	return conf >= int64(required), nil
+}
+
 // cryptoCheck scans the receiving address' recent TRC20 transfers for the
 // order's exact amount and settles the order when found. Matching is on
-// (contract, to, exact value, block timestamp after order creation), which is
-// why every pending order carries a unique micro-unit offset.
+// (contract, to, exact value, block timestamp after order creation, execution
+// result and confirmation depth), which is why every pending order carries a
+// unique micro-unit offset.
 func (s *Service) cryptoCheck(ctx context.Context, order *store.PaymentOrder) (bool, error) {
 	expected, ok := parseAmountMicro(order.CryptoAmount)
 	if !ok || expected <= 0 {
@@ -94,11 +170,20 @@ func (s *Service) cryptoCheck(ctx context.Context, order *store.PaymentOrder) (b
 	if err := json.Unmarshal(data, &out); err != nil {
 		return false, &Error{Status: http.StatusBadGateway, Code: "payment_provider_error", Message: "TRON grid returned an unreadable response"}
 	}
+	contract := cryptoContract(order.Provider)
+	requiredConf := s.cfg.Crypto.TRC20Confirmations
+	var nowBlock int64
+	var nowBlockLoaded bool
 	for _, t := range out.Data {
 		if t.Type != "" && t.Type != "Transfer" {
 			continue
 		}
 		if t.To != order.PayAddress {
+			continue
+		}
+		// Verify the token contract and decimals on each returned record rather
+		// than trusting the query parameter alone.
+		if t.TokenInfo.Address != contract || (t.TokenInfo.Decimals != 0 && t.TokenInfo.Decimals != 6) {
 			continue
 		}
 		if t.BlockTimestamp < minTS {
@@ -109,6 +194,22 @@ func (s *Service) cryptoCheck(ctx context.Context, order *store.PaymentOrder) (b
 		value, perr := strconv.ParseInt(t.Value, 10, 64)
 		if perr != nil || value != expected {
 			continue
+		}
+		if requiredConf > 0 {
+			if !nowBlockLoaded {
+				nowBlock, err = s.tronNowBlock(ctx, base)
+				if err != nil {
+					return false, err
+				}
+				nowBlockLoaded = true
+			}
+			okConf, err := s.tronTxConfirmation(ctx, base, t.TransactionID, nowBlock, requiredConf)
+			if err != nil {
+				return false, err
+			}
+			if !okConf {
+				continue
+			}
 		}
 		paid, err := s.store.MarkPaymentOrderPaid(ctx, order.ID, "", t.TransactionID)
 		if err != nil {
@@ -134,16 +235,72 @@ func (s *Service) cryptoCheck(ctx context.Context, order *store.PaymentOrder) (b
 type ethTransfer struct {
 	Hash            string `json:"hash"`
 	TimeStamp       string `json:"timeStamp"`
+	BlockNumber     string `json:"blockNumber"`
+	Confirmations   string `json:"confirmations"`
 	To              string `json:"to"`
 	ContractAddress string `json:"contractAddress"`
 	Value           string `json:"value"`
 	TokenDecimal    string `json:"tokenDecimal"`
 }
 
+func parseChainBlockNumber(raw string) (int64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	base := 10
+	if strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X") {
+		base = 16
+		raw = raw[2:]
+	}
+	n, err := strconv.ParseInt(raw, base, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func (s *Service) ethLatestBlock(ctx context.Context) (int64, error) {
+	q := url.Values{}
+	q.Set("module", "proxy")
+	q.Set("action", "eth_blockNumber")
+	if s.cfg.Crypto.ERC20APIKey != "" {
+		q.Set("apikey", s.cfg.Crypto.ERC20APIKey)
+	}
+	endpoint := strings.TrimRight(s.cfg.Crypto.ERC20APIURL, "/") + "?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return 0, &Error{Status: http.StatusBadGateway, Code: "payment_provider_error", Message: "ERC20 explorer is unreachable"}
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		s.logger.Warn("erc20 block number query failed", "status", resp.StatusCode, "body", string(data))
+		return 0, &Error{Status: http.StatusBadGateway, Code: "payment_provider_error", Message: "ERC20 explorer query failed"}
+	}
+	var out struct {
+		Result string `json:"result"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return 0, fmt.Errorf("decode eth_blockNumber: %w", err)
+	}
+	n, ok := parseChainBlockNumber(out.Result)
+	if !ok || n <= 0 {
+		return 0, &Error{Status: http.StatusBadGateway, Code: "payment_provider_error", Message: "ERC20 explorer returned an invalid block height"}
+	}
+	return n, nil
+}
+
 // cryptoCheckERC20 scans the receiving address' recent ERC20 transfers through
 // an Etherscan-compatible explorer API for the order's exact amount and
 // settles the order when found. Matching mirrors the TRC20 check: contract,
-// recipient, exact base-unit value and timestamp after order creation.
+// recipient, exact base-unit value, timestamp after order creation and
+// sufficient block confirmations.
 func (s *Service) cryptoCheckERC20(ctx context.Context, order *store.PaymentOrder) (bool, error) {
 	expected, ok := parseAmountMicro(order.CryptoAmount)
 	if !ok || expected <= 0 {
@@ -196,6 +353,9 @@ func (s *Service) cryptoCheckERC20(ctx context.Context, order *store.PaymentOrde
 		return false, nil
 	}
 	minTS := order.CreatedAt.Add(-2 * time.Minute).Unix()
+	requiredConf := s.cfg.Crypto.ERC20Confirmations
+	var latestBlock int64
+	var latestLoaded bool
 	for _, t := range transfers {
 		if !strings.EqualFold(t.To, order.PayAddress) {
 			continue
@@ -213,6 +373,26 @@ func (s *Service) cryptoCheckERC20(ctx context.Context, order *store.PaymentOrde
 		value, perr := strconv.ParseInt(t.Value, 10, 64)
 		if perr != nil || value != expected {
 			continue
+		}
+		if requiredConf > 0 {
+			confirmed := false
+			if blk, ok := parseChainBlockNumber(t.BlockNumber); ok {
+				if !latestLoaded {
+					latestBlock, err = s.ethLatestBlock(ctx)
+					if err != nil {
+						return false, err
+					}
+					latestLoaded = true
+				}
+				if blk > 0 && blk <= latestBlock {
+					confirmed = (latestBlock - blk + 1) >= int64(requiredConf)
+				}
+			} else if conf, perr := strconv.ParseInt(strings.TrimSpace(t.Confirmations), 10, 64); perr == nil && conf >= 0 {
+				confirmed = conf >= int64(requiredConf)
+			}
+			if !confirmed {
+				continue
+			}
 		}
 		paid, err := s.store.MarkPaymentOrderPaid(ctx, order.ID, "", t.Hash)
 		if err != nil {

@@ -11,7 +11,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -27,7 +27,7 @@ jobs:
         run: go vet ./...
 
       - name: Test (unit + embedded-postgres e2e)
-        run: go test ./... -timeout 8m
+        run: go test ./... -timeout 15m
 
       - name: Vulnerability scan
         run: |

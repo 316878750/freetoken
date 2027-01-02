@@ -6,7 +6,7 @@ build:
 	go build -o $(BINARY) ./cmd/freetoken
 
 test:
-	go test ./... -timeout 8m
+	go test ./... -timeout 15m
 
 vet:
 	go vet ./...

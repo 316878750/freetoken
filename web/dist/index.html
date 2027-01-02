@@ -533,11 +533,25 @@
   }
 
   function adminTwoFABlocked() {
-    return !!(state.user && state.user.role === "admin" && state.authFeatures && state.authFeatures.admin_2fa_required && !state.user.totp_enabled);
+    return !!(state.user && state.user.role === "admin" && state.authFeatures && state.authFeatures.admin_2fa_required && (!state.user.totp_enabled || !state.sessionTOTPVerified));
   }
 
   function renderAdminTwoFAGate(main) {
     main.appendChild(el("div", { class: "page-head" }, el("h1", { text: "Two-factor authentication required" })));
+    if (state.user.totp_enabled && !state.sessionTOTPVerified) {
+      main.appendChild(el("div", { class: "card" },
+        el("p", { text: "Your account has 2FA enabled, but this session was started with a password only. Sign out and sign back in with your authenticator code to unlock the admin console." }),
+        el("div", { class: "row" },
+          el("button", { class: "btn primary", type: "button", text: "Sign out and sign in again", onclick: async function () {
+            try { await api("/api/auth/logout", { method: "POST" }); } catch (e) {}
+            state.user = null; state.sessionTOTPVerified = false;
+            renderAuth("login");
+          } }),
+          el("button", { class: "btn", type: "button", text: "Go to Account settings", onclick: function () { state.section = "account"; renderShell(); } })
+        )
+      ));
+      return;
+    }
     main.appendChild(el("div", { class: "card" },
       el("p", { text: "This deployment enforces two-factor authentication for administrator accounts. Enable TOTP 2FA in your account settings to unlock the admin console." }),
       el("button", { class: "btn primary", type: "button", text: "Go to Account settings", onclick: function () { state.section = "account"; renderShell(); } })
@@ -625,6 +639,7 @@
     ]);
     state.summary = results[0];
     if (results[0] && results[0].user) state.user = results[0].user;
+    if (results[0] && typeof results[0].session_totp_verified === "boolean") state.sessionTOTPVerified = results[0].session_totp_verified;
     state.catalog = results[1];
     state.tokens = results[2].tokens || [];
     state.usage = results[3];
@@ -3156,11 +3171,12 @@
     var twofaBody;
     if (u.totp_enabled) {
       var disPw = el("input", { type: "password", autocomplete: "current-password", placeholder: "Current password" });
+      var disCode = el("input", { type: "text", autocomplete: "one-time-code", placeholder: "6-digit code or recovery code" });
       var disBtn = el("button", { class: "btn danger", type: "button", text: "Disable 2FA" });
       disBtn.addEventListener("click", async function () {
         disBtn.disabled = true;
         try {
-          await api("/api/auth/2fa/disable", { method: "POST", body: { current_password: disPw.value } });
+          await api("/api/auth/2fa/disable", { method: "POST", body: { current_password: disPw.value, code: disCode.value.trim() } });
           toast("Two-factor authentication disabled");
           await refresh(); renderShell();
         } catch (err) { toast(err.message, true); disBtn.disabled = false; }
@@ -3168,7 +3184,8 @@
       twofaBody = el("div", null,
         el("p", { class: "hint", text: "TOTP two-factor authentication is enabled for this account. A code from your authenticator app is required at every sign-in." }),
         el("div", { class: "row" },
-          el("div", { class: "field" }, el("label", { text: "Confirm with your password to disable" }), disPw),
+          el("div", { class: "field" }, el("label", { text: "Confirm your password" }), disPw),
+          el("div", { class: "field" }, el("label", { text: "Authenticator or recovery code" }), disCode),
           disBtn
         )
       );
@@ -3262,6 +3279,7 @@
     try {
       var me = await api("/api/me");
       state.user = me.user;
+      state.sessionTOTPVerified = !!me.session_totp_verified;
       await refresh();
       renderShell();
     } catch (err) {

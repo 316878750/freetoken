@@ -129,14 +129,19 @@ func (s *Store) AdminAdjust(ctx context.Context, userID, amountMicro int64, note
 	return w, nil
 }
 
-// HoldWallet conditionally debits the balance and records a hold for the
-// request. Returns false when the balance is insufficient.
+// HoldWallet conditionally sets a hold for the request to amountMicro. Calling
+// it twice for the same request never double-debits the balance.
 func (s *Store) HoldWallet(ctx context.Context, requestID uuid.UUID, userID, amountMicro int64) (bool, error) {
-	if amountMicro < 0 {
+	return s.AdjustWalletHold(ctx, requestID, userID, amountMicro)
+}
+
+// AdjustWalletHold atomically reconciles the hold for requestID to targetMicro:
+// positive deltas top up the hold (only when the remaining balance covers the
+// difference), negative deltas shrink it and targetMicro == 0 releases it. On
+// insufficient balance the transaction rolls back and (false, nil) is returned.
+func (s *Store) AdjustWalletHold(ctx context.Context, requestID uuid.UUID, userID, targetMicro int64) (bool, error) {
+	if targetMicro < 0 {
 		return false, errors.New("hold amount must not be negative")
-	}
-	if amountMicro == 0 {
-		return true, nil
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -144,17 +149,43 @@ func (s *Store) HoldWallet(ctx context.Context, requestID uuid.UUID, userID, amo
 	}
 	defer tx.Rollback(ctx)
 
-	tag, err := tx.Exec(ctx, `update user_wallets set balance_micro = balance_micro - $2, updated_at = now()
-		where user_id = $1 and balance_micro >= $2`, userID, amountMicro)
-	if err != nil {
+	var current int64
+	err = tx.QueryRow(ctx, `select amount_micro from wallet_holds where request_id = $1 and user_id = $2 for update`, requestID, userID).Scan(&current)
+	if errors.Is(err, pgx.ErrNoRows) {
+		current = 0
+	} else if err != nil {
 		return false, err
 	}
-	if tag.RowsAffected() == 0 {
-		return false, nil
+	if current == targetMicro {
+		return true, tx.Commit(ctx)
 	}
-	if _, err := tx.Exec(ctx, `insert into wallet_holds (request_id, user_id, amount_micro) values ($1, $2, $3)
-		on conflict (request_id) do nothing`, requestID, userID, amountMicro); err != nil {
-		return false, err
+
+	delta := targetMicro - current
+	if delta > 0 {
+		tag, err := tx.Exec(ctx, `update user_wallets set balance_micro = balance_micro - $2, updated_at = now()
+			where user_id = $1 and balance_micro >= $2`, userID, delta)
+		if err != nil {
+			return false, err
+		}
+		if tag.RowsAffected() == 0 {
+			return false, nil // rollback keeps balance and hold unchanged
+		}
+	} else {
+		if _, err := tx.Exec(ctx, `update user_wallets set balance_micro = balance_micro + $2, updated_at = now()
+			where user_id = $1`, userID, -delta); err != nil {
+			return false, err
+		}
+	}
+
+	if targetMicro == 0 {
+		if _, err := tx.Exec(ctx, `delete from wallet_holds where request_id = $1`, requestID); err != nil {
+			return false, err
+		}
+	} else {
+		if _, err := tx.Exec(ctx, `insert into wallet_holds (request_id, user_id, amount_micro) values ($1, $2, $3)
+			on conflict (request_id) do update set amount_micro = excluded.amount_micro, created_at = now()`, requestID, userID, targetMicro); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
@@ -215,6 +246,60 @@ func (s *Store) SettleWallet(ctx context.Context, requestID uuid.UUID, userID, a
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+// ChargeWallet charges actualCostMicro directly to the wallet for a paid
+// request whose hold is missing (e.g. released unexpectedly). It is idempotent
+// per (request_id, kind='consume'): once a consume ledger row exists for the
+// request, further calls are no-ops. Returns true when it charged.
+func (s *Store) ChargeWallet(ctx context.Context, requestID uuid.UUID, userID, actualCostMicro, modelID int64) (bool, error) {
+	if actualCostMicro < 0 {
+		return false, errors.New("cost must not be negative")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+
+	// Lock the wallet row so concurrent fallback charges for the same user serialize.
+	var balance int64
+	err = tx.QueryRow(ctx, `select balance_micro from user_wallets where user_id = $1 for update`, userID).Scan(&balance)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if err := s.EnsureWalletTx(ctx, tx, userID); err != nil {
+			return false, err
+		}
+		balance = 0
+	} else if err != nil {
+		return false, err
+	}
+	var already bool
+	if err := tx.QueryRow(ctx, `select exists(select 1 from wallet_ledger where request_id = $1 and kind = 'consume')`, requestID).Scan(&already); err != nil {
+		return false, err
+	}
+	if already {
+		return false, nil
+	}
+	balance -= actualCostMicro
+	if _, err := tx.Exec(ctx, `update user_wallets set
+		balance_micro = balance_micro - $2, total_spent_micro = total_spent_micro + $2, updated_at = now()
+		where user_id = $1`, userID, actualCostMicro); err != nil {
+		return false, err
+	}
+	if actualCostMicro > 0 {
+		var modelArg any
+		if modelID > 0 {
+			modelArg = modelID
+		}
+		if _, err := tx.Exec(ctx, `insert into wallet_ledger (user_id, kind, amount_micro, balance_after_micro, catalog_model_id, request_id, note)
+			values ($1, 'consume', $2, $3, $4, $5, 'settled without hold')`, userID, -actualCostMicro, balance, modelArg, requestID); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ReleaseHold aborts a held request: the held amount returns to the balance

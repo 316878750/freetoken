@@ -228,6 +228,41 @@ func TestStorePricingBilling(t *testing.T) {
 		t.Fatalf("release stale holds: n=%d err=%v", n, err)
 	}
 
+	// --- AdjustWalletHold delta reconciliation + ChargeWallet idempotency ------
+	reqAdj := uuid.New()
+	if ok, err := e.st.AdjustWalletHold(ctx, reqAdj, dan.ID, 20_000); err != nil || !ok {
+		t.Fatalf("adjust hold 20k: ok=%v err=%v", ok, err)
+	}
+	if ok, err := e.st.AdjustWalletHold(ctx, reqAdj, dan.ID, 35_000); err != nil || !ok {
+		t.Fatalf("adjust hold 35k: ok=%v err=%v", ok, err)
+	}
+	if w, _ := e.st.GetWallet(ctx, dan.ID); w.BalanceMicro != 15_000 {
+		t.Fatalf("balance after hold top-up = %d, want 15000", w.BalanceMicro)
+	}
+	// Topping up beyond the remaining balance fails without changing the hold.
+	if ok, err := e.st.AdjustWalletHold(ctx, reqAdj, dan.ID, 60_000); err != nil || ok {
+		t.Fatalf("oversized hold top-up should fail: ok=%v err=%v", ok, err)
+	}
+	if ok, err := e.st.AdjustWalletHold(ctx, reqAdj, dan.ID, 0); err != nil || !ok {
+		t.Fatalf("adjust hold to 0: ok=%v err=%v", ok, err)
+	}
+	if w, _ := e.st.GetWallet(ctx, dan.ID); w.BalanceMicro != 50_000 {
+		t.Fatalf("balance after hold reconciliation = %d, want 50000", w.BalanceMicro)
+	}
+	// Direct fallback charge is idempotent per request_id.
+	reqCharge := uuid.New()
+	charged, err := e.st.ChargeWallet(ctx, reqCharge, eve.ID, 8, groqModel.ID)
+	if err != nil || !charged {
+		t.Fatalf("first ChargeWallet: charged=%v err=%v", charged, err)
+	}
+	charged, err = e.st.ChargeWallet(ctx, reqCharge, eve.ID, 8, groqModel.ID)
+	if err != nil || charged {
+		t.Fatalf("second ChargeWallet must be a no-op: charged=%v err=%v", charged, err)
+	}
+	if w, _ := e.st.GetWallet(ctx, eve.ID); w.BalanceMicro != 2 || w.TotalSpentMicro != 8 {
+		t.Fatalf("wallet after idempotent ChargeWallet = %+v, want balance 2 spent 8", w)
+	}
+
 	ledger, err := e.st.ListWalletLedger(ctx, dan.ID, 100)
 	if err != nil {
 		t.Fatal(err)

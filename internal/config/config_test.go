@@ -212,6 +212,16 @@ func TestLoadP1P2Options(t *testing.T) {
 	if cfg.Crypto.ERC20Enabled() || cfg.Crypto.ERC20APIURL != "https://api.etherscan.io/api" {
 		t.Fatalf("unexpected ERC20 defaults: %+v", cfg.Crypto)
 	}
+	if cfg.Crypto.TRC20Confirmations != 19 || cfg.Crypto.ERC20Confirmations != 12 {
+		t.Fatalf("unexpected confirmation defaults: %+v", cfg.Crypto)
+	}
+	envConf := validEnv()
+	envConf["FREETOKEN_CRYPTO_TRC20_CONFIRMATIONS"] = "0"
+	envConf["FREETOKEN_CRYPTO_ERC20_CONFIRMATIONS"] = "6"
+	cfgConf, err := LoadFrom(lookup(envConf))
+	if err != nil || cfgConf.Crypto.TRC20Confirmations != 0 || cfgConf.Crypto.ERC20Confirmations != 6 {
+		t.Fatalf("confirmation overrides failed: %v %+v", err, cfgConf.Crypto)
+	}
 
 	env := validEnv()
 	env["FREETOKEN_REGION"] = "cn"
@@ -245,6 +255,8 @@ func TestLoadP1P2Options(t *testing.T) {
 		{"FREETOKEN_ALERT_EMAILS", "not-an-email"},
 		{"FREETOKEN_CRYPTO_ERC20_ADDRESS", "TNotAnEVMAddress"},
 		{"FREETOKEN_CRYPTO_ERC20_API_URL", "ftp://x"},
+		{"FREETOKEN_CRYPTO_TRC20_CONFIRMATIONS", "-1"},
+		{"FREETOKEN_CRYPTO_ERC20_CONFIRMATIONS", "abc"},
 		{"FREETOKEN_REGION", "us"},
 	} {
 		bad := validEnv()

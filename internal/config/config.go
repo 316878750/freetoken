@@ -122,6 +122,10 @@ type CryptoConfig struct {
 	ERC20Address string
 	ERC20APIURL  string
 	ERC20APIKey  string
+	// Confirmations required before a crypto transfer is settled. 0 disables
+	// the confirmation-depth check (intended for local development/tests).
+	TRC20Confirmations int
+	ERC20Confirmations int
 }
 
 // Enabled reports whether TRC20 crypto payment is configured.
@@ -352,9 +356,26 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 	}
 
 	cfg.Crypto = CryptoConfig{
-		Address:     strings.TrimSpace(getenv("FREETOKEN_CRYPTO_ADDRESS")),
-		TronGridURL: strings.TrimSpace(getenv("FREETOKEN_CRYPTO_TRONGRID_URL")),
-		TronAPIKey:  strings.TrimSpace(getenv("FREETOKEN_CRYPTO_TRON_API_KEY")),
+		Address:            strings.TrimSpace(getenv("FREETOKEN_CRYPTO_ADDRESS")),
+		TronGridURL:        strings.TrimSpace(getenv("FREETOKEN_CRYPTO_TRONGRID_URL")),
+		TronAPIKey:         strings.TrimSpace(getenv("FREETOKEN_CRYPTO_TRON_API_KEY")),
+		TRC20Confirmations: 19,
+		ERC20Confirmations: 12,
+	}
+	for _, c := range []struct {
+		env  string
+		dest *int
+	}{
+		{"FREETOKEN_CRYPTO_TRC20_CONFIRMATIONS", &cfg.Crypto.TRC20Confirmations},
+		{"FREETOKEN_CRYPTO_ERC20_CONFIRMATIONS", &cfg.Crypto.ERC20Confirmations},
+	} {
+		if raw := strings.TrimSpace(getenv(c.env)); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 || n > 100000 {
+				return nil, fmt.Errorf("%s must be an integer between 0 and 100000 (0 disables confirmation checks), got %q", c.env, raw)
+			}
+			*c.dest = n
+		}
 	}
 	if cfg.Crypto.TronGridURL == "" {
 		cfg.Crypto.TronGridURL = "https://api.trongrid.io"

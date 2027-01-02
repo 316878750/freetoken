@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -101,10 +102,18 @@ type Gateway struct {
 	upstreamTimeout time.Duration
 	now             func() time.Time
 	alerts          *alerts.Service
+	logger          *slog.Logger
 }
 
 // SetAlerts attaches the alert service used to emit operational alerts.
 func (g *Gateway) SetAlerts(s *alerts.Service) { g.alerts = s }
+
+// SetLogger overrides the logger used for billing/operational error reporting.
+func (g *Gateway) SetLogger(l *slog.Logger) {
+	if l != nil {
+		g.logger = l
+	}
+}
 
 func (g *Gateway) fireAlert(rule, severity, message string, labels map[string]string, cooldown time.Duration) {
 	if g.alerts != nil {
@@ -122,6 +131,7 @@ func New(st *store.Store, v *vault.Vault, eg *egress.Guard, adapters upstream.Re
 		cooldown:        NewCooldown(),
 		upstreamTimeout: upstreamTimeout,
 		now:             time.Now,
+		logger:          slog.Default(),
 	}
 }
 
@@ -344,6 +354,7 @@ func (g *Gateway) execute(ctx context.Context, user store.User, token store.APIT
 	userPlatformDenied := false
 	insufficientBalance := false
 	walletHeld := false
+	heldMicro := int64(0)
 	// quotaLimit names the platform limit that denied the request (e.g.
 	// "RPM: 10 requests/min on the free plan"), surfaced to the client so a
 	// quota rejection never reads as a generic failure.
@@ -352,9 +363,11 @@ func (g *Gateway) execute(ctx context.Context, user store.User, token store.APIT
 	// Any error path that never produced an Outcome must release the hold so
 	// the user is not charged for a failed request.
 	defer func() {
-		if walletHeld && outcome == nil {
-			bg, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = g.store.ReleaseHold(bg, requestID)
+		if outcome == nil && (walletHeld || heldMicro > 0) {
+			bg, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			if err := g.releaseHoldRetry(bg, requestID); err != nil {
+				g.reportBillingError("release_hold_deferred", requestID, err)
+			}
 			cancel()
 		}
 	}()
@@ -364,10 +377,6 @@ func (g *Gateway) execute(ctx context.Context, user store.User, token store.APIT
 		}
 		if userPlatformDenied {
 			attempts = append(attempts, attemptOf(cand, "platform_quota_exceeded"))
-			continue
-		}
-		if insufficientBalance {
-			attempts = append(attempts, attemptOf(cand, "insufficient_balance"))
 			continue
 		}
 		key := cooldownKeyFor(cand)
@@ -436,29 +445,6 @@ func (g *Gateway) execute(ctx context.Context, user store.User, token store.APIT
 				continue
 			}
 			userPlatformConsumed = true
-
-			// Billable platform models hold a conservative amount from the
-			// user's wallet before the first upstream call. The hold is reused
-			// for subsequent candidates of the same request.
-			if !walletHeld && !cand.Pricing.Free() {
-				holdMaxTokens := maxTokensOf(chat)
-				if emb != nil {
-					holdMaxTokens = 0
-				}
-				hold := cand.Pricing.HoldMicro(int64(promptEst), holdMaxTokens)
-				if hold > 0 {
-					okHold, err := g.store.HoldWallet(ctx, requestID, user.ID, hold)
-					if err != nil {
-						return nil, attempts, err
-					}
-					if !okHold {
-						insufficientBalance = true
-						attempts = append(attempts, attemptOf(cand, "insufficient_balance"))
-						continue
-					}
-					walletHeld = true
-				}
-			}
 		}
 
 		// Per-key upstream quota windows.
@@ -535,14 +521,49 @@ func (g *Gateway) execute(ctx context.Context, user store.User, token store.APIT
 			Stream:   candChat.Stream && emb == nil,
 		}
 
-		var resp *upstream.Response
-		var callErr error
+		var embedder upstream.EmbeddingAdapter
 		if emb != nil {
-			embedder, ok := adapter.(upstream.EmbeddingAdapter)
+			var ok bool
+			embedder, ok = adapter.(upstream.EmbeddingAdapter)
 			if !ok {
 				attempts = append(attempts, attemptOf(cand, "embeddings_unsupported"))
 				continue
 			}
+		}
+
+		// Reconcile the wallet hold to THIS candidate's pricing immediately
+		// before calling upstream. Failover across free/paid tiers therefore
+		// always holds for paid candidates and releases holds for free ones.
+		// Insufficient balance only skips this candidate so cheaper or free
+		// fallback candidates remain reachable.
+		holdMaxTokens := maxTokensOf(chat)
+		if emb != nil {
+			holdMaxTokens = 0
+		}
+		wantHold := int64(0)
+		if !cand.Pricing.Free() {
+			wantHold = cand.Pricing.HoldMicro(int64(promptEst), holdMaxTokens)
+			if wantHold <= 0 {
+				wantHold = 1
+			}
+		}
+		if wantHold != heldMicro {
+			okHold, err := g.store.AdjustWalletHold(ctx, requestID, user.ID, wantHold)
+			if err != nil {
+				return nil, attempts, err
+			}
+			if !okHold {
+				insufficientBalance = true
+				attempts = append(attempts, attemptOf(cand, "insufficient_balance"))
+				continue
+			}
+			heldMicro = wantHold
+			walletHeld = wantHold > 0
+		}
+
+		var resp *upstream.Response
+		var callErr error
+		if emb != nil {
 			callCtx, cancel := context.WithTimeout(ctx, g.upstreamTimeout)
 			resp, callErr = embedder.Embeddings(callCtx, g.egress.Client(), upReq)
 			cancel()
@@ -632,6 +653,7 @@ func (g *Gateway) execute(ctx context.Context, user store.User, token store.APIT
 			Attempts:         attempts,
 			UpstreamAPIKeyID: upstreamAPIKeyID,
 			Pricing:          cand.Pricing,
+			HoldMicro:        heldMicro,
 			WalletHeld:       walletHeld,
 			QuirkNotes:       quirkNotes,
 		}, attempts, nil
@@ -694,8 +716,10 @@ func (g *Gateway) execute(ctx context.Context, user store.User, token store.APIT
 }
 
 // Finish records the final usage of a successful request. It uses its own
-// context so a disconnected client still gets accurate accounting.
-func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usage upstream.Usage, status, errCode string) {
+// context so a disconnected client still gets accurate accounting. Wallet
+// settlement/release and usage persistence are retried and surfaced through
+// logs, metrics and the returned error instead of being silently dropped.
+func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usage upstream.Usage, status, errCode string) error {
 	hadUsage := usage.PromptTokens > 0 || usage.CompletionTokens > 0
 	if usage.PromptTokens == 0 {
 		usage.PromptTokens = o.PromptEstimate
@@ -717,18 +741,30 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 	if usage.CacheReadTokens+usage.CacheWriteTokens > usage.PromptTokens {
 		usage.CacheWriteTokens = usage.PromptTokens - usage.CacheReadTokens
 	}
-	bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	bg, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	modelKey := o.Candidate.Model.ModelID
-	_ = g.store.AddPlatformOutputTokens(bg, *o.UpstreamAPIKeyID, modelKey, "minute", o.MinuteStart, usage.CompletionTokens)
-	_ = g.store.AddPlatformOutputTokens(bg, *o.UpstreamAPIKeyID, modelKey, "day", o.DayStart, usage.CompletionTokens)
-	_ = g.store.AddUserPlatformOutputTokens(bg, user.ID, "minute", o.MinuteStart, usage.CompletionTokens)
-	_ = g.store.AddUserPlatformOutputTokens(bg, user.ID, "day", o.DayStart, usage.CompletionTokens)
+	if o.UpstreamAPIKeyID != nil {
+		for _, window := range []string{"minute", "day"} {
+			start := o.MinuteStart
+			if window == "day" {
+				start = o.DayStart
+			}
+			if err := g.store.AddPlatformOutputTokens(bg, *o.UpstreamAPIKeyID, modelKey, window, start, usage.CompletionTokens); err != nil {
+				g.logQuotaError("platform_output_tokens", o.RequestID, err)
+			}
+			if err := g.store.AddUserPlatformOutputTokens(bg, user.ID, window, start, usage.CompletionTokens); err != nil {
+				g.logQuotaError("user_output_tokens", o.RequestID, err)
+			}
+		}
+	}
 
 	// Billing: paid models settle against the wallet hold; free models (all
-	// four prices zero) never touch the wallet.
+	// four prices zero) never charge the wallet and release any leftover hold
+	// from a previously attempted paid candidate.
 	var costMicro int64
+	var retErr error
 	discountBps := o.Pricing.DiscountBps
 	if discountBps <= 0 {
 		discountBps = 10000
@@ -739,17 +775,36 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 	outPrice := o.Pricing.OutputPriceMicro
 	cacheReadPrice := o.Pricing.CacheReadPriceMicro
 	cacheWritePrice := o.Pricing.CacheWritePriceMicro
-	if !o.Pricing.Free() {
+	if o.Pricing.Free() {
+		if err := g.releaseHoldRetry(bg, o.RequestID); err != nil {
+			g.reportBillingError("release_hold", o.RequestID, err)
+			retErr = errors.Join(retErr, err)
+		}
+	} else {
 		costMicro = o.Pricing.CostMicroWithCache(
 			int64(usage.PromptTokens), int64(usage.CacheReadTokens), int64(usage.CacheWriteTokens), int64(usage.CompletionTokens))
-		if o.WalletHeld {
-			if status != "ok" && !hadUsage {
-				// Upstream failed or the client went away before any usage
-				// was reported: release the hold in full, no charge.
-				_ = g.store.ReleaseHold(bg, o.RequestID)
-				costMicro = 0
-			} else {
-				_ = g.store.SettleWallet(bg, o.RequestID, user.ID, costMicro, modelID)
+		if status != "ok" && !hadUsage {
+			// Upstream failed or the client went away before any usage
+			// was reported: release the hold in full, no charge.
+			costMicro = 0
+			if err := g.releaseHoldRetry(bg, o.RequestID); err != nil {
+				g.reportBillingError("release_hold", o.RequestID, err)
+				retErr = errors.Join(retErr, err)
+			}
+		} else {
+			err := g.billingRetry(bg, func(ctx context.Context) error {
+				err := g.store.SettleWallet(ctx, o.RequestID, user.ID, costMicro, modelID)
+				if errors.Is(err, store.ErrNotFound) {
+					// Either a previous attempt committed (idempotent guard in
+					// ChargeWallet catches that) or the hold was lost; charge
+					// directly so a successful paid call is never free.
+					_, err = g.store.ChargeWallet(ctx, o.RequestID, user.ID, costMicro, modelID)
+				}
+				return err
+			})
+			if err != nil {
+				g.reportBillingError("settle_wallet", o.RequestID, err)
+				retErr = errors.Join(retErr, err)
 			}
 		}
 	}
@@ -768,7 +823,7 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 	}
 
 	tokenID := token.ID
-	_ = g.store.InsertUsageEvent(bg, store.UsageEvent{
+	evt := store.UsageEvent{
 		UserID:               user.ID,
 		APITokenID:           &tokenID,
 		UpstreamAPIKeyID:     o.UpstreamAPIKeyID,
@@ -789,11 +844,67 @@ func (g *Gateway) Finish(user store.User, token store.APIToken, o *Outcome, usag
 		CacheWriteTokens:     usage.CacheWriteTokens,
 		CacheReadPriceMicro:  cacheReadPrice,
 		CacheWritePriceMicro: cacheWritePrice,
+	}
+	if err := g.billingRetry(bg, func(ctx context.Context) error {
+		return g.store.InsertUsageEvent(ctx, evt)
+	}); err != nil {
+		g.reportBillingError("insert_usage_event", o.RequestID, err)
+		retErr = errors.Join(retErr, err)
+	}
+	return retErr
+}
+
+// billingRetry runs a wallet/usage DB operation up to 3 times with a short
+// linear backoff. Callers are responsible for making fn safe to re-run.
+func (g *Gateway) billingRetry(ctx context.Context, fn func(context.Context) error) error {
+	var err error
+	for attempt := 1; attempt <= 3; attempt++ {
+		err = fn(ctx)
+		if err == nil {
+			return nil
+		}
+		if attempt < 3 {
+			t := time.NewTimer(time.Duration(attempt) * 50 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		}
+	}
+	return err
+}
+
+func (g *Gateway) releaseHoldRetry(ctx context.Context, requestID uuid.UUID) error {
+	return g.billingRetry(ctx, func(ctx context.Context) error {
+		err := g.store.ReleaseHold(ctx, requestID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
 	})
 }
 
+func (g *Gateway) reportBillingError(op string, requestID uuid.UUID, err error) {
+	logger := g.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Error("billing operation failed after retries", "op", op, "request_id", requestID.String(), "error", err)
+	metrics.Default.Inc("freetoken_billing_errors_total", map[string]string{"op": op})
+}
+
+func (g *Gateway) logQuotaError(op string, requestID uuid.UUID, err error) {
+	logger := g.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Warn("post-request quota accounting failed", "op", op, "request_id", requestID.String(), "error", err)
+}
+
 func (g *Gateway) recordFailure(user store.User, token store.APIToken, cand Candidate, requestID uuid.UUID, promptEst, latency int, status, errCode string) {
-	bg, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tokenID := token.ID
 	var upstreamAPIKeyPtr *uuid.UUID
@@ -801,7 +912,7 @@ func (g *Gateway) recordFailure(user store.User, token store.APIToken, cand Cand
 		id := cand.UpstreamAPIKey.ID
 		upstreamAPIKeyPtr = &id
 	}
-	_ = g.store.InsertUsageEvent(bg, store.UsageEvent{
+	evt := store.UsageEvent{
 		UserID:           user.ID,
 		APITokenID:       &tokenID,
 		UpstreamAPIKeyID: upstreamAPIKeyPtr,
@@ -813,7 +924,12 @@ func (g *Gateway) recordFailure(user store.User, token store.APIToken, cand Cand
 		LatencyMS:        latency,
 		Status:           status,
 		ErrorCode:        errCode,
-	})
+	}
+	if err := g.billingRetry(bg, func(ctx context.Context) error {
+		return g.store.InsertUsageEvent(ctx, evt)
+	}); err != nil {
+		g.reportBillingError("record_failure_event", requestID, err)
+	}
 	metrics.Default.Inc("freetoken_usage_events_total", map[string]string{"provider": cand.Provider.ID, "model": cand.Model.ModelID, "status": status})
 	metrics.Default.Inc("freetoken_upstream_errors_total", map[string]string{"provider": cand.Provider.ID, "code": errCodeOrStatus(errCode, status)})
 }

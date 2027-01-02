@@ -34,9 +34,15 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 			httpx.WriteError(w, http.StatusForbidden, "admin_required", "administrator role required")
 			return
 		}
-		if s.cfg.AdminRequire2FA && !u.TOTPEnabled {
-			httpx.WriteError(w, http.StatusForbidden, "admin_2fa_required", "administrator two-factor authentication is required; enable 2FA in Account first")
-			return
+		if s.cfg.AdminRequire2FA {
+			if !u.TOTPEnabled {
+				httpx.WriteError(w, http.StatusForbidden, "admin_2fa_required", "administrator two-factor authentication is required; enable 2FA in Account first")
+				return
+			}
+			if !sessionTOTPFrom(r.Context()) {
+				httpx.WriteError(w, http.StatusForbidden, "admin_2fa_required", "this session was not authenticated with 2FA; sign in again with your authenticator code")
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})

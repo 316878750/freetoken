@@ -371,10 +371,18 @@ func TestERC20CryptoPayment(t *testing.T) {
 	ercAddr := "0x1111111111111111111111111111111111111111"
 	var mu sync.Mutex
 	var txs []map[string]any
+	ethNowBlock := int64(25_000_000)
 	explorer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		if q.Get("module") == "proxy" && q.Get("action") == "eth_blockNumber" && q.Get("apikey") == "erc-key" {
+			mu.Lock()
+			b := ethNowBlock
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": "0x" + strconv.FormatInt(b, 16)})
+			return
+		}
 		if q.Get("module") != "account" || q.Get("action") != "tokentx" || q.Get("apikey") != "erc-key" {
-			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "0", "message": "NOTOK", "result": "bad params"})
 			return
 		}
@@ -397,6 +405,7 @@ func TestERC20CryptoPayment(t *testing.T) {
 	e.cfg.Crypto.ERC20Address = ercAddr
 	e.cfg.Crypto.ERC20APIURL = explorer.URL
 	e.cfg.Crypto.ERC20APIKey = "erc-key"
+	e.cfg.Crypto.ERC20Confirmations = 12
 
 	// Plans advertise ERC20 methods but not TRC20 (no TRON address).
 	u := userSession(t, e, "erc20@example.com")
@@ -443,10 +452,10 @@ func TestERC20CryptoPayment(t *testing.T) {
 	// An unrelated transfer (wrong amount or wrong token) must NOT settle it.
 	mu.Lock()
 	txs = append(txs, map[string]any{
-		"hash": "0xwrongamt", "timeStamp": strconv.FormatInt(time.Now().Unix(), 10), "to": ercAddr,
+		"hash": "0xwrongamt", "timeStamp": strconv.FormatInt(time.Now().Unix(), 10), "blockNumber": strconv.FormatInt(ethNowBlock-30, 10), "to": ercAddr,
 		"contractAddress": "0xdAC17F958D2ee523a2206206994597C13D831ec7", "value": strconv.FormatInt(microVal+1, 10), "tokenDecimal": "6",
 	}, map[string]any{
-		"hash": "0xwrongtoken", "timeStamp": strconv.FormatInt(time.Now().Unix(), 10), "to": ercAddr,
+		"hash": "0xwrongtoken", "timeStamp": strconv.FormatInt(time.Now().Unix(), 10), "blockNumber": strconv.FormatInt(ethNowBlock-30, 10), "to": ercAddr,
 		"contractAddress": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "value": strconv.FormatInt(microVal, 10), "tokenDecimal": "6",
 	})
 	mu.Unlock()
@@ -454,12 +463,20 @@ func TestERC20CryptoPayment(t *testing.T) {
 	if decodeMap(t, body)["order"].(map[string]any)["status"] != "pending" {
 		t.Fatalf("mismatched transfer must not settle order: %s", body)
 	}
-	// Now the exact USDT transfer.
+	// Now the exact USDT transfer, initially with only 3 confirmations (< 12).
 	mu.Lock()
-	txs = append(txs, map[string]any{
-		"hash": "0xexact-" + uuid.NewString()[:8], "timeStamp": strconv.FormatInt(time.Now().Unix(), 10), "to": ercAddr,
+	exactTx := map[string]any{
+		"hash": "0xexact-" + uuid.NewString()[:8], "timeStamp": strconv.FormatInt(time.Now().Unix(), 10), "blockNumber": strconv.FormatInt(ethNowBlock-2, 10), "to": ercAddr,
 		"contractAddress": "0xdAC17F958D2ee523a2206206994597C13D831ec7", "value": strconv.FormatInt(microVal, 10), "tokenDecimal": "6",
-	})
+	}
+	txs = append(txs, exactTx)
+	mu.Unlock()
+	_, body = u.do(http.MethodPost, e.console.URL+"/api/orders/"+orderID+"/check", map[string]any{}, csrfHeader)
+	if decodeMap(t, body)["order"].(map[string]any)["status"] != "pending" {
+		t.Fatalf("under-confirmed ERC20 transfer must stay pending: %s", body)
+	}
+	mu.Lock()
+	exactTx["blockNumber"] = strconv.FormatInt(ethNowBlock-20, 10) // 21 confirmations >= 12
 	mu.Unlock()
 	_, body = u.do(http.MethodPost, e.console.URL+"/api/orders/"+orderID+"/check", map[string]any{}, csrfHeader)
 	o := decodeMap(t, body)["order"].(map[string]any)
@@ -503,9 +520,42 @@ func TestAdminRequire2FA(t *testing.T) {
 	if err := e.st.EnableTOTP(context.Background(), u.ID, [][]byte{auth.HashRecoveryCode("code1")}); err != nil {
 		t.Fatal(err)
 	}
+	// F-5: the pre-existing password-only session must STILL be rejected even
+	// after totp_enabled became true in the database.
 	status, body = adm.do(http.MethodGet, e.console.URL+"/api/admin/overview", nil, nil)
+	if status != http.StatusForbidden || decodeMap(t, body)["error"].(map[string]any)["code"] != "admin_2fa_required" {
+		t.Fatalf("password-only session must not gain admin access when 2FA is enabled: %d %s", status, body)
+	}
+	_, body = adm.do(http.MethodGet, e.console.URL+"/api/me", nil, nil)
+	if decodeMap(t, body)["session_totp_verified"] != false {
+		t.Fatalf("password-only session must report session_totp_verified=false: %s", body)
+	}
+
+	// A fresh session that completes /2fa/verify is allowed.
+	jar, _ := cookiejar.New(nil)
+	fresh := &env{t: t, client: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
+	status, body = fresh.do(http.MethodPost, e.console.URL+"/api/auth/login", map[string]any{
+		"email": "root@example.com", "password": "root-long-passphrase-1",
+	}, nil)
+	if status != http.StatusOK || decodeMap(t, body)["twofa_required"] != true {
+		t.Fatalf("admin login should require 2FA: %d %s", status, body)
+	}
+	challenge, _ := decodeMap(t, body)["challenge"].(string)
+	code, err := auth.TOTPCode(secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, body = fresh.do(http.MethodPost, e.console.URL+"/api/auth/2fa/verify", map[string]any{"challenge": challenge, "code": code}, nil)
 	if status != http.StatusOK {
-		t.Fatalf("admin with 2FA should pass: %d %s", status, body)
+		t.Fatalf("2fa verify: %d %s", status, body)
+	}
+	_, body = fresh.do(http.MethodGet, e.console.URL+"/api/me", nil, nil)
+	if decodeMap(t, body)["session_totp_verified"] != true {
+		t.Fatalf("2FA session should report session_totp_verified=true: %s", body)
+	}
+	status, body = fresh.do(http.MethodGet, e.console.URL+"/api/admin/overview", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("admin session with 2FA verification should pass: %d %s", status, body)
 	}
 }
 

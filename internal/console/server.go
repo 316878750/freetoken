@@ -41,27 +41,29 @@ import (
 const sessionCookieName = "ft_session"
 
 type userKey struct{}
+type sessionTOTPKey struct{}
 
 // Server serves the console API and optional embedded web console.
 type Server struct {
-	store           *store.Store
-	vault           *vault.Vault
-	gateway         *gateway.Gateway
-	cfg             *config.Config
-	logger          *slog.Logger
-	loginLimiter    *ratelimit.Limiter
-	registerLimiter *ratelimit.Limiter
-	discoverLimiter *ratelimit.Limiter
-	orderLimiter    *ratelimit.Limiter
-	forgotLimiter   *ratelimit.Limiter
-	emailLimiter    *ratelimit.Limiter
-	twofaLimiter    *ratelimit.Limiter
-	payments        *payments.Service
-	mailer          *mailer.Mailer
-	alerts          *alerts.Service
-	health          *health.Checker
-	dummyHash       string
-	webFS           fs.FS
+	store            *store.Store
+	vault            *vault.Vault
+	gateway          *gateway.Gateway
+	cfg              *config.Config
+	logger           *slog.Logger
+	loginLimiter     *ratelimit.Limiter
+	registerLimiter  *ratelimit.Limiter
+	discoverLimiter  *ratelimit.Limiter
+	orderLimiter     *ratelimit.Limiter
+	forgotLimiter    *ratelimit.Limiter
+	emailLimiter     *ratelimit.Limiter
+	twofaLimiter     *ratelimit.Limiter
+	twofaMgmtLimiter *ratelimit.Limiter
+	payments         *payments.Service
+	mailer           *mailer.Mailer
+	alerts           *alerts.Service
+	health           *health.Checker
+	dummyHash        string
+	webFS            fs.FS
 }
 
 // Alerts returns the console's alert service so the gateway and background
@@ -75,23 +77,24 @@ func (s *Server) Health() *health.Checker { return s.health }
 func New(st *store.Store, v *vault.Vault, gw *gateway.Gateway, cfg *config.Config, logger *slog.Logger, webFS fs.FS) *Server {
 	dummy, _ := auth.HashPassword("freetoken-dummy-password-for-timing")
 	s := &Server{
-		store:           st,
-		vault:           v,
-		gateway:         gw,
-		cfg:             cfg,
-		logger:          logger,
-		loginLimiter:    ratelimit.New(20, 15*time.Minute),
-		registerLimiter: ratelimit.New(10, time.Hour),
-		discoverLimiter: ratelimit.New(30, time.Hour),
-		orderLimiter:    ratelimit.New(30, time.Hour),
-		forgotLimiter:   ratelimit.New(10, time.Hour),
-		emailLimiter:    ratelimit.New(5, time.Hour),
-		twofaLimiter:    ratelimit.New(30, 15*time.Minute),
-		payments:        payments.New(st, cfg, logger),
-		mailer:          mailer.New(cfg, logger),
-		alerts:          alerts.New(logger, cfg.AlertWebhookURL),
-		dummyHash:       dummy,
-		webFS:           webFS,
+		store:            st,
+		vault:            v,
+		gateway:          gw,
+		cfg:              cfg,
+		logger:           logger,
+		loginLimiter:     ratelimit.New(20, 15*time.Minute),
+		registerLimiter:  ratelimit.New(10, time.Hour),
+		discoverLimiter:  ratelimit.New(30, time.Hour),
+		orderLimiter:     ratelimit.New(30, time.Hour),
+		forgotLimiter:    ratelimit.New(10, time.Hour),
+		emailLimiter:     ratelimit.New(5, time.Hour),
+		twofaLimiter:     ratelimit.New(30, 15*time.Minute),
+		twofaMgmtLimiter: ratelimit.New(20, 10*time.Minute),
+		payments:         payments.New(st, cfg, logger),
+		mailer:           mailer.New(cfg, logger),
+		alerts:           alerts.New(logger, cfg.AlertWebhookURL),
+		dummyHash:        dummy,
+		webFS:            webFS,
 	}
 	s.health = health.New(st, gw, s.alerts, logger, cfg.HealthInterval)
 	// Alert email delivery: fired alerts are emailed through the configured
@@ -220,7 +223,7 @@ func (s *Server) sessionAuth(next http.Handler) http.Handler {
 			httpx.WriteError(w, http.StatusUnauthorized, "unauthenticated", "sign in first")
 			return
 		}
-		u, err := s.store.GetSessionUser(r.Context(), auth.HashToken(cookie.Value))
+		u, totpVerified, err := s.store.GetSessionUser(r.Context(), auth.HashToken(cookie.Value))
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				s.clearSessionCookie(w)
@@ -232,6 +235,7 @@ func (s *Server) sessionAuth(next http.Handler) http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), userKey{}, u)
+		ctx = context.WithValue(ctx, sessionTOTPKey{}, totpVerified)
 		metrics.NoteRequest(ctx, u.ID, "", "", "")
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -270,6 +274,11 @@ func (s *Server) originAllowed(origin string) bool {
 		}
 	}
 	return false
+}
+
+func sessionTOTPFrom(ctx context.Context) bool {
+	v, _ := ctx.Value(sessionTOTPKey{}).(bool)
+	return v
 }
 
 func userFrom(ctx context.Context) store.User {
@@ -356,7 +365,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	if err := s.startSession(w, r, u, ip); err != nil {
+	if err := s.startSession(w, r, u, ip, false); err != nil {
 		s.logger.Error("create session failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
@@ -419,7 +428,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if err := s.startSession(w, r, u, ip); err != nil {
+	if err := s.startSession(w, r, u, ip, false); err != nil {
 		s.logger.Error("create session failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
@@ -429,10 +438,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": u})
 }
 
-func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u store.User, ip string) error {
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u store.User, ip string, totpVerified bool) error {
 	plain, hash := auth.NewToken("", 32)
 	expires := time.Now().Add(s.cfg.SessionTTL)
-	if err := s.store.CreateSession(r.Context(), hash, u.ID, ip, r.UserAgent(), expires); err != nil {
+	if err := s.store.CreateSession(r.Context(), hash, u.ID, ip, r.UserAgent(), expires, totpVerified); err != nil {
 		return err
 	}
 	s.setSessionCookie(w, plain, expires)
@@ -449,7 +458,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": u, "limits": plans.For(u.Plan), "admin_2fa_required": s.cfg.AdminRequire2FA})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"user": u, "limits": plans.For(u.Plan), "admin_2fa_required": s.cfg.AdminRequire2FA, "session_totp_verified": sessionTOTPFrom(r.Context())})
 }
 
 // ---------------------------------------------------------------- catalog
@@ -612,11 +621,12 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
-		"user":          u,
-		"limits":        limits,
-		"tokens":        tokenCount,
-		"usage_last_7d": sum,
-		"wallet":        walletView(wallet, todaySpent),
+		"user":                  u,
+		"session_totp_verified": sessionTOTPFrom(r.Context()),
+		"limits":                limits,
+		"tokens":                tokenCount,
+		"usage_last_7d":         sum,
+		"wallet":                walletView(wallet, todaySpent),
 		"platform_usage": map[string]any{
 			"requests":      platformUsage.Requests,
 			"input_tokens":  platformUsage.InputTokens,

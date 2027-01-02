@@ -135,7 +135,7 @@ func (s *Store) DisableTOTP(ctx context.Context, userID int64) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `update users set totp_secret = '', totp_enabled = false where id = $1`, userID); err != nil {
+	if _, err := tx.Exec(ctx, `update users set totp_secret = '', totp_enabled = false, last_totp_step = 0 where id = $1`, userID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `delete from twofa_recovery_codes where user_id = $1`, userID); err != nil {
@@ -153,10 +153,14 @@ func (s *Store) CreateTwoFAChallenge(ctx context.Context, tokenHash []byte, user
 	return err
 }
 
-// GetTwoFAChallenge looks up a login challenge. ErrNotFound means unknown.
-func (s *Store) GetTwoFAChallenge(ctx context.Context, tokenHash []byte) (TwoFAChallenge, error) {
+// ClaimTwoFAAttempt atomically consumes one attempt of a 2FA challenge and
+// returns it when attempts remain. Concurrent requests cannot exceed maxAttempts:
+// ErrNotFound is returned once the limit is reached or the challenge is gone.
+func (s *Store) ClaimTwoFAAttempt(ctx context.Context, tokenHash []byte, maxAttempts int) (TwoFAChallenge, error) {
 	var c TwoFAChallenge
-	err := s.pool.QueryRow(ctx, `select user_id, expires_at, attempts from twofa_challenges where token_hash = $1`, tokenHash).
+	err := s.pool.QueryRow(ctx, `update twofa_challenges set attempts = attempts + 1
+		where token_hash = $1 and attempts < $2
+		returning user_id, expires_at, attempts`, tokenHash, maxAttempts).
 		Scan(&c.UserID, &c.ExpiresAt, &c.Attempts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return TwoFAChallenge{}, ErrNotFound
@@ -164,10 +168,25 @@ func (s *Store) GetTwoFAChallenge(ctx context.Context, tokenHash []byte) (TwoFAC
 	return c, err
 }
 
-// IncrementTwoFAChallengeAttempts records a failed verification attempt.
-func (s *Store) IncrementTwoFAChallengeAttempts(ctx context.Context, tokenHash []byte) error {
-	_, err := s.pool.Exec(ctx, `update twofa_challenges set attempts = attempts + 1 where token_hash = $1`, tokenHash)
-	return err
+// ConsumeTwoFAChallenge atomically deletes a challenge and returns its user id.
+// Only one concurrent winner can succeed, preventing double session creation.
+func (s *Store) ConsumeTwoFAChallenge(ctx context.Context, tokenHash []byte) (int64, error) {
+	var userID int64
+	err := s.pool.QueryRow(ctx, `delete from twofa_challenges where token_hash = $1 returning user_id`, tokenHash).Scan(&userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	return userID, err
+}
+
+// ClaimTOTPStep records a successfully used TOTP time step, rejecting replay of
+// the same step (or an older step already used). Returns false on replay.
+func (s *Store) ClaimTOTPStep(ctx context.Context, userID, step int64) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `update users set last_totp_step = $2 where id = $1 and last_totp_step < $2`, userID, step)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // DeleteTwoFAChallenge removes a challenge (after success or lockout).

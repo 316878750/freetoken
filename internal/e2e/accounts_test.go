@@ -385,6 +385,10 @@ func TestAccountSecurityFlow(t *testing.T) {
 	if u := enableRes["user"].(map[string]any); u["totp_enabled"] != true {
 		t.Fatalf("user should have totp_enabled=true: %v", u)
 	}
+	_, body = e.do(http.MethodGet, e.console.URL+"/api/me", nil, nil)
+	if decodeMap(t, body)["session_totp_verified"] != true {
+		t.Fatalf("session that just enabled 2FA should be marked totp_verified: %s", body)
+	}
 
 	// Logout, then login must stop at the 2FA challenge.
 	status, _ = e.do(http.MethodPost, e.console.URL+"/api/auth/logout", nil, csrfHeader)
@@ -411,7 +415,10 @@ func TestAccountSecurityFlow(t *testing.T) {
 	if status != http.StatusUnauthorized {
 		t.Fatalf("2fa verify wrong code: expected 401, got %d", status)
 	}
-	code, _ = auth.TOTPCode(secret, time.Now())
+	// Use the next 30s time step because the enable code's step was already
+	// claimed by TOTP replay protection.
+	nextStepTime := time.Unix((time.Now().Unix()/30+1)*30, 0).Add(time.Second)
+	code, _ = auth.TOTPCode(secret, nextStepTime)
 	status, body = e.do(http.MethodPost, e.console.URL+"/api/auth/2fa/verify", map[string]any{"challenge": challenge, "code": code}, nil)
 	if status != http.StatusOK {
 		t.Fatalf("2fa verify: %d %s", status, body)
@@ -448,19 +455,32 @@ func TestAccountSecurityFlow(t *testing.T) {
 	if status != http.StatusUnauthorized {
 		t.Fatalf("reused recovery code: expected 401, got %d", status)
 	}
-	// The same challenge can still be completed with a TOTP code.
-	code, _ = auth.TOTPCode(secret, time.Now())
-	status, body = e.do(http.MethodPost, e.console.URL+"/api/auth/2fa/verify", map[string]any{"challenge": challenge3, "code": code}, nil)
+	// Replaying the TOTP code from the earlier login step must fail (F-7).
+	status, _ = e.do(http.MethodPost, e.console.URL+"/api/auth/2fa/verify", map[string]any{"challenge": challenge3, "code": code}, nil)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("replayed TOTP code: expected 401, got %d", status)
+	}
+	// The same challenge can still be completed with a fresh recovery code.
+	status, body = e.do(http.MethodPost, e.console.URL+"/api/auth/2fa/verify", map[string]any{"challenge": challenge3, "code": recovery[1]}, nil)
 	if status != http.StatusOK {
 		t.Fatalf("2fa verify after failed recovery: %d %s", status, body)
 	}
 
-	// Disable 2FA requires the password.
-	status, _ = e.do(http.MethodPost, e.console.URL+"/api/auth/2fa/disable", map[string]any{"current_password": "wrong"}, csrfHeader)
+	// Disable 2FA requires the password AND a fresh TOTP/recovery code (F-7).
+	status, _ = e.do(http.MethodPost, e.console.URL+"/api/auth/2fa/disable", map[string]any{"current_password": "wrong", "code": recovery[2]}, csrfHeader)
 	if status != http.StatusForbidden {
 		t.Fatalf("disable 2fa with wrong password: expected 403, got %d", status)
 	}
-	status, body = e.do(http.MethodPost, e.console.URL+"/api/auth/2fa/disable", map[string]any{"current_password": pass3}, csrfHeader)
+	status, _ = e.do(http.MethodPost, e.console.URL+"/api/auth/2fa/disable", map[string]any{"current_password": pass3}, csrfHeader)
+	if status != http.StatusBadRequest {
+		t.Fatalf("disable 2fa without code: expected 400, got %d", status)
+	}
+	// A replayed TOTP code cannot be used to disable 2FA either.
+	status, _ = e.do(http.MethodPost, e.console.URL+"/api/auth/2fa/disable", map[string]any{"current_password": pass3, "code": code}, csrfHeader)
+	if status != http.StatusBadRequest {
+		t.Fatalf("disable 2fa with replayed code: expected 400, got %d", status)
+	}
+	status, body = e.do(http.MethodPost, e.console.URL+"/api/auth/2fa/disable", map[string]any{"current_password": pass3, "code": recovery[2]}, csrfHeader)
 	if status != http.StatusOK {
 		t.Fatalf("disable 2fa: %d %s", status, body)
 	}

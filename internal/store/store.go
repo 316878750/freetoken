@@ -178,18 +178,35 @@ func (s *Store) TouchLastLogin(ctx context.Context, id int64) error {
 
 // ---------------------------------------------------------------- sessions
 
-// CreateSession stores a hashed session token.
-func (s *Store) CreateSession(ctx context.Context, tokenHash []byte, userID int64, ip, userAgent string, expiresAt time.Time) error {
-	_, err := s.pool.Exec(ctx, `insert into sessions (token_hash, user_id, ip, user_agent, expires_at) values ($1, $2, nullif($3, '')::inet, $4, $5)`,
-		tokenHash, userID, ip, userAgent, expiresAt)
+// CreateSession stores a hashed session token and whether it completed 2FA.
+func (s *Store) CreateSession(ctx context.Context, tokenHash []byte, userID int64, ip, userAgent string, expiresAt time.Time, totpVerified bool) error {
+	_, err := s.pool.Exec(ctx, `insert into sessions (token_hash, user_id, ip, user_agent, expires_at, totp_verified) values ($1, $2, nullif($3, '')::inet, $4, $5, $6)`,
+		tokenHash, userID, ip, userAgent, expiresAt, totpVerified)
 	return err
 }
 
-// GetSessionUser resolves an active session to its user.
-func (s *Store) GetSessionUser(ctx context.Context, tokenHash []byte) (User, error) {
-	return scanUser(s.pool.QueryRow(ctx, `select u.id, u.email, u.password_hash, u.display_name, u.role, u.status, u.region, u.plan, u.plan_expires_at, u.email_verified_at, u.totp_enabled, u.totp_secret, u.created_at, u.last_login_at
+// GetSessionUser resolves an active session to its user and reports whether
+// the session itself completed a 2FA challenge.
+func (s *Store) GetSessionUser(ctx context.Context, tokenHash []byte) (user User, totpVerified bool, err error) {
+	err = s.pool.QueryRow(ctx, `select u.id, u.email, u.password_hash, u.display_name, u.role, u.status, u.region, u.plan, u.plan_expires_at, u.email_verified_at, u.totp_enabled, u.totp_secret, u.created_at, u.last_login_at, s.totp_verified
 		from sessions s join users u on u.id = s.user_id
-		where s.token_hash = $1 and s.revoked_at is null and s.expires_at > now() and u.status = 'active'`, tokenHash))
+		where s.token_hash = $1 and s.revoked_at is null and s.expires_at > now() and u.status = 'active'`, tokenHash).
+		Scan(&user.ID, &user.Email, &user.PasswordHash, &user.DisplayName, &user.Role, &user.Status, &user.Region, &user.Plan, &user.PlanExpiresAt, &user.EmailVerifiedAt, &user.TOTPEnabled, &user.TOTPSecret, &user.CreatedAt, &user.LastLoginAt, &totpVerified)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, false, ErrNotFound
+	}
+	if err != nil {
+		return User{}, false, err
+	}
+	user.Plan = effectivePlan(user.Plan, user.PlanExpiresAt)
+	return user, totpVerified, nil
+}
+
+// SetSessionTOTPVerified marks a session as having completed 2FA (used right
+// after the user enrols 2FA on that session).
+func (s *Store) SetSessionTOTPVerified(ctx context.Context, tokenHash []byte) error {
+	_, err := s.pool.Exec(ctx, `update sessions set totp_verified = true where token_hash = $1`, tokenHash)
+	return err
 }
 
 // RevokeSession marks a session as revoked.

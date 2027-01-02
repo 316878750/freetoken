@@ -187,14 +187,14 @@ curl http://localhost:8080/v1/models -H "Authorization: Bearer ft_..."
 - **修改密码**：`POST /api/auth/password/change`（需会话 + CSRF），校验当前密码与新密码强度（新密码不得与旧密码相同）；修改成功后保留当前会话、吊销该账号的其他所有会话，并写入审计 `auth.password_change`。
 - **忘记密码 / 重置**：`POST /api/auth/password/forgot` 按邮箱发送一次性重置链接（`?reset_token=...`，30 分钟有效，同一用户旧 token 立即失效），无论邮箱是否存在都返回相同的 200 文案以防账号枚举；`POST /api/auth/password/reset` 校验 token 后更新密码并吊销该用户全部会话。需配置 SMTP 才能实际发信，未配置时 forgot 仍返回 200 但仅记录日志、不创建 token；`GET /api/auth/features` 会暴露 `smtp_enabled` 供前端提示。
 - **邮箱验证**：`POST /api/auth/email/verify/send` 发送验证链接（`?verify_email=...`，24 小时有效，每用户每小时最多 5 封），`POST /api/auth/email/verify` 消费 token 并写入 `users.email_verified_at`。前端在 `boot()` 中识别 URL 里的 `verify_email` / `reset_token` 并自动完成验证或打开重置表单。
-- **TOTP 2FA（可选）**：`POST /api/auth/2fa/setup`（校验当前密码，生成 pending secret 与 `otpauth://` 链接）→ `POST /api/auth/2fa/enable`（校验 6 位 TOTP 后启用并一次性返回 10 个恢复码，库里只存 SHA-256）→ `POST /api/auth/2fa/disable`（校验当前密码）。启用后 `POST /api/auth/login` 在密码正确时不直接建会话，而是返回 `{twofa_required:true, challenge, expires_in:300}`；客户端再调用 `POST /api/auth/2fa/verify`（challenge + 6 位 TOTP 或恢复码）完成登录。challenge 5 分钟有效、最多 5 次尝试，恢复码一次性使用。
+- **TOTP 2FA（可选）**：`POST /api/auth/2fa/setup`（校验当前密码，生成 pending secret 与 `otpauth://` 链接）→ `POST /api/auth/2fa/enable`（校验 6 位 TOTP 后启用并一次性返回 10 个恢复码，库里只存 SHA-256；当前会话标记为已完成 2FA，该账号的其他所有会话立即吊销）→ `POST /api/auth/2fa/disable`（需**当前密码 + 未使用过的 TOTP 或恢复码**双重验证，前端禁用表单已同步要求填写验证码）。启用后 `POST /api/auth/login` 在密码正确时不直接建会话，而是返回 `{twofa_required:true, challenge, expires_in:300}`；客户端再调用 `POST /api/auth/2fa/verify`（challenge + 6 位 TOTP 或恢复码）完成登录并签发 `totp_verified = true` 的会话（迁移 `0016_security_hardening`）。challenge 5 分钟有效、**最多 5 次尝试**（`ClaimTwoFAAttempt` 原子预占计数，并发猜测不会超额；验证成功通过 `ConsumeTwoFAChallenge` 原子消费，同一 challenge 并发提交正确码也只会签发一个会话），恢复码一次性使用；`/2fa/enable`、`/2fa/disable` 按用户+操作限流 20 次/10 分钟，同一 TOTP 时间步通过 `users.last_totp_step` 拒绝重放（启用、登录验证、禁用均生效）。
 - **邮件发送**：`internal/mailer` 直接走 SMTP（`starttls` / `ssl` / `none`），配置 `FREETOKEN_SMTP_HOST`、`FREETOKEN_SMTP_FROM` 即启用；邮件中的链接基于 `FREETOKEN_CONSOLE_PUBLIC_URL` 拼接。
 
 ## 可观测性（/metrics、访问日志、告警）
 
 - **Prometheus 指标 `/metrics`**：数据面（`FREETOKEN_ADDR/metrics`）与控制面（`FREETOKEN_CONSOLE_ADDR/metrics`）均以 Prometheus 文本格式暴露指标（无第三方依赖，`internal/metrics`）：
   - HTTP：`freetoken_http_requests_total{plane,method,route,status}`、`freetoken_http_request_duration_seconds_sum/count{plane,route}`、`freetoken_http_response_bytes_total{plane}`（`route` 使用 chi 路由模板，避免原始路径导致基数爆炸）。
-  - 网关：`freetoken_usage_events_total{provider,model,status}`、`freetoken_tokens_total{provider,model,kind}`、`freetoken_cost_micro_total{provider,model}`、`freetoken_upstream_errors_total{provider,code}`。
+  - 网关：`freetoken_usage_events_total{provider,model,status}`、`freetoken_tokens_total{provider,model,kind}`、`freetoken_cost_micro_total{provider,model}`、`freetoken_upstream_errors_total{provider,code}`、`freetoken_billing_errors_total{op}`（钱包结算/释放、用量入库或 stale hold 回收在重试后仍失败的次数，同时输出 error 日志）。
   - 告警：`freetoken_alerts_total{rule,severity}`、`freetoken_alerts_last_fired_timestamp_seconds{rule}`。
   - DB 实时 gauge（每次抓取时刷新）：`freetoken_users_total`、`freetoken_api_tokens_active`、`freetoken_providers_enabled`、`freetoken_models_enabled`、`freetoken_payment_orders_pending`、`freetoken_usage_requests_24h`、`freetoken_usage_errors_24h`。
 - **结构化访问日志**：数据面与控制面所有请求在完成后输出一行 JSON `http_request`（slog）：`plane`、`method`、`path`、`route`、`status`、`bytes`、`duration_ms`、`ip`、`request_id`、`user_agent`；流式响应（SSE）保持 `http.Flusher` 不受影响。
@@ -250,8 +250,9 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 - **模型分组 Groups / 特殊折扣 Discounts / 用户管理 Users**：见上一节“计费、钱包与模型广场（阶段 C）”。
 - **订单 Orders 与套餐自助升级**：用户在 **账单 Billing** 页的 *Plans & upgrade* 卡片自助购买 `plus` / `pro` / `team`（每单 30 天，同套餐续费在现有到期时间上顺延 30 天），支持三类收款方式（订单金额以美元计价，`amount_micro` 为微美元、`currency = USD`）：**微信支付 Native 扫码**（`POST /api/orders` 返回 `code_url` 与服务端渲染的二维码，微信仅支持人民币结算，金额按 `FREETOKEN_WECHAT_CNY_RATE` 折算为人民币并在 `payment.pay_amount` / `payment.currency = CNY` 返回；支持主动查单 `POST /api/orders/{id}/check` 与 `POST /api/payments/wechat/notify` 回调，回调先用 API v3 key 解密再用签名查单二次确认后才开通）、**TRC20 USDT / USDC 转账**（按 `FREETOKEN_CRYPTO_USDT_RATE` 折算，并为每笔待支付订单附加唯一的微单位偏移量以便链上精确匹配；通过 TronGrid 查询 `to` 地址、合约与精确金额后结算）与 **ERC20 USDT / USDC 转账**（`usdt_erc20` / `usdc_erc20`，见下）。订单状态 `pending → paid / expired / cancelled`，`payment_events` 记录已结算事件（幂等）；套餐到期后有效套餐自动回退为 `free`（`users.plan_expires_at`）。管理员在 **订单 Orders** 页查看全部订单，并可对 pending 订单 *Mark paid* 人工确认（例如链上浏览器 API 不可用时）。
 - **ERC20 收款与管理员强制 2FA（P2）**：
-  - **ERC20 USDT / USDC**：配置 `FREETOKEN_CRYPTO_ERC20_ADDRESS`（`0x` + 40 位十六进制以太坊地址，与 TRC20 的 `FREETOKEN_CRYPTO_ADDRESS` 相互独立，可同时开启）后，下单方式中出现 `usdt_erc20` / `usdc_erc20`（合约分别为 `0xdAC17F958D2ee523a2206206994597C13D831ec7` 与 `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`，均为 6 decimals）。查单通过 Etherscan 兼容 API（`module=account&action=tokentx`）核对收款地址、合约、精确微单位金额（含唯一微偏移量）与入账时间（不早于订单创建前 2 分钟），确认后幂等结算并升级套餐。也可通过 `FREETOKEN_CRYPTO_ERC20_API_URL` 指向兼容的自定义索引器/代理。
-  - **管理员强制 2FA**：`FREETOKEN_ADMIN_REQUIRE_2FA=true` 时，未启用 TOTP 的管理员访问任何 `/api/admin/*` 返回 `403 admin_2fa_required`；`/api/me` 与 `/api/auth/features` 同样返回 `admin_2fa_required` 标志，前端自动跳过 admin 数据预加载并展示引导页跳转 **Account** 启用 2FA。`/api/auth/2fa/*` 不在 admin 路由组内，因此启用 2FA 的流程本身不会被锁死。
+  - **ERC20 USDT / USDC**：配置 `FREETOKEN_CRYPTO_ERC20_ADDRESS`（`0x` + 40 位十六进制以太坊地址，与 TRC20 的 `FREETOKEN_CRYPTO_ADDRESS` 相互独立，可同时开启）后，下单方式中出现 `usdt_erc20` / `usdc_erc20`（合约分别为 `0xdAC17F958D2ee523a2206206994597C13D831ec7` 与 `0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48`，均为 6 decimals）。查单通过 Etherscan 兼容 API（`module=account&action=tokentx`）核对收款地址、合约、精确微单位金额（含唯一微偏移量）、入账时间（不早于订单创建前 2 分钟）与**区块确认数**（默认 ≥ 12，按交易所在块高结合 `eth_blockNumber` 计算），确认后幂等结算并升级套餐。也可通过 `FREETOKEN_CRYPTO_ERC20_API_URL` 指向兼容的自定义索引器/代理。
+  - **链上确认数与金额防重（安全加固）**：TRC20 查单在匹配 `token_info.address` 合约、6 位小数与精确金额外，还通过 `/wallet/getnowblock` 与 `/wallet/gettransactioninfobyid` 校验交易执行结果（`receipt.result` 为空或 `SUCCESS`）和确认数（默认 ≥ 19），确认数不足保持 `pending`；待支付加密订单受部分唯一索引 `(provider, pay_address, crypto_amount) where status = 'pending'` 保护，并发下单撞尾数时自动换金额与新订单号重试。
+  - **管理员强制 2FA**：`FREETOKEN_ADMIN_REQUIRE_2FA=true` 时，管理员必须**启用 TOTP 且当前会话已通过 2FA 验证**（`sessions.totp_verified = true`）才能访问任何 `/api/admin/*`；未启用 2FA、或仅密码登录（含启用 2FA 前的旧会话），均返回 `403 admin_2fa_required`。`/api/me` 与 `/api/summary` 返回 `session_totp_verified`，前端门禁据此引导去 **Account** 启用 2FA，或提示退出后用身份验证器验证码重新登录。`/api/auth/2fa/*` 不在 admin 路由组内，因此绑定流程本身不会被锁死。
 - **用量与请求日志 Usage & logs**：侧栏 ADMIN 分组新增全局用量页（`GET /api/admin/usage`，仅管理员）。支持按时间窗口 `days`（1–90，默认 7）、`user_id`、`model`、`provider`、`status`（`ok` / `error` / 具体状态）、`error_code`、`request_id` 过滤与 `limit` / `offset` 分页。响应包含：`summary`（请求数、成功/失败数、输入输出 token、费用、平均延迟）、`series`（按 UTC 日聚合的请求/错误序列，前端渲染为绿色成功/红色失败柱状图）、`by_model` / `by_provider` / `by_user`（Top 20 聚合）、`error_reasons`（按 `status + error_code` 的失败原因分布）、`events`（带用户邮箱的请求日志明细，按时间倒序）以及当前窗口内可选的 `models` / `providers` / `statuses` / `error_codes` 过滤选项。
 - **审计日志 Audit**：最近 100 条管理员操作（`admin.provider.*` / `admin.model.*` / `admin.group.*` / `admin.discount.*` / `admin.user.*` 等）。
 - **种子不覆盖管理员编辑**：`providers` / `models` 新增 `origin` 与 `admin_locked`；管理员改过或新建的行在启动 seed 时保持原样，未改动的内置行仍随代码更新。
@@ -293,6 +294,8 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 | `FREETOKEN_CRYPTO_ERC20_ADDRESS` | 空 | ERC20 收款地址（`0x` 开头 40 位十六进制地址）；配置后启用 `usdt_erc20` / `usdc_erc20` 收款 |
 | `FREETOKEN_CRYPTO_ERC20_API_URL` | `https://api.etherscan.io/api` | Etherscan 兼容 API 基地址（查询 ERC20 代币转账） |
 | `FREETOKEN_CRYPTO_ERC20_API_KEY` | 空 | Etherscan API Key（建议配置，避免公共额度限流） |
+| `FREETOKEN_CRYPTO_TRC20_CONFIRMATIONS` | `19` | TRC20 订单结算所需最小区块确认数（0–100000；0 仅建议在本地开发/测试关闭） |
+| `FREETOKEN_CRYPTO_ERC20_CONFIRMATIONS` | `12` | ERC20 订单结算所需最小区块确认数（0–100000；0 仅建议在本地开发/测试关闭） |
 | `FREETOKEN_CONSOLE_PUBLIC_URL` | `http://127.0.0.1:8081` | 控制台对外访问地址，用于拼接验证邮件 / 重置密码邮件中的链接（如 `https://console.example.com`） |
 | `FREETOKEN_SMTP_HOST` / `FREETOKEN_SMTP_FROM` | 空 | SMTP 主机与发件人；两者同时配置后启用邮件发送（邮箱验证、忘记密码）。`FROM` 未填且 `USER` 是邮箱时默认取 `USER` |
 | `FREETOKEN_SMTP_PORT` | `587` | SMTP 端口（1–65535；隐式 TLS 常用 465） |
@@ -302,7 +305,7 @@ freetoken admin create -email admin@example.com -password 'a-strong-passphrase'
 | `FREETOKEN_ALERT_EMAILS` | 空 | 告警邮件收件人列表（逗号分隔的邮箱地址，每项须含 `@`）；需同时启用 SMTP 才会实际发送 |
 | `FREETOKEN_METRICS_TOKEN` | 空 | `/metrics` 访问令牌（≥8 字符且不含空白）；非空时抓取指标须带 Bearer token 或 `?token=` |
 | `FREETOKEN_HEALTH_INTERVAL` | `15m` | 上游 API Key 定时健康巡检周期（1m–24h）；设为 `0` / `off` / `disabled` 关闭后台定时巡检（仍可手动触发） |
-| `FREETOKEN_ADMIN_REQUIRE_2FA` | `false` | 为 `true` 时强制所有管理员启用 TOTP 2FA，未启用的管理员访问 `/api/admin/*` 返回 403 `admin_2fa_required` |
+| `FREETOKEN_ADMIN_REQUIRE_2FA` | `false` | 为 `true` 时强制所有管理员启用 TOTP 2FA 且当前会话已完成 2FA 验证，否则访问 `/api/admin/*` 返回 403 `admin_2fa_required` |
 
 ## 目录结构
 
@@ -337,7 +340,7 @@ docs/                   选型安全审计报告、技术方案 v1（BYOK 架构
 
 - **上游 API Key 加密**：`FREETOKEN_MASTER_KEY`（KEK）只存在环境变量；上游 API Key 由 KEK 派生的平台子密钥（`freetoken/platform-credential/v1`）以 AES-256-GCM 加密入库，AAD 绑定 `upstreamAPIKeyID|providerID`，密文搬移到其他 key/厂商无法解密；接口只返回 `••••` 尾号，明文永不落库。
 - **口令与会话**：argon2id（m=65536, t=1, p=4）+ 弱口令黑名单；未知账号登录也执行一次哈希以均衡耗时；会话 token 只存 SHA-256，Cookie 为 `HttpOnly + Secure + SameSite=Lax`。
-- **账户安全**：修改密码保留当前会话并吊销其他会话，重置密码吊销全部会话；邮箱 token / 2FA challenge / 恢复码只存 SHA-256 或哈希摘要，一次性使用且带有效期；忘记密码响应不区分邮箱是否存在；TOTP 启用/关闭与 2FA 设置均需重新校验当前密码。
+- **账户安全**：修改密码保留当前会话并吊销其他会话，重置密码吊销全部会话；邮箱 token / 2FA challenge / 恢复码只存 SHA-256 或哈希摘要，一次性使用且带有效期；忘记密码响应不区分邮箱是否存在；TOTP 启用需密码 + 验证码，禁用需密码 + TOTP/恢复码；2FA 挑战尝试计数与挑战消费均为原子操作，已使用的 TOTP 时间步严格递增防重放；钱包预冻结在每次实际调用上游前按当前候选价格原子对账（免费候选释放旧 hold，付费候选冻结不足仅跳过该候选、仍可降级到免费候选），结算/释放/用量入库失败自动重试 3 次并记录错误日志与 `freetoken_billing_errors_total` 指标，服务每 10 分钟后台回收超过 2 小时的异常冻结。
 - **可观测性**：访问日志与持久化 `request_logs` 只记录路径与路由模板，不记录查询串、请求体或令牌；`/metrics` 不包含密钥明文（上游 key 只出现在告警标签 `key_id` 与日志中的掩码 `key_hint`），支持通过 `FREETOKEN_METRICS_TOKEN` 开启 Bearer/query token 鉴权（常量时间比较）；告警 webhook 与邮件均为异步发送，失败只记日志不阻塞业务请求；发票 HTML 下载对抬头、税号、邮箱等全部用户输入做 HTML 转义防 XSS；管理员强制 2FA 不影响未认证会话完成 2FA 绑定。
 - **CSRF**：控制面所有写操作要求 `X-Requested-With: freetoken`，并校验 `Origin` 与 Host/允许列表一致。
 - **SSRF 防护**：出站仅允许已登记渠道的域名；自定义 `DialContext` 在 DNS 解析后校验 IP，拒绝回环、私网、链路本地、云元数据、CGNAT、NAT64/6to4 映射地址；禁止跟随重定向。
@@ -348,11 +351,12 @@ docs/                   选型安全审计报告、技术方案 v1（BYOK 架构
 ## 测试
 
 ```bash
-go test ./... -timeout 8m
+go test ./... -timeout 15m
 ```
 
-- 纯单元测试：`config`、`vault`、`auth`（含 TOTP RFC 6238 向量）、`upstream`、`egress`、`metrics`（指标渲染、标签转义、访问日志中间件与 SSE Flusher 透传）
+- 纯单元测试：`config`（含确认数配置校验）、`vault`、`auth`（含 TOTP RFC 6238 向量）、`upstream`、`egress`、`metrics`（指标渲染、标签转义、访问日志中间件与 SSE Flusher 透传）、`payments`（链上块高解析与尾数分配）
 - 端到端测试（`internal/e2e`）：使用 `embedded-postgres` 拉起真实 PostgreSQL 18 + `httptest` 模拟上游，覆盖注册/登录/CSRF、上游 API Key 加密与租户隔离、套餐限制、流式与非流式、429 降级与冷却、上游 API Key 标 invalid、token 吊销、用量账本；阶段 C 追加 `TestStorePricingBilling`（分组/折扣覆盖链/费用算术含缓存价与回退/`hold-settle-退款-过期回收`/用户管理）、`TestBillingPlatformModel`（模型广场、预扣与 402、缓存 token 结算快照、失败释放、注册赠送）、`TestAdminBilling`（分组/折扣/用户管理 API、自封与最后管理员守卫、钱包充值调整、缓存价 PATCH 校验、审计）、`TestPlatformServableDecoupled`（付费模型 `is_free=false` 走上游 API Key 池并被钱包结算、停用模型后不可见/404、管理员 PATCH 切换持久化）、`TestPlatformPool`（上游 API Key CRUD/加密/探活/坏 key failover/审计）、`TestModelPublicAlias`（对外模型 ID：同别名多渠道 `/v1/models` 只列一次、按优先级路由与停用/改优先级降级、上游 429 跨渠道降级、`provider/model_id` 直连、别名校验与清除、模型广场仅发布有 `public_id` 的模型且不泄漏渠道/上游 key）、`TestAccountSecurityFlow`（邮箱验证、修改密码与其他会话吊销、忘记/重置密码、TOTP 2FA 设置/启用/登录 challenge/恢复码/关闭，内置 mock SMTP 校验真实发信）、`TestAdminUsageExplorer`（管理端全局用量：时间窗口、用户/模型/渠道/状态/错误码/request_id 过滤、聚合与失败原因分布、分页、参数校验与权限）、`TestObservabilityMetricsAlertsAndAccessLogs`（双平面 `/metrics`、路由模板计数、上游 key 失效/配额耗尽/上游 5xx 升高三条告警规则、webhook 推送与去重冷却、管理员告警列表权限）、`TestEndToEndPlatformFlow`（完整平台模式链路，含 `cmd/smoke`）；P1/P2 追加 `TestEmbeddingsAndModelsFields`（`/v1/embeddings` 透传与计费、无 embedding 能力拒绝、`/v1/models` 完整字段）、`TestHealthInspectionScheduledAndManual`（定时/手动巡检、历史落库与新变 invalid 告警）、`TestBillingExportsAndInvoices`（用户/管理员 CSV 导出、paid 校验、发票幂等、HTML 转义与下载、管理员作废）、`TestRequestLogsPersistedAndSearchable`（`request_logs` 落库与多条件过滤）、`TestERC20CryptoPayment`（ERC20 下单方式、错误金额/合约不匹配、精确金额链上结算升级套餐）、`TestAdminRequire2FA`（强制 2FA 拦截 403 与 `/2fa` 流程不锁死）、`TestAlertEmailsDeliveredViaSMTP`（mock SMTP 实际收到告警邮件）、`TestMetricsTokenAuthentication`（双平面 401/Bearer/query token 鉴权）与 `TestCNRegionRegistration`（`cn` 区域配置与用户注册）。
+- 安全审计 P0/P1 回归测试：`TestGatewayFailoverBillingReconciliation`（免费→付费与付费→免费故障转移的钱包冻结对账、付费候选余额不足仍可降级免费候选且零残留 hold、402 无残留 hold）、`TestCryptoOrderConcurrentAmounts`（16 路并发加密下单金额两两不重复）、`TestTwoFAConcurrencyAndReplay`（并发 40 次错误猜测严格封顶 5 次、挑战消费仅 1 个赢家、TOTP 时间步防重放、HTTP 10 路并发正确码只签发 1 个会话），并扩展了 `TestAccountSecurityFlow`、`TestERC20CryptoPayment`（确认数不足保持 pending）、`TestPaymentsSelfServicePlanUpgrade`、`TestAdminRequire2FA`（纯密码旧会话在开启强制 2FA 后仍被拦截）与 `TestStorePricingBilling`（`AdjustWalletHold` 增减对账与 `ChargeWallet` 幂等）。
 - 首次运行 e2e 需要下载嵌入式 PostgreSQL 二进制，耗时约 1 分钟。
 
 ## 已知限制与路线图

@@ -305,6 +305,10 @@ func (s *Server) handle2FASetup(w http.ResponseWriter, r *http.Request) {
 // and returns one-time recovery codes (shown exactly once).
 func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
+	if !s.twofaMgmtLimiter.Allow("enable:" + strconv.FormatInt(u.ID, 10)) {
+		httpx.WriteError(w, http.StatusTooManyRequests, "too_many_attempts", "too many 2FA attempts; try again later")
+		return
+	}
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -320,8 +324,19 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "totp_not_setup", "start two-factor setup first")
 		return
 	}
-	if !auth.VerifyTOTP(u.TOTPSecret, req.Code, time.Now()) {
+	step, ok := auth.VerifyTOTPStep(u.TOTPSecret, req.Code, time.Now())
+	if !ok {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_code", "verification code is incorrect")
+		return
+	}
+	claimed, err := s.store.ClaimTOTPStep(r.Context(), u.ID, step)
+	if err != nil {
+		s.logger.Error("claim totp step failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	if !claimed {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_code", "verification code has already been used; wait for the next code")
 		return
 	}
 	codes, err := auth.GenerateRecoveryCodes(recoveryCodeCount)
@@ -339,6 +354,17 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
+	// This session just proved TOTP possession; other (pre-2FA) sessions are revoked.
+	var keep []byte
+	if cookie, cerr := r.Cookie(sessionCookieName); cerr == nil && cookie.Value != "" {
+		keep = auth.HashToken(cookie.Value)
+		if err := s.store.SetSessionTOTPVerified(r.Context(), keep); err != nil {
+			s.logger.Warn("mark session totp_verified failed", "user_id", u.ID, "error", err)
+		}
+	}
+	if err := s.store.RevokeUserSessions(r.Context(), u.ID, keep); err != nil {
+		s.logger.Warn("revoke pre-2fa sessions failed", "user_id", u.ID, "error", err)
+	}
 	s.audit(r, u.ID, "auth.2fa_enabled", "user", strconv.FormatInt(u.ID, 10), nil)
 	fresh, err := s.store.GetUserByID(r.Context(), u.ID)
 	if err != nil {
@@ -348,11 +374,17 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes, "user": fresh})
 }
 
-// handle2FADisable turns off 2FA after confirming the account password.
+// handle2FADisable turns off 2FA after confirming both the account password and
+// a current TOTP code (or a one-time recovery code).
 func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
+	if !s.twofaMgmtLimiter.Allow("disable:" + strconv.FormatInt(u.ID, 10)) {
+		httpx.WriteError(w, http.StatusTooManyRequests, "too_many_attempts", "too many 2FA attempts; try again later")
+		return
+	}
 	var req struct {
 		CurrentPassword string `json:"current_password"`
+		Code            string `json:"code"`
 	}
 	if status, msg, err := httpx.DecodeJSON(w, r, &req, 8<<10); err != nil {
 		httpx.WriteError(w, status, "invalid_request", msg)
@@ -364,6 +396,32 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 	}
 	if !u.TOTPEnabled {
 		httpx.WriteError(w, http.StatusConflict, "totp_not_enabled", "two-factor authentication is not enabled")
+		return
+	}
+	code := strings.TrimSpace(req.Code)
+	if code == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_code", "an authenticator code or recovery code is required to disable 2FA")
+		return
+	}
+	valid := false
+	if step, ok := auth.VerifyTOTPStep(u.TOTPSecret, code, time.Now()); ok {
+		claimed, err := s.store.ClaimTOTPStep(r.Context(), u.ID, step)
+		if err != nil {
+			s.logger.Error("claim totp step failed", "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+			return
+		}
+		valid = claimed
+	}
+	if !valid {
+		if used, uerr := s.store.UseRecoveryCode(r.Context(), u.ID, auth.HashRecoveryCode(code)); uerr != nil {
+			s.logger.Error("recovery code check failed", "error", uerr)
+		} else if used {
+			valid = true
+		}
+	}
+	if !valid {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_code", "verification code is incorrect or already used")
 		return
 	}
 	if err := s.store.DisableTOTP(r.Context(), u.ID); err != nil {
@@ -382,7 +440,8 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 }
 
 // handle2FAVerify completes a login that was paused for a TOTP code or a
-// recovery code.
+// recovery code. Attempts are claimed atomically before checking codes and the
+// challenge is consumed atomically on success.
 func (s *Server) handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 	ip := httpx.ClientIP(r, s.cfg.TrustProxy)
 	if !s.twofaLimiter.Allow(ip) {
@@ -404,29 +463,37 @@ func (s *Server) handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tokenHash := auth.HashToken(challenge)
-	ch, err := s.store.GetTwoFAChallenge(r.Context(), tokenHash)
+	ch, err := s.store.ClaimTwoFAAttempt(r.Context(), tokenHash, twoFAMaxAttempts)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			httpx.WriteError(w, http.StatusUnauthorized, "invalid_challenge", "login challenge is invalid or expired; sign in again")
+			_ = s.store.DeleteTwoFAChallenge(r.Context(), tokenHash)
+			httpx.WriteError(w, http.StatusUnauthorized, "invalid_challenge", "login challenge is invalid, expired or locked; sign in again")
 			return
 		}
-		s.logger.Error("twofa challenge lookup failed", "error", err)
+		s.logger.Error("claim twofa attempt failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	if !time.Now().Before(ch.ExpiresAt) || ch.Attempts >= twoFAMaxAttempts {
+	if !time.Now().Before(ch.ExpiresAt) {
 		_ = s.store.DeleteTwoFAChallenge(r.Context(), tokenHash)
-		httpx.WriteError(w, http.StatusUnauthorized, "invalid_challenge", "login challenge is invalid or expired; sign in again")
+		httpx.WriteError(w, http.StatusUnauthorized, "invalid_challenge", "login challenge is invalid, expired or locked; sign in again")
 		return
 	}
 	u, err := s.store.GetUserByID(r.Context(), ch.UserID)
 	if err != nil || u.Status != "active" || !u.TOTPEnabled {
 		_ = s.store.DeleteTwoFAChallenge(r.Context(), tokenHash)
-		httpx.WriteError(w, http.StatusUnauthorized, "invalid_challenge", "login challenge is invalid or expired; sign in again")
+		httpx.WriteError(w, http.StatusUnauthorized, "invalid_challenge", "login challenge is invalid, expired or locked; sign in again")
 		return
 	}
 	usedRecovery := false
-	valid := auth.VerifyTOTP(u.TOTPSecret, code, time.Now())
+	valid := false
+	if step, ok := auth.VerifyTOTPStep(u.TOTPSecret, code, time.Now()); ok {
+		claimed, cerr := s.store.ClaimTOTPStep(r.Context(), u.ID, step)
+		if cerr != nil {
+			s.logger.Error("claim totp step failed", "error", cerr)
+		}
+		valid = claimed
+	}
 	if !valid {
 		if used, uerr := s.store.UseRecoveryCode(r.Context(), u.ID, auth.HashRecoveryCode(code)); uerr != nil {
 			s.logger.Error("recovery code check failed", "error", uerr)
@@ -436,13 +503,26 @@ func (s *Server) handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !valid {
-		_ = s.store.IncrementTwoFAChallengeAttempts(r.Context(), tokenHash)
 		httpx.WriteError(w, http.StatusUnauthorized, "invalid_code", "verification code is incorrect")
 		return
 	}
-	_ = s.store.DeleteTwoFAChallenge(r.Context(), tokenHash)
+	// Consume the challenge atomically: concurrent winners cannot both mint sessions.
+	consumedUser, err := s.store.ConsumeTwoFAChallenge(r.Context(), tokenHash)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteError(w, http.StatusUnauthorized, "invalid_challenge", "login challenge was already used; sign in again")
+			return
+		}
+		s.logger.Error("consume twofa challenge failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	if consumedUser != u.ID {
+		httpx.WriteError(w, http.StatusUnauthorized, "invalid_challenge", "login challenge is invalid; sign in again")
+		return
+	}
 	s.loginLimiter.Reset(ip)
-	if err := s.startSession(w, r, u, ip); err != nil {
+	if err := s.startSession(w, r, u, ip, true); err != nil {
 		s.logger.Error("create session failed", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return

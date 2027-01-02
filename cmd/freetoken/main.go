@@ -156,6 +156,30 @@ func runServe() {
 	}
 
 	gw := gateway.New(st, v, eg, upstream.NewRegistry(), cfg.UpstreamTimeout)
+	gw.SetLogger(logger)
+
+	// Periodically reclaim wallet holds orphaned by crashed processes or
+	// exhausted release retries. The 2h age keeps active long streams safe.
+	go func() {
+		t := time.NewTicker(10 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				bg, cancel := context.WithTimeout(ctx, 30*time.Second)
+				n, err := st.ReleaseStaleHolds(bg, 2*time.Hour)
+				cancel()
+				if err != nil {
+					logger.Error("periodic stale wallet hold recovery failed", "error", err)
+					metrics.Default.Inc("freetoken_billing_errors_total", map[string]string{"op": "stale_hold_reaper"})
+				} else if n > 0 {
+					logger.Info("released stale wallet holds", "count", n)
+				}
+			}
+		}
+	}()
 
 	// Expire unpaid plan orders every minute.
 	go func() {

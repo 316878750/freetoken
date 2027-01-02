@@ -54,20 +54,30 @@ func TOTPCode(secret string, t time.Time) (string, error) {
 // VerifyTOTP reports whether code matches secret within a ±1 step window to
 // tolerate clock skew.
 func VerifyTOTP(secret, code string, now time.Time) bool {
+	_, ok := VerifyTOTPStep(secret, code, now)
+	return ok
+}
+
+// VerifyTOTPStep is VerifyTOTP plus the matched RFC 6238 counter step, so
+// callers can reject replay of a step that was already accepted.
+func VerifyTOTPStep(secret, code string, now time.Time) (int64, bool) {
 	code = strings.TrimSpace(code)
 	if len(code) != totpDigits {
-		return false
+		return 0, false
 	}
-	for i := -1; i <= 1; i++ {
-		want, err := TOTPCode(secret, now.Add(time.Duration(i*totpPeriod)*time.Second))
+	// Iterate current step first so a code matching the current step records it
+	// (rather than an adjacent step with the same 6-digit value).
+	for _, i := range []int{0, -1, 1} {
+		t := now.Add(time.Duration(i*totpPeriod) * time.Second)
+		want, err := TOTPCode(secret, t)
 		if err != nil {
-			return false
+			return 0, false
 		}
 		if subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 {
-			return true
+			return t.Unix() / totpPeriod, true
 		}
 	}
-	return false
+	return 0, false
 }
 
 // OTPAuthURL builds the otpauth:// URI understood by authenticator apps.

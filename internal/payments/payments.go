@@ -175,18 +175,45 @@ func (s *Service) CreateOrder(ctx context.Context, user store.User, plan, provid
 		}
 		intent.QRDataURL = qr
 	case "usdt", "usdc", "usdt_erc20", "usdc_erc20":
-		amount, err := s.nextCryptoAmount(ctx, price)
+		taken, err := s.store.RecentCryptoAmounts(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
-		order.CryptoAmount = amount
 		order.PayAddress = s.cryptoAddress(provider)
 		order.Currency = cryptoAsset(provider)
 		intent.Address = order.PayAddress
-		intent.CryptoAmount = amount
 		intent.Currency = order.Currency
 		intent.Network = cryptoNetwork(provider)
 		intent.Asset = cryptoAsset(provider)
+
+		// Two concurrent requests can read the same `taken` snapshot. Insert
+		// against the partial unique index on (provider, pay_address,
+		// crypto_amount) and retry with a fresh order ID / merchant number /
+		// micro offset whenever another request won the amount race.
+		const maxAmountAttempts = 16
+		for attempt := 0; attempt < maxAmountAttempts; attempt++ {
+			amount, err := pickCryptoAmount(s.cfg.Crypto.RateMicro, price, taken)
+			if err != nil {
+				return nil, nil, err
+			}
+			attemptOrder := order
+			attemptOrder.ID = uuid.New()
+			attemptOrder.OutTradeNo = newOutTradeNo(now)
+			attemptOrder.CryptoAmount = amount
+
+			created, err := s.store.CreatePaymentOrder(ctx, attemptOrder)
+			if err == nil {
+				taken[amount] = true
+				intent.CryptoAmount = created.CryptoAmount
+				return &created, intent, nil
+			}
+			if !store.IsUniqueViolation(err) {
+				return nil, nil, err
+			}
+			taken[amount] = true
+		}
+		return nil, nil, &Error{Status: http.StatusServiceUnavailable, Code: "crypto_amount_busy",
+			Message: "could not reserve a unique crypto payment amount; please retry"}
 	}
 
 	created, err := s.store.CreatePaymentOrder(ctx, order)
@@ -286,20 +313,31 @@ func newOutTradeNo(now time.Time) string {
 
 // nextCryptoAmount computes the exact USDT/USDC amount for a USD price and
 // adds a small unique micro-unit offset so two pending orders never share the
-// same on-chain amount.
-func (s *Service) nextCryptoAmount(ctx context.Context, priceMicro int64) (string, error) {
-	rate := s.cfg.Crypto.RateMicro
-	if rate <= 0 {
+// same on-chain amount. exclude carries additional amounts reserved in the
+// current batch (e.g. after a unique-index conflict).
+func (s *Service) nextCryptoAmount(ctx context.Context, priceMicro int64, exclude ...map[string]bool) (string, error) {
+	if s.cfg.Crypto.RateMicro <= 0 {
 		return "", &Error{Status: http.StatusBadRequest, Code: "provider_unavailable", Message: "crypto rate is not configured"}
 	}
-	base := (priceMicro*1_000_000 + rate - 1) / rate // ceil to micro-USDT
 	taken, err := s.store.RecentCryptoAmounts(ctx)
 	if err != nil {
 		return "", err
 	}
+	for _, m := range exclude {
+		for k := range m {
+			taken[k] = true
+		}
+	}
+	return pickCryptoAmount(s.cfg.Crypto.RateMicro, priceMicro, taken)
+}
+
+func pickCryptoAmount(rateMicro, priceMicro int64, taken map[string]bool) (string, error) {
+	if rateMicro <= 0 {
+		return "", &Error{Status: http.StatusBadRequest, Code: "provider_unavailable", Message: "crypto rate is not configured"}
+	}
+	base := (priceMicro*1_000_000 + rateMicro - 1) / rateMicro // ceil to micro-USDT
 	for offset := int64(1); offset <= 9999; offset++ {
-		total := base + offset
-		amount := formatMicroAmount(total)
+		amount := formatMicroAmount(base + offset)
 		if !taken[amount] {
 			return amount, nil
 		}
