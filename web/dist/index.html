@@ -695,7 +695,7 @@
     var wl = sm.wallet || { balance_micro: 0, total_recharged_micro: 0, total_spent_micro: 0, today_spent_micro: 0 };
     main.appendChild(el("div", { class: "card", style: "margin-top:16px" },
       el("h2", { text: "Wallet (platform billing)" }),
-      el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Prepaid balance for paid models. Free models (all prices zero) are never billed. Top-ups are handled by an administrator for now." }),
+      el("p", { class: "muted", style: "margin:0 0 10px;font-size:12px", text: "Prepaid balance for paid models. Free models (all prices zero) are never billed. Top up online on the Billing page, or ask an administrator." }),
       el("div", { class: "grid stats" },
         stat("Balance", fmtMoney(wl.balance_micro), fmtMoney(wl.balance_micro) + " available"),
         stat("Spent today", fmtMoney(wl.today_spent_micro), "UTC day"),
@@ -861,8 +861,13 @@
 
   // ------------------------------------------------------------ billing
   // ------------------------------------------------------------ plans & orders
-  var PLAN_LABELS = { free: "Free", plus: "Plus", pro: "Pro", team: "Team" };
+  var PLAN_LABELS = { free: "Free", plus: "Plus", pro: "Pro", team: "Team", wallet: "Wallet top-up" };
   var PROVIDER_LABELS = { wechat: "WeChat Pay", usdt: "USDT (TRC20)", usdc: "USDC (TRC20)", usdt_erc20: "USDT (ERC20)", usdc_erc20: "USDC (ERC20)" };
+
+  function orderLabel(o) {
+    if (o && (o.kind === "wallet" || o.plan === "wallet")) return "Wallet top-up";
+    return (o && (PLAN_LABELS[o.plan] || o.plan)) || "";
+  }
   var ORDER_STATUS_KIND = { paid: "ok", pending: "warn", expired: "", cancelled: "", failed: "bad" };
 
   function orderStatusBadge(status) {
@@ -873,14 +878,16 @@
     setTimeout(async function () {
       if (!state.order || state.order.order.id !== id) { state.orderPolling = false; return; }
       try {
+        var prev = state.order.order;
         var res = await api("/api/orders/" + id);
         if (!state.order || state.order.order.id !== id) { state.orderPolling = false; return; }
-        var changed = res.order.status !== state.order.order.status;
+        var changed = res.order.status !== prev.status;
         state.order = res;
         if (res.order.status === "paid") {
+          var wasWallet = prev.kind === "wallet" || prev.plan === "wallet";
           state.orderPolling = false;
           state.order = null;
-          toast("Payment received — plan upgraded");
+          toast(wasWallet ? "Payment received — wallet balance credited" : "Payment received — plan upgraded");
           await refresh();
           renderShell();
           return;
@@ -906,10 +913,71 @@
     pollOrder(state.order.order.id);
   }
 
+  function paymentMethodsOf(pd) {
+    if (pd && pd.methods && pd.methods.length) return pd.methods;
+    var offers = (pd && pd.plans) || [];
+    return (offers[0] && offers[0].methods) || [];
+  }
+
+  function renderTopUpSection(main) {
+    var pd = state.plans || {};
+    var methods = paymentMethodsOf(pd);
+    var tu = pd.topup || { min_micro: 1000000, max_micro: 10000000000, presets_micro: [10000000, 25000000, 50000000, 100000000] };
+    var presets = tu.presets_micro && tu.presets_micro.length ? tu.presets_micro : [10000000, 25000000, 50000000, 100000000];
+    var minMicro = tu.min_micro || 1000000, maxMicro = tu.max_micro || 10000000000;
+    var amountIn = el("input", { type: "text", value: "25", placeholder: "Amount in USD (e.g. 25.00)", style: "max-width:220px" });
+    var presetBtns = [];
+    function setActivePreset(micro) {
+      presetBtns.forEach(function (b) {
+        b.className = b.dataset.micro === String(micro) ? "btn small primary" : "btn small";
+      });
+    }
+    var presetRow = el("div", { class: "row", style: "flex-wrap:wrap;margin-bottom:10px" },
+      presets.map(function (m) {
+        var b = el("button", { class: m === 25000000 ? "btn small primary" : "btn small", type: "button", text: "$" + (m / 1000000).toFixed(0), dataset: { micro: String(m) }, onclick: function () {
+          amountIn.value = String(m / 1000000);
+          setActivePreset(m);
+        } });
+        presetBtns.push(b);
+        return b;
+      })
+    );
+    var sel = el("select", { disabled: !methods.length, style: "max-width:200px" },
+      (methods.length ? methods : [""]).map(function (m) { return el("option", { value: m, text: m ? (PROVIDER_LABELS[m] || m) : "No payment method configured" }); })
+    );
+    var btn = el("button", { class: "btn primary", type: "button", text: "Top up balance", disabled: !methods.length, onclick: async function () {
+      var micro = parseMoneyToMicro(amountIn.value);
+      if (micro === null || micro <= 0) { toast("Enter a valid USD amount with up to 6 decimals", true); return; }
+      if (micro < minMicro || micro > maxMicro) { toast("Amount must be between " + fmtMoney(minMicro) + " and " + fmtMoney(maxMicro), true); return; }
+      if (!sel.value) return;
+      btn.disabled = true;
+      try {
+        var res = await api("/api/orders", { method: "POST", body: { kind: "wallet", amount_micro: micro, provider: sel.value } });
+        state.order = res;
+        state.orderPolling = false;
+        toast("Top-up order created — complete the payment below");
+        renderShell();
+        ensureOrderPolling();
+      } catch (err) { toast(err.message, true); btn.disabled = false; }
+    } });
+    var card = el("div", { class: "card", style: "border-color:#10b981" },
+      el("h2", { text: "Top up wallet" }),
+      el("p", { class: "muted", style: "margin:0 0 12px;font-size:12px",
+        text: "Add prepaid USD balance for pay-as-you-go models (minimum " + fmtMoney(minMicro) + ", maximum " + fmtMoney(maxMicro) + " per order). Credited automatically once payment is confirmed." }),
+      presetRow,
+      el("div", { class: "row", style: "flex-wrap:wrap;align-items:center;gap:8px" }, amountIn, sel, btn)
+    );
+    if (!methods.length) {
+      card.appendChild(el("div", { class: "empty", style: "margin-top:12px;text-align:left",
+        text: "Online payment is not enabled on this server yet, so self-service checkout is temporarily unavailable. An administrator can enable it by setting a crypto receiving address (FREETOKEN_CRYPTO_ADDRESS or FREETOKEN_CRYPTO_ERC20_ADDRESS) or WeChat Pay merchant credentials and restarting the service. Until then, administrators can credit your balance manually under Admin → Users." }));
+    }
+    main.appendChild(card);
+  }
+
   function renderPlansSection(main) {
     var pd = state.plans || { plans: [], payments_enabled: false };
     var offers = pd.plans || [];
-    var methods = (offers[0] && offers[0].methods) || [];
+    var methods = paymentMethodsOf(pd);
     var current = state.user.plan || "free";
     var exp = state.user.plan_expires_at;
     var card = el("div", { class: "card" },
@@ -918,14 +986,12 @@
         text: "Current plan: " + (PLAN_LABELS[current] || current) + (exp ? " · valid until " + fmtTime(exp) : " · no expiry") + ". Paid plans last 30 days; renewing the same plan extends the expiry." })
     );
     if (!pd.payments_enabled || !methods.length) {
-      card.appendChild(el("div", { class: "empty", text: "Online payment is not configured on this platform yet; ask an administrator to upgrade your plan." }));
-      main.appendChild(card);
-      return;
+      card.appendChild(el("div", { class: "empty", style: "margin-bottom:12px", text: "Online payment is not configured on this platform yet; plan checkout is unavailable until a payment method is enabled (or ask an administrator to upgrade your plan)." }));
     }
     var grid = el("div", { style: "display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px" });
     offers.forEach(function (o) {
-      var sel = el("select", null, methods.map(function (m) { return el("option", { value: m, text: PROVIDER_LABELS[m] || m }); }));
-      var btn = el("button", { class: "btn primary small", type: "button", text: o.current ? "Renew" : "Buy", disabled: !o.available });
+      var sel = el("select", { disabled: !methods.length }, (methods.length ? methods : [""]).map(function (m) { return el("option", { value: m, text: m ? (PROVIDER_LABELS[m] || m) : "Unavailable" }); }));
+      var btn = el("button", { class: "btn primary small", type: "button", text: o.current ? "Renew" : "Buy", disabled: !o.available || !methods.length });
       btn.addEventListener("click", async function () {
         btn.disabled = true;
         try {
@@ -956,10 +1022,10 @@
     var o = state.order.order, pay = state.order.payment || {};
     var card = el("div", { class: "card", style: "border-color:#f59e0b" });
     card.appendChild(el("div", { class: "row", style: "justify-content:space-between;align-items:center" },
-      el("h2", { style: "margin:0", text: "Order · " + (PLAN_LABELS[o.plan] || o.plan) + " · " + fmtMoney(o.amount_micro) }),
+      el("h2", { style: "margin:0", text: "Order · " + orderLabel(o) + " · " + fmtMoney(o.amount_micro) }),
       orderStatusBadge(o.status)
     ));
-    card.appendChild(el("p", { class: "muted", style: "margin:6px 0 10px;font-size:12px", text: "Order " + o.out_trade_no + " · expires " + fmtTime(o.expires_at) }));
+    card.appendChild(el("p", { class: "muted", style: "margin:6px 0 10px;font-size:12px", text: "Order " + o.out_trade_no + " · expires " + fmtTime(o.expires_at) + (o.kind === "wallet" ? " · credits wallet balance on payment" : "") }));
     if (o.status === "pending") {
       if (o.provider === "wechat") {
         if (pay.qr_data_url) card.appendChild(el("div", { style: "margin:8px 0" }, el("img", { src: pay.qr_data_url, alt: "WeChat Pay QR code", width: "220", height: "220", style: "border-radius:8px;background:#fff;padding:8px" })));
@@ -984,8 +1050,9 @@
             var res = await api("/api/orders/" + o.id + "/check", { method: "POST" });
             state.order = res;
             if (res.order.status === "paid") {
+              var wasWallet = o.kind === "wallet" || o.plan === "wallet";
               state.order = null; state.orderPolling = false;
-              toast("Payment received — plan upgraded");
+              toast(wasWallet ? "Payment received — wallet balance credited" : "Payment received — plan upgraded");
               await refresh(); renderShell(); return;
             }
             if (res.check_error) toast(res.check_error, true);
@@ -998,7 +1065,7 @@
         } })
       ));
     } else if (o.status === "paid") {
-      card.appendChild(el("p", { text: "Paid — the plan has been activated." }));
+      card.appendChild(el("p", { text: o.kind === "wallet" ? "Paid — the amount has been credited to your wallet balance." : "Paid — the plan has been activated." }));
     } else {
       card.appendChild(el("p", { class: "muted", text: "This order is " + o.status + "." }));
     }
@@ -1021,6 +1088,7 @@
       stat("Total recharged", fmtMoney(w.total_recharged_micro || 0), "Recharges + bonus")
     ));
 
+    renderTopUpSection(main);
     renderPlansSection(main);
     renderOrderPanel(main);
 
@@ -1030,7 +1098,7 @@
         el("li", { text: "Free models (all four prices zero) are never charged." }),
         el("li", { text: "Paid models pre-authorise an estimated amount before the call and settle at the actual token cost (rounded up to 1 micro-USD per call)." }),
         el("li", { text: "If a request fails upstream or you disconnect before any usage is recorded, the hold is released in full." }),
-        el("li", { text: "Requests on paid models require enough balance for the hold; top up via an administrator or pick a free model." })
+        el("li", { text: "Requests on paid models require enough balance for the hold; top up your wallet balance above or pick a free model." })
       )
     ));
 
@@ -1088,7 +1156,7 @@
       }
       return el("tr", null,
         el("td", { class: "muted", text: fmtTime(o.created_at) }),
-        el("td", { text: PLAN_LABELS[o.plan] || o.plan }),
+        el("td", { text: orderLabel(o) }),
         el("td", { class: "mono", text: PROVIDER_LABELS[o.provider] || o.provider }),
         el("td", { class: "mono", text: amt }),
         el("td", null, orderStatusBadge(o.status)),
@@ -1133,7 +1201,7 @@
     var submit = el("button", { class: "btn primary", type: "submit", text: "Issue invoice" });
     main.appendChild(el("div", { class: "card", style: "border-color:var(--accent)" },
       el("div", { class: "row", style: "justify-content:space-between;align-items:center" },
-        el("h2", { style: "margin:0", text: "Invoice for " + (PLAN_LABELS[o.plan] || o.plan) + " · " + fmtMoney(o.amount_micro) }),
+        el("h2", { style: "margin:0", text: "Invoice for " + orderLabel(o) + " · " + fmtMoney(o.amount_micro) }),
         el("button", { class: "btn small", type: "button", text: "Close", onclick: function () { state.invoiceForm = null; renderShell(); } })
       ),
       el("form", {
@@ -2551,10 +2619,11 @@
       var actions = el("div", { class: "row" });
       if (o.status === "pending") {
         actions.appendChild(el("button", { class: "btn small primary", type: "button", text: "Mark paid", onclick: async function () {
-          if (!window.confirm("Mark order " + o.out_trade_no + " (" + (PLAN_LABELS[o.plan] || o.plan) + ") for " + (o.user_email || ("user #" + o.user_id)) + " as paid and activate the plan?")) return;
+          var isTopUp = o.kind === "wallet" || o.plan === "wallet";
+          if (!window.confirm("Mark order " + o.out_trade_no + " (" + orderLabel(o) + ") for " + (o.user_email || ("user #" + o.user_id)) + " as paid and " + (isTopUp ? "credit the wallet balance?" : "activate the plan?"))) return;
           try {
             await api("/api/admin/orders/" + o.id + "/mark-paid", { method: "POST", body: { note: "manual confirmation from console" } });
-            toast("Order marked paid — plan activated");
+            toast(isTopUp ? "Order marked paid — wallet balance credited" : "Order marked paid — plan activated");
             await refresh(); renderShell();
           } catch (err) { toast(err.message, true); }
         } }));
@@ -2566,7 +2635,7 @@
       return el("tr", null,
         el("td", { class: "muted", text: fmtTime(o.created_at) }),
         el("td", { text: o.user_email || ("#" + o.user_id) }),
-        el("td", { text: PLAN_LABELS[o.plan] || o.plan }),
+        el("td", { text: orderLabel(o) }),
         el("td", { class: "mono", text: PROVIDER_LABELS[o.provider] || o.provider }),
         el("td", { class: "mono", text: amt }),
         el("td", null, orderStatusBadge(o.status)),

@@ -209,8 +209,11 @@ func TestLoadP1P2Options(t *testing.T) {
 	if cfg.Region != "global" || cfg.HealthInterval != 15*time.Minute || cfg.AdminRequire2FA || cfg.MetricsToken != "" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
-	if cfg.Crypto.ERC20Enabled() || cfg.Crypto.ERC20APIURL != "https://api.etherscan.io/api" {
+	if cfg.Crypto.ERC20Enabled() || cfg.Crypto.ERC20APIURL != "https://api.etherscan.io/v2/api" {
 		t.Fatalf("unexpected ERC20 defaults: %+v", cfg.Crypto)
+	}
+	if cfg.Crypto.ERC20RPCURL != "https://ethereum-rpc.publicnode.com" {
+		t.Fatalf("expected keyless public RPC default, got %+v", cfg.Crypto)
 	}
 	if cfg.Crypto.TRC20Confirmations != 19 || cfg.Crypto.ERC20Confirmations != 12 {
 		t.Fatalf("unexpected confirmation defaults: %+v", cfg.Crypto)
@@ -241,6 +244,14 @@ func TestLoadP1P2Options(t *testing.T) {
 	if len(cfg.AlertEmails) != 2 || !cfg.Crypto.ERC20Enabled() {
 		t.Fatalf("unexpected emails/crypto: %+v", cfg.Crypto)
 	}
+	if cfg.Crypto.ERC20RPCURL != "" {
+		t.Fatalf("explicit explorer API URL must not default to RPC: %+v", cfg.Crypto)
+	}
+	envKey := validEnv()
+	envKey["FREETOKEN_CRYPTO_ERC20_API_KEY"] = "abc"
+	if cfgKey, err := LoadFrom(lookup(envKey)); err != nil || cfgKey.Crypto.ERC20RPCURL != "" {
+		t.Fatalf("explicit ERC20 API key must use explorer API, not default RPC: %+v err=%v", cfgKey.Crypto, err)
+	}
 
 	env["FREETOKEN_HEALTH_INTERVAL"] = "0"
 	cfg, err = LoadFrom(lookup(env))
@@ -255,6 +266,7 @@ func TestLoadP1P2Options(t *testing.T) {
 		{"FREETOKEN_ALERT_EMAILS", "not-an-email"},
 		{"FREETOKEN_CRYPTO_ERC20_ADDRESS", "TNotAnEVMAddress"},
 		{"FREETOKEN_CRYPTO_ERC20_API_URL", "ftp://x"},
+		{"FREETOKEN_CRYPTO_ERC20_RPC_URL", "ftp://x"},
 		{"FREETOKEN_CRYPTO_TRC20_CONFIRMATIONS", "-1"},
 		{"FREETOKEN_CRYPTO_ERC20_CONFIRMATIONS", "abc"},
 		{"FREETOKEN_REGION", "us"},

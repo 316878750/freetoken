@@ -83,10 +83,14 @@ func (s *Service) wechatCents(amountMicro int64) int64 {
 // wechatCreateNative creates a WeChat Pay v3 Native transaction and returns
 // its code_url (the content to render as a QR code).
 func (s *Service) wechatCreateNative(ctx context.Context, order *store.PaymentOrder) (string, error) {
+	desc := fmt.Sprintf("freetoken %s plan (%d days)", order.Plan, PlanDurationDays)
+	if order.Kind == KindWallet || order.Plan == WalletPlan {
+		desc = "freetoken wallet top-up $" + formatMicroAmount(order.AmountMicro)
+	}
 	body := map[string]any{
 		"appid":        s.cfg.WeChat.AppID,
 		"mchid":        s.cfg.WeChat.MchID,
-		"description":  fmt.Sprintf("freetoken %s plan (%d days)", order.Plan, PlanDurationDays),
+		"description":  desc,
 		"out_trade_no": order.OutTradeNo,
 		"notify_url":   s.cfg.WeChat.NotifyURL,
 		"amount":       map[string]any{"total": s.wechatCents(order.AmountMicro), "currency": "CNY"},

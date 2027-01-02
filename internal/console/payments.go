@@ -30,47 +30,61 @@ func (s *Server) writePaymentError(w http.ResponseWriter, err error) {
 func (s *Server) handlePlans(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	offers := s.payments.Plans()
-	anyAvailable := false
+	methods := s.payments.Methods()
 	for i := range offers {
 		if offers[i].Plan == u.Plan {
 			offers[i].Current = true
 		}
-		if offers[i].Available {
-			anyAvailable = true
-		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"plans":            offers,
-		"payments_enabled": anyAvailable,
+		"methods":          methods,
+		"payments_enabled": len(methods) > 0,
 		"current_plan":     u.Plan,
 		"plan_expires_at":  u.PlanExpiresAt,
 		"duration_days":    payments.PlanDurationDays,
+		"topup": map[string]any{
+			"min_micro":     payments.MinTopUpMicro,
+			"max_micro":     payments.MaxTopUpMicro,
+			"presets_micro": []int64{10_000_000, 25_000_000, 50_000_000, 100_000_000},
+			"available":     len(methods) > 0,
+		},
 	})
 }
 
 func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
 	u := userFrom(r.Context())
 	var req struct {
-		Plan     string `json:"plan"`
-		Provider string `json:"provider"`
+		Kind        string `json:"kind"`
+		Plan        string `json:"plan"`
+		AmountMicro int64  `json:"amount_micro"`
+		Provider    string `json:"provider"`
 	}
 	if status, msg, err := httpx.DecodeJSON(w, r, &req, 4<<10); err != nil {
 		httpx.WriteError(w, status, "invalid_request", msg)
 		return
 	}
+	req.Kind = strings.ToLower(strings.TrimSpace(req.Kind))
 	req.Plan = strings.ToLower(strings.TrimSpace(req.Plan))
 	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
 	if !s.orderLimiter.Allow(strconv.FormatInt(u.ID, 10)) {
 		httpx.WriteError(w, http.StatusTooManyRequests, "too_many_requests", "too many orders; try again later")
 		return
 	}
-	order, intent, err := s.payments.CreateOrder(r.Context(), u, req.Plan, req.Provider)
+	var order *store.PaymentOrder
+	var intent *payments.Intent
+	var err error
+	if req.Kind == payments.KindWallet || (req.Kind == "" && req.Plan == payments.WalletPlan) {
+		order, intent, err = s.payments.CreateWalletOrder(r.Context(), u, req.AmountMicro, req.Provider)
+	} else {
+		order, intent, err = s.payments.CreateOrder(r.Context(), u, req.Plan, req.Provider)
+	}
 	if err != nil {
 		s.writePaymentError(w, err)
 		return
 	}
 	s.audit(r, u.ID, "order.create", "payment_order", order.ID.String(), map[string]any{
-		"plan": order.Plan, "provider": order.Provider, "amount_micro": order.AmountMicro,
+		"kind": order.Kind, "plan": order.Plan, "provider": order.Provider, "amount_micro": order.AmountMicro,
 	})
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{"order": order, "payment": intent})
 }

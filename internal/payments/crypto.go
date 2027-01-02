@@ -260,14 +260,42 @@ func parseChainBlockNumber(raw string) (int64, bool) {
 	return n, true
 }
 
+// explorerEndpoint merges q into base while preserving any query parameters
+// already present on base (e.g. chainid). Etherscan V2 URLs automatically get
+// chainid=1 when omitted.
+func explorerEndpoint(base string, q url.Values) (string, error) {
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", err
+	}
+	merged := u.Query()
+	for k, vs := range q {
+		merged.Del(k)
+		for _, v := range vs {
+			merged.Add(k, v)
+		}
+	}
+	if strings.Contains(u.Host, "etherscan.io") && strings.HasSuffix(u.Path, "/v2/api") && merged.Get("chainid") == "" {
+		merged.Set("chainid", "1")
+	}
+	u.RawQuery = merged.Encode()
+	return u.String(), nil
+}
+
 func (s *Service) ethLatestBlock(ctx context.Context) (int64, error) {
+	if s.cfg.Crypto.ERC20RPCURL != "" {
+		return s.rpcBlockNumber(ctx)
+	}
 	q := url.Values{}
 	q.Set("module", "proxy")
 	q.Set("action", "eth_blockNumber")
 	if s.cfg.Crypto.ERC20APIKey != "" {
 		q.Set("apikey", s.cfg.Crypto.ERC20APIKey)
 	}
-	endpoint := strings.TrimRight(s.cfg.Crypto.ERC20APIURL, "/") + "?" + q.Encode()
+	endpoint, err := explorerEndpoint(s.cfg.Crypto.ERC20APIURL, q)
+	if err != nil {
+		return 0, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, err
@@ -307,6 +335,9 @@ func (s *Service) cryptoCheckERC20(ctx context.Context, order *store.PaymentOrde
 		return false, &Error{Status: http.StatusBadRequest, Code: "invalid_order", Message: "order has no valid crypto amount"}
 	}
 	contract := cryptoContract(order.Provider)
+	if s.cfg.Crypto.ERC20RPCURL != "" {
+		return s.cryptoCheckERC20RPC(ctx, order, expected, contract)
+	}
 	q := url.Values{}
 	q.Set("module", "account")
 	q.Set("action", "tokentx")
@@ -318,7 +349,10 @@ func (s *Service) cryptoCheckERC20(ctx context.Context, order *store.PaymentOrde
 	if s.cfg.Crypto.ERC20APIKey != "" {
 		q.Set("apikey", s.cfg.Crypto.ERC20APIKey)
 	}
-	endpoint := strings.TrimRight(s.cfg.Crypto.ERC20APIURL, "/") + "?" + q.Encode()
+	endpoint, err := explorerEndpoint(s.cfg.Crypto.ERC20APIURL, q)
+	if err != nil {
+		return false, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return false, err

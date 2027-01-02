@@ -122,6 +122,10 @@ type CryptoConfig struct {
 	ERC20Address string
 	ERC20APIURL  string
 	ERC20APIKey  string
+	// ERC20RPCURL enables native Ethereum JSON-RPC verification (eth_getLogs
+	// + eth_blockNumber) without an explorer API key. Defaults to a public RPC
+	// endpoint when no ERC20 API key or explicit API URL is configured.
+	ERC20RPCURL string
 	// Confirmations required before a crypto transfer is settled. 0 disables
 	// the confirmation-depth check (intended for local development/tests).
 	TRC20Confirmations int
@@ -394,15 +398,28 @@ func LoadFrom(getenv Getenv) (*Config, error) {
 		}
 	}
 	cfg.Crypto.ERC20Address = strings.TrimSpace(getenv("FREETOKEN_CRYPTO_ERC20_ADDRESS"))
-	cfg.Crypto.ERC20APIURL = strings.TrimSpace(getenv("FREETOKEN_CRYPTO_ERC20_API_URL"))
+	rawERC20APIURL := strings.TrimSpace(getenv("FREETOKEN_CRYPTO_ERC20_API_URL"))
+	cfg.Crypto.ERC20APIURL = rawERC20APIURL
 	cfg.Crypto.ERC20APIKey = strings.TrimSpace(getenv("FREETOKEN_CRYPTO_ERC20_API_KEY"))
 	if cfg.Crypto.ERC20APIURL == "" {
-		cfg.Crypto.ERC20APIURL = "https://api.etherscan.io/api"
+		cfg.Crypto.ERC20APIURL = "https://api.etherscan.io/v2/api"
 	} else {
 		u, err := url.Parse(cfg.Crypto.ERC20APIURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return nil, fmt.Errorf("FREETOKEN_CRYPTO_ERC20_API_URL must be an http(s) URL, got %q", cfg.Crypto.ERC20APIURL)
 		}
+	}
+	cfg.Crypto.ERC20RPCURL = strings.TrimSpace(getenv("FREETOKEN_CRYPTO_ERC20_RPC_URL"))
+	if cfg.Crypto.ERC20RPCURL != "" {
+		u, err := url.Parse(cfg.Crypto.ERC20RPCURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("FREETOKEN_CRYPTO_ERC20_RPC_URL must be an http(s) URL, got %q", cfg.Crypto.ERC20RPCURL)
+		}
+	} else if rawERC20APIURL == "" && cfg.Crypto.ERC20APIKey == "" {
+		// Keyless mode: Etherscan V2 requires an API key and its legacy V1
+		// endpoint is deprecated, so default to native JSON-RPC over a public
+		// endpoint when the operator has not supplied explorer settings.
+		cfg.Crypto.ERC20RPCURL = "https://ethereum-rpc.publicnode.com"
 	}
 	if cfg.Crypto.ERC20Address != "" {
 		if !isEVMAddress(cfg.Crypto.ERC20Address) {

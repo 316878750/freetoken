@@ -35,6 +35,16 @@ const (
 	OrderTTL = 30 * time.Minute
 	// PlanDurationDays is the plan period granted by one paid order.
 	PlanDurationDays = 30
+	// KindPlan and KindWallet distinguish subscription orders from wallet
+	// balance top-ups in payment_orders.kind.
+	KindPlan   = "plan"
+	KindWallet = "wallet"
+	// WalletPlan is the sentinel payment_orders.plan value for top-up orders.
+	WalletPlan = "wallet"
+	// MinTopUpMicro and MaxTopUpMicro bound a single wallet top-up in micro-USD
+	// ($1 to $10,000).
+	MinTopUpMicro int64 = 1_000_000
+	MaxTopUpMicro int64 = 10_000_000_000
 )
 
 // Intent describes how the user pays an order. For WeChat it carries the
@@ -102,15 +112,21 @@ func (s *Service) Available(provider string) bool {
 	}
 }
 
-// Plans lists the purchasable plans with their configured prices and the
-// payment methods currently available.
-func (s *Service) Plans() []PlanOffer {
+// Methods lists the payment providers currently configured on this server.
+func (s *Service) Methods() []string {
 	methods := make([]string, 0, 5)
 	for _, p := range []string{"wechat", "usdt", "usdc", "usdt_erc20", "usdc_erc20"} {
 		if s.Available(p) {
 			methods = append(methods, p)
 		}
 	}
+	return methods
+}
+
+// Plans lists the purchasable plans with their configured prices and the
+// payment methods currently available.
+func (s *Service) Plans() []PlanOffer {
+	methods := s.Methods()
 	out := make([]PlanOffer, 0, len(s.cfg.PlanPrices))
 	for _, plan := range []string{"plus", "pro", "team"} {
 		price, ok := s.cfg.PlanPrices[plan]
@@ -128,15 +144,31 @@ func (s *Service) Plans() []PlanOffer {
 	return out
 }
 
-// CreateOrder validates the request, creates a pending order and asks the
-// provider for payment instructions. WeChat orders are created upstream
-// before the row is inserted so a provider failure never leaves a dangling
-// pending order; crypto instructions are computed locally.
+// CreateOrder validates the request, creates a pending plan order and asks
+// the provider for payment instructions.
 func (s *Service) CreateOrder(ctx context.Context, user store.User, plan, provider string) (*store.PaymentOrder, *Intent, error) {
 	price, ok := s.cfg.PlanPrices[plan]
 	if !ok || price <= 0 {
 		return nil, nil, &Error{Status: http.StatusBadRequest, Code: "invalid_plan", Message: "unknown or unpurchasable plan: " + plan}
 	}
+	return s.createOrder(ctx, user, KindPlan, plan, price, provider)
+}
+
+// CreateWalletOrder creates a pending order that credits the user's prepaid
+// wallet balance by amountMicro once payment is confirmed.
+func (s *Service) CreateWalletOrder(ctx context.Context, user store.User, amountMicro int64, provider string) (*store.PaymentOrder, *Intent, error) {
+	if amountMicro < MinTopUpMicro || amountMicro > MaxTopUpMicro {
+		return nil, nil, &Error{Status: http.StatusBadRequest, Code: "invalid_amount",
+			Message: fmt.Sprintf("top-up amount must be between $%s and $%s", formatMicroAmount(MinTopUpMicro), formatMicroAmount(MaxTopUpMicro))}
+	}
+	return s.createOrder(ctx, user, KindWallet, WalletPlan, amountMicro, provider)
+}
+
+// createOrder creates a pending order and asks the provider for payment
+// instructions. WeChat orders are created upstream before the row is inserted
+// so a provider failure never leaves a dangling pending order; crypto
+// instructions are computed locally with unique-amount conflict retries.
+func (s *Service) createOrder(ctx context.Context, user store.User, kind, plan string, price int64, provider string) (*store.PaymentOrder, *Intent, error) {
 	if !s.Available(provider) {
 		return nil, nil, &Error{Status: http.StatusBadRequest, Code: "provider_unavailable",
 			Message: "payment method " + provider + " is not configured on this platform"}
@@ -149,6 +181,7 @@ func (s *Service) CreateOrder(ctx context.Context, user store.User, plan, provid
 	order := store.PaymentOrder{
 		ID:          uuid.New(),
 		UserID:      user.ID,
+		Kind:        kind,
 		Plan:        plan,
 		Provider:    provider,
 		AmountMicro: price,

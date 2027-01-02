@@ -353,6 +353,12 @@ func (s *Server) handleDownloadInvoice(w http.ResponseWriter, r *http.Request) {
 	if inv.Status == "void" {
 		statusLine = "VOID"
 	}
+	desc := fmt.Sprintf("freetoken %s plan subscription", order.Plan)
+	period := "30 days"
+	if order.Kind == "wallet" || order.Plan == "wallet" {
+		desc = "freetoken wallet balance top-up"
+		period = "—"
+	}
 	doc := fmt.Sprintf(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Invoice %s</title>
 <style>body{font:14px/1.5 system-ui,sans-serif;max-width:760px;margin:40px auto;padding:24px;color:#111}
@@ -366,13 +372,13 @@ table{width:100%%;border-collapse:collapse;margin-top:20px}th,td{text-align:left
 <div class="row"><div><strong>Bill to</strong><br>%s<br>Tax ID: %s<br>%s</div>
 <div><strong>Payment reference</strong><br>Order: %s<br>Method: %s<br>Paid at: %s</div></div>
 <table><thead><tr><th>Description</th><th>Period</th><th>Amount</th></tr></thead>
-<tbody><tr><td>freetoken %s plan subscription</td><td>%d days</td><td>$%s %s</td></tr></tbody></table>
+<tbody><tr><td>%s</td><td>%s</td><td>$%s %s</td></tr></tbody></table>
 <p class="muted" style="margin-top:24px">Amounts are denominated in USD. Cryptocurrency payments settle at the network/contract amount recorded on the order; WeChat payments settle in CNY per the applicable exchange rate.</p>
 </body></html>`,
 		html.EscapeString(inv.Number), html.EscapeString(inv.Number), html.EscapeString(inv.CreatedAt.UTC().Format(time.RFC3339)), html.EscapeString(statusLine),
 		html.EscapeString(inv.Title), html.EscapeString(inv.TaxID), html.EscapeString(inv.Email),
 		html.EscapeString(order.OutTradeNo), html.EscapeString(order.Provider), html.EscapeString(timeOrDash(order.PaidAt)),
-		html.EscapeString(order.Plan), 30, formatMicroUSD(inv.AmountMicro), html.EscapeString(inv.Currency))
+		html.EscapeString(desc), period, formatMicroUSD(inv.AmountMicro), html.EscapeString(inv.Currency))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="invoice-`+inv.Number+`.html"`)
 	w.Header().Set("Cache-Control", "no-store")
