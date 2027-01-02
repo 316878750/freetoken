@@ -142,6 +142,12 @@ func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter 
 // metrics and emits one structured access log line per request. Route labels
 // use the chi route pattern (never the raw path) so cardinality stays bounded.
 func AccessMiddleware(plane string, logger *slog.Logger, trustProxy bool) func(http.Handler) http.Handler {
+	return AccessMiddlewareWithTrust(plane, logger, func() bool { return trustProxy })
+}
+
+// AccessMiddlewareWithTrust is like AccessMiddleware but resolves trustProxy
+// per request (useful when runtime settings are adjusted after Router build).
+func AccessMiddlewareWithTrust(plane string, logger *slog.Logger, trustFn func() bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
@@ -167,7 +173,7 @@ func AccessMiddleware(plane string, logger *slog.Logger, trustProxy bool) func(h
 			Default.Add("freetoken_http_request_duration_seconds_sum", dur.Seconds(), map[string]string{"plane": plane, "route": route})
 			Default.Inc("freetoken_http_request_duration_seconds_count", map[string]string{"plane": plane, "route": route})
 			Default.Add("freetoken_http_response_bytes_total", float64(rec.bytes), map[string]string{"plane": plane})
-			ip := httpx.ClientIP(r, trustProxy)
+			ip := httpx.ClientIP(r, trustFn())
 			requestID := middleware.GetReqID(r.Context())
 			if logger != nil {
 				logger.Info("http_request",

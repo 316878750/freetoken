@@ -132,6 +132,7 @@ func runServe() {
 		logger.Error("vault init failed", "error", err)
 		os.Exit(1)
 	}
+	st.SetTOTPVault(v)
 
 	eg := egress.New(cfg.AllowPrivateEgress, cfg.UpstreamTimeout)
 	if cfg.UpstreamProxy != "" {
@@ -201,6 +202,12 @@ func runServe() {
 
 	publicApp := httpapi.New(st, gw, logger, cfg.MaxBodyBytes)
 	publicApp.SetMetricsToken(cfg.MetricsToken)
+	publicApp.SetTrustProxy(cfg.TrustProxy)
+	publicApp.SetEnv(cfg.Env)
+	publicApp.SetStreamIdleTimeout(cfg.UpstreamTimeout)
+	if cfg.Env == "production" {
+		logger.Warn("rate limiters and key cooldowns are in-process per instance; multi-instance deployments must enforce shared rate limits at a gateway or use sticky sessions")
+	}
 	publicHandler := publicApp.Router()
 	consoleApp := console.New(st, v, gw, cfg, logger, web.Dist())
 	// Operational alerts: the gateway fires key/quota alerts into the console's

@@ -405,7 +405,7 @@
     authCard(el("div", null,
       tabs, form,
       mode === "login" ? el("p", { style: "margin:12px 0 0;font-size:12px;text-align:right" },
-        el("a", { href: "javascript:void(0)", text: "Forgot password?", onclick: function () { renderAuth("forgot"); } })
+        el("a", { href: "#", text: "Forgot password?", onclick: function (e) { if (e) e.preventDefault(); renderAuth("forgot"); } })
       ) : null
     ));
     email.focus();
@@ -438,7 +438,7 @@
     );
     authCard(el("div", null, form,
       el("p", { style: "margin:12px 0 0;font-size:12px" },
-        el("a", { href: "javascript:void(0)", text: "← Back to sign in", onclick: function () { renderAuth("login"); } })
+        el("a", { href: "#", text: "← Back to sign in", onclick: function (e) { if (e) e.preventDefault(); renderAuth("login"); } })
       )
     ));
     code.focus();
@@ -475,7 +475,7 @@
       form,
       state.authFeatures && state.authFeatures.smtp_enabled === false ? el("p", { class: "muted", style: "margin:12px 0 0;font-size:12px", text: "Email delivery is not configured on this server, so reset emails cannot be sent. Ask the administrator to configure SMTP." }) : null,
       el("p", { style: "margin:12px 0 0;font-size:12px" },
-        el("a", { href: "javascript:void(0)", text: "← Back to sign in", onclick: function () { renderAuth("login"); } })
+        el("a", { href: "#", text: "← Back to sign in", onclick: function (e) { if (e) e.preventDefault(); renderAuth("login"); } })
       )
     ));
     email.focus();
@@ -517,7 +517,7 @@
       el("h2", { style: "margin:0 0 8px;font-size:18px", text: "Choose a new password" }),
       form,
       el("p", { style: "margin:12px 0 0;font-size:12px" },
-        el("a", { href: "javascript:void(0)", text: "← Back to sign in", onclick: function () { state.resetToken = null; renderAuth("login"); } })
+        el("a", { href: "#", text: "← Back to sign in", onclick: function (e) { if (e) e.preventDefault(); state.resetToken = null; renderAuth("login"); } })
       )
     ));
     password.focus();

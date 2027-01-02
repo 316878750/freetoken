@@ -7,12 +7,15 @@ package console
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,6 +67,8 @@ type Server struct {
 	health           *health.Checker
 	dummyHash        string
 	webFS            fs.FS
+	csp              string
+	prod             bool
 }
 
 // Alerts returns the console's alert service so the gateway and background
@@ -95,6 +100,8 @@ func New(st *store.Store, v *vault.Vault, gw *gateway.Gateway, cfg *config.Confi
 		alerts:           alerts.New(logger, cfg.AlertWebhookURL),
 		dummyHash:        dummy,
 		webFS:            webFS,
+		csp:              buildCSP(webFS),
+		prod:             cfg != nil && cfg.Env == "production",
 	}
 	s.health = health.New(st, gw, s.alerts, logger, cfg.HealthInterval)
 	// Alert email delivery: fired alerts are emailed through the configured
@@ -137,7 +144,7 @@ func (s *Server) Router() http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RequestID)
 	r.Use(metrics.AccessMiddleware("console", s.logger, s.cfg.TrustProxy))
-	r.Use(securityHeaders)
+	r.Use(s.securityHeaders)
 
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -198,13 +205,47 @@ func (s *Server) Router() http.Handler {
 	return r
 }
 
-func securityHeaders(next http.Handler) http.Handler {
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		if s.csp != "" {
+			w.Header().Set("Content-Security-Policy", s.csp)
+		}
+		if r.TLS != nil || s.prod {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+var scriptBlockRe = regexp.MustCompile(`(?s)<script([^>]*)>(.*?)</script>`)
+
+// buildCSP computes a Content-Security-Policy that only allows inline scripts
+// whose exact SHA-256 hash matches the embedded console bundle (no
+// 'unsafe-inline' for scripts).
+func buildCSP(webFS fs.FS) string {
+	policy := "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; " +
+		"connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; " +
+		"frame-ancestors 'none'; form-action 'self'"
+	if webFS == nil {
+		return policy + "; script-src 'self'"
+	}
+	data, err := fs.ReadFile(webFS, "index.html")
+	if err != nil {
+		return policy + "; script-src 'self'"
+	}
+	scriptSrc := "'self'"
+	for _, m := range scriptBlockRe.FindAllSubmatch(data, -1) {
+		attrs, body := string(m[1]), m[2]
+		if strings.Contains(strings.ToLower(attrs), "src=") || len(body) == 0 {
+			continue
+		}
+		sum := sha256.Sum256(body)
+		scriptSrc += " 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	}
+	return policy + "; script-src " + scriptSrc
 }
 
 func noStore(next http.Handler) http.Handler {

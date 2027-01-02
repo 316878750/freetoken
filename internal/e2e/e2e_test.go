@@ -275,6 +275,7 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	st := store.New(pool)
+	st.SetTOTPVault(v)
 	eg := egress.New(true, 10*time.Second)
 	if err := eg.SetAllowedBaseURLs([]string{mock.URL + "/groq/v1", mock.URL + "/cerebras/v1", mock.URL + "/openrouter/v1"}); err != nil {
 		t.Fatal(err)

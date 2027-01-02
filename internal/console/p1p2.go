@@ -27,9 +27,40 @@ func writeCSV(w http.ResponseWriter, filename string, headers []string, rows [][
 	cw := csv.NewWriter(w)
 	_ = cw.Write(headers)
 	for _, row := range rows {
-		_ = cw.Write(row)
+		safe := make([]string, len(row))
+		for i, cell := range row {
+			safe[i] = csvSafeCell(cell)
+		}
+		_ = cw.Write(safe)
 	}
 	cw.Flush()
+}
+
+// csvSafeCell neutralizes spreadsheet formula injection (CSV/Excel formulas
+// starting with =, +, -, @, or a tab/CR prefix) in user-controlled exports.
+// Plain numeric values (including negative amounts) are left untouched.
+func csvSafeCell(s string) string {
+	if s == "" {
+		return s
+	}
+	trimmed := strings.TrimLeft(s, " \t")
+	c := s[0]
+	if c == '\t' || c == '\r' {
+		return "'" + s
+	}
+	if trimmed == "" {
+		return s
+	}
+	f := trimmed[0]
+	if f == '=' || f == '+' || f == '@' || f == '-' {
+		if trimmed == s {
+			if _, err := strconv.ParseFloat(s, 64); err == nil {
+				return s // genuine number like -12.500000
+			}
+		}
+		return "'" + s
+	}
+	return s
 }
 
 // formatMicroUSD renders micro-USD as an exact decimal string with 6 decimals.

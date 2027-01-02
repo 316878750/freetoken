@@ -52,6 +52,8 @@ func (r *Registry) describeDefaults() {
 	r.describe("freetoken_cost_micro_total", KindCounter, "Settled usage cost in micro-USD by provider and model.")
 	r.describe("freetoken_upstream_errors_total", KindCounter, "Upstream failures by provider and error code.")
 	r.describe("freetoken_billing_errors_total", KindCounter, "Wallet settlement, hold release and usage persistence failures after retries by operation.")
+	r.describe("freetoken_request_logs_dropped_total", KindCounter, "Request log records lost due to queue overflow or database write failures.")
+	r.describe("freetoken_request_logs_queue_depth", KindGauge, "Buffered request log records waiting to be persisted.")
 	r.describe("freetoken_alerts_total", KindCounter, "Alerts fired by rule and severity.")
 	r.describe("freetoken_alerts_last_fired_timestamp_seconds", KindGauge, "Unix timestamp of the most recent alert per rule.")
 	r.describe("freetoken_users_total", KindGauge, "Registered users.")

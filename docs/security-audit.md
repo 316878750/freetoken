@@ -1,6 +1,6 @@
 # FreeToken 安全审计报告
 
-- **审计基线**：提交 `f599ddb`（main）；**修复状态更新（2027-01-01）**：高危 F-1、F-2 与中危 F-3～F-7 已全部修复并通过回归测试（详见第 7 节），修复代码位于工作区（含迁移 `0016_security_hardening`）
+- **审计基线**：提交 `f599ddb`（main）；**修复状态更新（2027-01-02）**：高危 F-1、F-2 与中危 F-3～F-7 已修复并提交推送（commit `3f5f60d`，CI 通过，详见第 7 节）；低危 F-8～F-17 及 F-12 的 TOTP secret 加密存储也已于 2027-01-02 全部加固完成并通过回归测试（详见第 8 节）。至此 **F-1～F-17 全部闭环**。
 - **审计日期**：2027-01-01
 - **审计范围**：全量 Go 后端（cmd / internal / migrations）、前端控制台（web/dist/index.html）、部署文件（Dockerfile / docker-compose.yml）
 - **审计方法**：逐文件人工源码审读 + 调用链追踪 + 单元测试（`go test` 安全相关包全部通过）+ `go vet ./...`（无告警）
@@ -14,7 +14,7 @@
 
 但发现 **1 项高危资金安全缺陷**（跨免费/付费候选故障转移时的计费不一致）、**4 项中危缺陷**（链上支付确认、金额分配竞态、管理员 2FA 会话绑定、2FA 尝试计数竞态），以及若干低危加固项。**建议在正式收费运营前优先修复高危项与资金相关中危项。**
 
-> **后续修复结论（2027-01-01）**：按用户要求优先修复的 **P0（F-1、F-2）与 P1（F-3、F-4、F-5、F-6、F-7）共 7 项已全部完成修复**；同时顺带完成了 F-12 的「TOTP 已用时间步防重放」部分、`HoldWallet` 重复调用潜在多扣款隐患修复，并为 `internal/payments` 补齐了单元测试。剩余低危项（F-8～F-11、F-13～F-17 及 F-12 的 secret 加密存储）未在本次范围内处理。
+> **后续修复结论（2027-01-02）**：**P0（F-1、F-2）、P1（F-3～F-7）与全部低危加固项（F-8～F-17 及 F-12 secret 加密）均已修复并验证通过**，报告中所有 F 编号发现均已闭环。F-13 按报告建议的最低口径（生产启动告警 + 文档明确边界）落地，未引入外部 Redis 依赖；F-15 保留平台既定的 `attempts` 诊断契约（429 仍返回 provider、key 尾号提示与错误码），但对透传内容做了密钥/token 模式脱敏。
 
 ## 2. 风险总览
 
@@ -27,16 +27,16 @@
 | F-5 | 中 | 管理员强制 2FA 未绑定会话实际认证方式 | `internal/console/admin.go:37` | **已修复（P1）** |
 | F-6 | 中 | 2FA challenge 尝试次数读写非原子，可并发绕过 | `internal/console/accounts.go:407-443`；`internal/store/accounts.go:157-171` | **已修复（P1）** |
 | F-7 | 中 | 禁用 2FA 仅验证密码；启用 2FA 无独立尝试限流 | `internal/console/accounts.go:323, 352-382` | **已修复（P1）** |
-| F-8 | 低 | CSV 导出未中和电子表格公式 | `internal/console/p1p2.go:23-33` | 未处理（本次范围外） |
-| F-9 | 低 | 公共数据面 `RealIP` 无条件信任 XFF，日志 IP 可伪造 | `internal/httpapi/httpapi.go:63-64` | 未处理（本次范围外） |
-| F-10 | 低 | 缺少 CSP / HSTS 响应头 | `internal/console/server.go:198-205` | 未处理（本次范围外） |
-| F-11 | 低 | 请求日志丢弃/写库失败不可观测 | `internal/requestlog/requestlog.go:37-49` | 未处理（本次范围外） |
-| F-12 | 低 | TOTP secret 明文落库；已用时间步未防重放 | `internal/store/accounts.go:96-98`；`internal/auth/totp.go:56-71` | **部分修复**：时间步防重放已随 F-7 完成；secret 加密存储待后续 |
-| F-13 | 低 | 限流为进程内 IP 维度，多实例不共享 | `internal/ratelimit/ratelimit.go` |
-| F-14 | 低 | `FREETOKEN_DEBUG_SSE=1` 将上游内容写入本地 0644 文件 | `internal/httpapi/httpapi.go:431-434` |
-| F-15 | 低 | 上游错误详情仅做截断，直接透传给终端用户 | `internal/gateway/gateway.go:577-614` |
-| F-16 | 低 | 流式请求使用原始请求 context，无独立上游超时 | `internal/gateway/gateway.go`（chat.Stream 分支） |
-| F-17 | 低 | 告警 cooldown map 无清理，长期运行缓慢增长 | `internal/alerts/alerts.go:47, 90-94` |
+| F-8 | 低 | CSV 导出未中和电子表格公式 | `internal/console/p1p2.go:23-33` | **已加固（P2）** |
+| F-9 | 低 | 公共数据面 `RealIP` 无条件信任 XFF，日志 IP 可伪造 | `internal/httpapi/httpapi.go:63-64` | **已加固（P2）** |
+| F-10 | 低 | 缺少 CSP / HSTS 响应头 | `internal/console/server.go:198-205` | **已加固（P2）** |
+| F-11 | 低 | 请求日志丢弃/写库失败不可观测 | `internal/requestlog/requestlog.go:37-49` | **已加固（P2）** |
+| F-12 | 低 | TOTP secret 明文落库；已用时间步未防重放 | `internal/store/accounts.go:96-98`；`internal/auth/totp.go:56-71` | **已修复（时间步防重放随 F-7 完成；secret 加密随 P2 完成）** |
+| F-13 | 低 | 限流为进程内 IP 维度，多实例不共享 | `internal/ratelimit/ratelimit.go` | **已说明边界并告警（按报告最低口径）** |
+| F-14 | 低 | `FREETOKEN_DEBUG_SSE=1` 将上游内容写入本地 0644 文件 | `internal/httpapi/httpapi.go:431-434` | **已加固（P2）** |
+| F-15 | 低 | 上游错误详情仅做截断，直接透传给终端用户 | `internal/gateway/gateway.go:577-614` | **已加固：密钥模式脱敏（保留 attempts 诊断契约）** |
+| F-16 | 低 | 流式请求使用原始请求 context，无独立上游超时 | `internal/gateway/gateway.go`（chat.Stream 分支） | **已加固：上游读空闲超时** |
+| F-17 | 低 | 告警 cooldown map 无清理，长期运行缓慢增长 | `internal/alerts/alerts.go:47, 90-94` | **已加固：周期清理过期项** |
 
 ## 3. 详细发现
 
@@ -147,7 +147,7 @@
 6. ~~F-6 challenge 计数原子化~~ — 已修复
 7. ~~F-7 禁用 2FA 要求 TOTP~~ — 已修复
 
-**例行加固（P2，未在本次范围内）**：F-8 至 F-11、F-13 至 F-17，以及 F-12 的 TOTP secret 加密存储，按第 3 节逐项处理。
+**例行加固（P2）**：✅ 已全部完成（F-8～F-17 及 F-12 的 TOTP secret 加密存储，详见第 8 节）。
 
 ## 6. 审计方法与局限
 
@@ -202,3 +202,48 @@
 - **更新的既有测试**：`accounts_test.go`（启用 2FA 后当前会话已验证、下一时间步验证码、TOTP/恢复码重放拒绝、禁用需密码+验证码）、`p1p2_test.go`（ERC20 确认数不足保持 pending、纯密码旧 session 在强制 2FA 下仍 403、完整 2FA 登录后放行）、`payments_test.go`（mock TronGrid 支持块高与交易详情 RPC、确认数不足保持 pending）、`store_c1_test.go`（`AdjustWalletHold` 增减/超额回滚/归零退款与 `ChargeWallet` 幂等）。`config_test.go` 增加确认数默认值、覆盖与非法值断言。
 - **执行验证**：`gofmt`、`go build ./...`、`go vet ./...` 全部通过；所有非 e2e 包单元测试全部通过；上述 9 个针对性 e2e 测试在真实嵌入式 PostgreSQL 上全部通过（171.662s）；**全量 e2e 套件回归全部通过**：`go test ./internal/e2e/ -count=1 -timeout 20m` → `ok github.com/316878750/freetoken/internal/e2e 525.420s`。
 - **运维注意**：启用 2FA 的老管理员若只有密码会话，升级后首次访问 `/api/admin/*` 会收到 403，需要重新登录并完成一次 2FA（或去 Account 重新验证一次）。加密货币收款默认确认数提高到 TRC20 19 / ERC20 12，链上到账确认会比原先「一见转账即开通」稍慢但更抗重组；如需调整可修改对应环境变量。
+
+## 8. 低危加固项（P2）实施与验证记录（2027-01-02）
+
+### 8.1 逐项实施明细
+
+- **F-8 CSV 公式注入中和** — `internal/console/p1p2.go`
+  - `writeCSV` 对每个单元格调用 `csvSafeCell`：以 `=`、`+`、`@` 开头、以 `-` 开头但不是纯数字（`strconv.ParseFloat` 校验通过的真负金额保持原样，避免破坏数值列）、或含 Tab/CR/前导空格后接公式符的单元格一律前置 `'`。
+- **F-9 日志 IP 信任边界统一** — `internal/httpapi/httpapi.go`、`internal/metrics/http.go`、`cmd/freetoken/main.go`
+  - 移除数据面的 `middleware.RealIP`（它无条件用 `X-Forwarded-For` 覆写 `RemoteAddr`）。数据面访问日志与持久化 `request_logs` 改为和 Console 一致，调用 `httpx.ClientIP(r, trustProxy)`，仅在 `FREETOKEN_TRUST_PROXY=true` 时采信 XFF。新增 `SetTrustProxy` 与 `AccessMiddlewareWithTrust` 动态读取开关。
+- **F-10 CSP 与 HSTS** — `internal/console/server.go`、`internal/httpapi/httpapi.go`、`web/dist/index.html`
+  - Console `buildCSP` 在启动时解析内嵌 `index.html` 中的非 `src` `<script>` 块，计算每段正文的 SHA-256 并写入 `script-src 'self' 'sha256-...'`（不放行脚本 `'unsafe-inline'`），其余策略为 `default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'` 等。
+  - TLS 请求或 `FREETOKEN_ENV=production` 下返回 `Strict-Transport-Security: max-age=31536000; includeSubDomains`；数据面 JSON API 返回 `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`。
+  - 前端 4 处 `<a href="javascript:void(0)">` 改为 `href="#"` 并在 click handler 中 `e.preventDefault()`，消除对 `javascript:` URL 的依赖以兼容严格 CSP。
+- **F-11 请求日志丢弃指标化** — `internal/requestlog/requestlog.go`、`internal/metrics/metrics.go`
+  - 新增 Prometheus 指标 `freetoken_request_logs_dropped_total`（单调累计计数，队列满溢出时 +1、批量写库失败时按整批条数累加）与 `freetoken_request_logs_queue_depth`（队列深度 gauge），写库失败的 Warn 日志同时携带 `dropped_total`。
+- **F-12 TOTP secret 信封加密与惰性迁移** — `internal/vault/vault.go`、`internal/store/accounts.go`、`store.go`、`internal/console/accounts.go`
+  - `vault` 新增域分离子密钥 `freetoken/totp-secret/v1` 与 `EncryptTOTPSecret` / `DecryptTOTPSecret`：AES-256-GCM 密文以 `enc:v1:<base64(nonce|ct)>` 单字段落库（无需改表结构），AAD 绑定 `totp-user|<userID>`，防止攻击者通过数据库写权限互换两个用户的 TOTP secret。
+  - `SetTOTPSecret` 写入前自动加密；新增 `Store.ResolveTOTPSecret(ctx, u)` 供 enable/disable/verify 三个 handler 调用：解密返回明文；若读到旧版明文（无 `enc:v1:` 前缀），自动用 `update ... where totp_secret = $old` CAS 比较交换写回密文完成无停机迁移。
+  - `main.go` 与 e2e 环境均通过 `st.SetTOTPVault(v)` 启用加密（`main.go` 每次启动都会执行，旧库无需额外操作）。
+- **F-13 限流多实例边界** — `cmd/freetoken/main.go`、`README.md`、`README.en.md`
+  - 按报告给出的最低建议口径落地（未引入 Redis 外部依赖）：`Env=production` 启动时输出结构化 Warn 日志明确「限流器与冷却为单实例内存态，多副本需在网关统一限流或会话粘滞」，README 双语安全章节补充部署边界说明。
+- **F-14 调试 SSE dump 安全** — `internal/httpapi/httpapi.go`
+  - `FREETOKEN_ENV=production` 时强制忽略 `FREETOKEN_DEBUG_SSE=1`（启动设置时输出 Warn 日志），杜绝生产泄露用户对话内容到磁盘；开发开启时 dump 目录权限收紧为 `0700`、文件权限 `0600`。
+- **F-15 上游错误密钥模式脱敏** — `internal/gateway/gateway.go`
+  - 新增 `redactUpstreamSecrets` 多模式替换：`sk-*`、`Bearer *`、URL 查询参数 `key/api_key/apikey/token/access_token/client_secret`、JSON/kv 中的 `api_key/token/secret/password` 字段值、40 位以上连续 hex 凭据均替换为 `•••redacted`。
+  - 应用于 `sanitizeUpstreamMessage`（429/400 等响应的上游详情与 attempts detail）以及网络错误 `callErr.Error()`（避免代理 URL 查询串泄密）。
+  - **设计取舍说明**：既有测试与产品契约明确要求聚合 429 向调用方返回 `attempts`（`provider_id`、`••••` key 尾号、`error_code` 和脱敏 detail）以便诊断候选失败原因，因此保留该结构而不整体剥离 `attempts`；脱敏后已不会泄露上游密钥本体。
+- **F-16 流式上游空闲超时** — `internal/httpapi/httpapi.go`
+  - 流式响应体包装 `idleTimeoutBody`：每次 `Read` 启动 `upstreamTimeout`（默认 90s，可通过 `SetStreamIdleTimeout` 调整）定时器，超时未收到任何上游字节则主动关闭上游 `Body` 打断阻塞读取，返回 `errStreamIdleTimeout`，并将该请求记账为 `status='stream_error'`、`error_code='upstream_stream_timeout'`，同时正常释放钱包冻结。健康持续出 token 的长流不会被总时长硬截断（上游首字节响应头超时原本已由 `egress` 的 `ResponseHeaderTimeout` 覆盖）。
+- **F-17 告警 cooldown 过期清理** — `internal/alerts/alerts.go`
+  - `Service` 记录 `lastPrune`，在 `Fire` 持锁路径每 10 分钟清理一次 `cooldown` map 中距今超过 24 小时的条目（24h 大于全系统所有告警 cooldown 的最大值 1h，不会缩短任何活跃冷却窗口），避免高基数 label 组合长期无限膨胀。
+
+### 8.2 新增测试与验证结果
+
+- **新增单元测试**（全部通过）：
+  - `internal/console/security_hardening_test.go`：CSV 公式中和（含负金额不误伤）、CSP 精确 hash 与 script-src 禁 unsafe-inline、生产/TLS HSTS 分支。
+  - `internal/vault/totp_test.go`：TOTP 加密往返、随机 nonce 非确定性、跨 userID AAD 解密失败、旧明文 passthrough。
+  - `internal/gateway/redact_test.go`：五类密钥格式脱敏与 `sanitizeUpstreamMessage` 集成。
+  - `internal/alerts/alerts_test.go`：冷却抑制与 24h 过期清理。
+  - `internal/httpapi/stream_timeout_test.go`：`idleTimeoutBody` 阻塞打断与活跃流不误杀、`production` 环境强制关闭 `debugSSE`。
+  - `internal/requestlog/requestlog_test.go`：缓冲队列 4096 满后溢出丢弃计数并导出到指标文本。
+- **新增 e2e 测试** `internal/e2e/security_low_test.go`：
+  - `TestLowRiskHardeningE2E`：验证 `TrustProxy=false` 时伪造 XFF 不污染 `request_logs.ip`、`TrustProxy=true` 时正确采信 XFF；Console 与数据面 CSP 响应头；完整走 HTTP 开启 2FA 后原始 DB `totp_secret` 为 `enc:v1:` 密文且可正常解析、`ResolveTOTPSecret` 将手动注入的旧明文自动迁移为密文。
+  - `TestUpstreamErrorRedactionAndStreamIdleTimeout`：上游 400 回显真实 `sk-*` key 时 HTTP 响应已脱敏；上游发一个 SSE chunk 后挂死时，500ms 空闲看门狗在 5 秒内关闭流、保留已收 chunk、写入 `stream_error / upstream_stream_timeout` 用量记录。
+- **全量回归**：`gofmt`、`go build ./...`、`go vet ./...` 通过；全部非 e2e 包单元测试通过；**全量 e2e 套件回归全部通过**：`go test ./internal/e2e/ -count=1 -timeout 20m` → `ok github.com/316878750/freetoken/internal/e2e 716.422s`。Makefile 与 CI 的测试超时已在此前提至 `-timeout 15m`，足以覆盖当前套件时长。

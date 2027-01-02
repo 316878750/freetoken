@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/316878750/freetoken/internal/catalog"
+	"github.com/316878750/freetoken/internal/vault"
 )
 
 var (
@@ -25,10 +26,17 @@ var (
 )
 
 // Store wraps a pgx pool.
-type Store struct{ pool *pgxpool.Pool }
+type Store struct {
+	pool      *pgxpool.Pool
+	totpVault *vault.Vault
+}
 
 // New returns a Store backed by pool.
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+
+// SetTOTPVault enables AES-256-GCM encryption at rest for TOTP secrets. When
+// unset, secrets are stored as-is (used by bare unit tests).
+func (s *Store) SetTOTPVault(v *vault.Vault) { s.totpVault = v }
 
 // Pool exposes the underlying pool for migrations and seeding.
 func (s *Store) Pool() *pgxpool.Pool { return s.pool }

@@ -38,18 +38,25 @@ type Notifier func(Alert)
 
 // Service stores recent alerts and delivers them to the optional webhook.
 type Service struct {
-	mu       sync.Mutex
-	logger   *slog.Logger
-	webhook  string
-	notifier Notifier
-	client   *http.Client
-	alerts   []Alert
-	cooldown map[string]time.Time
-	nextID   int64
-	now      func() time.Time
+	mu        sync.Mutex
+	logger    *slog.Logger
+	webhook   string
+	notifier  Notifier
+	client    *http.Client
+	alerts    []Alert
+	cooldown  map[string]time.Time
+	lastPrune time.Time
+	nextID    int64
+	now       func() time.Time
 }
 
-const maxAlerts = 200
+const (
+	maxAlerts             = 200
+	cooldownPruneInterval = 10 * time.Minute
+	// cooldownRetention exceeds every rule cooldown used in the codebase (max
+	// 1h) so pruning never shortens an active cooldown window.
+	cooldownRetention = 24 * time.Hour
+)
 
 // New returns an alert service. webhook may be empty to disable webhook
 // delivery.
@@ -92,6 +99,9 @@ func (s *Service) Fire(rule, severity, message string, labels map[string]string,
 		return false
 	}
 	s.cooldown[key] = now
+	if s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= cooldownPruneInterval {
+		s.pruneCooldownLocked(now)
+	}
 	s.nextID++
 	alert := Alert{
 		ID:       s.nextID,
@@ -178,6 +188,17 @@ func (s *Service) Count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.alerts)
+}
+
+// pruneCooldownLocked removes expired cooldown entries so high-cardinality
+// label combinations cannot grow the map indefinitely. Caller holds s.mu.
+func (s *Service) pruneCooldownLocked(now time.Time) {
+	for k, last := range s.cooldown {
+		if now.Sub(last) > cooldownRetention {
+			delete(s.cooldown, k)
+		}
+	}
+	s.lastPrune = now
 }
 
 func canonicalLabels(labels map[string]string) string {

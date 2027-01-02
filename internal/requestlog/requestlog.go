@@ -25,6 +25,7 @@ type Writer struct {
 
 // NewWriter creates a buffered writer. Call Run in a goroutine to start it.
 func NewWriter(st *store.Store, logger *slog.Logger) *Writer {
+	metrics.Default.Set("freetoken_request_logs_dropped_total", 0, nil)
 	return &Writer{
 		st:     st,
 		logger: logger,
@@ -41,7 +42,8 @@ func (w *Writer) Enqueue(l metrics.RequestLog) {
 	select {
 	case w.ch <- l:
 	default:
-		w.dropped.Add(1)
+		d := w.dropped.Add(1)
+		metrics.Default.Set("freetoken_request_logs_dropped_total", float64(d), nil)
 	}
 }
 
@@ -70,11 +72,18 @@ func (w *Writer) Run(ctx context.Context) {
 				UserID: l.UserID, ProviderID: l.ProviderID, ModelID: l.ModelID, ErrorCode: l.ErrorCode, CreatedAt: l.CreatedAt,
 			})
 		}
-		if err := w.st.InsertRequestLogs(bctx, rows); err != nil && w.logger != nil {
-			w.logger.Warn("persist request logs failed", "count", len(rows), "error", err)
+		if err := w.st.InsertRequestLogs(bctx, rows); err != nil {
+			// A failed batch is dropped from the buffer; count it as lost so the
+			// drop metric reflects both queue overflow and DB write failures.
+			d := w.dropped.Add(int64(len(rows)))
+			metrics.Default.Set("freetoken_request_logs_dropped_total", float64(d), nil)
+			if w.logger != nil {
+				w.logger.Warn("persist request logs failed", "count", len(rows), "dropped_total", d, "error", err)
+			}
 		}
 		cancel()
 		batch = batch[:0]
+		metrics.Default.Set("freetoken_request_logs_queue_depth", float64(len(w.ch)), nil)
 	}
 	for {
 		select {

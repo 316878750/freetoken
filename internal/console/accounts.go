@@ -324,7 +324,13 @@ func (s *Server) handle2FAEnable(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "totp_not_setup", "start two-factor setup first")
 		return
 	}
-	step, ok := auth.VerifyTOTPStep(u.TOTPSecret, req.Code, time.Now())
+	secret, err := s.store.ResolveTOTPSecret(r.Context(), u)
+	if err != nil {
+		s.logger.Error("decrypt totp secret failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	step, ok := auth.VerifyTOTPStep(secret, req.Code, time.Now())
 	if !ok {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_code", "verification code is incorrect")
 		return
@@ -403,8 +409,14 @@ func (s *Server) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_code", "an authenticator code or recovery code is required to disable 2FA")
 		return
 	}
+	secret, err := s.store.ResolveTOTPSecret(r.Context(), u)
+	if err != nil {
+		s.logger.Error("decrypt totp secret failed", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
 	valid := false
-	if step, ok := auth.VerifyTOTPStep(u.TOTPSecret, code, time.Now()); ok {
+	if step, ok := auth.VerifyTOTPStep(secret, code, time.Now()); ok {
 		claimed, err := s.store.ClaimTOTPStep(r.Context(), u.ID, step)
 		if err != nil {
 			s.logger.Error("claim totp step failed", "error", err)
@@ -485,9 +497,16 @@ func (s *Server) handle2FAVerify(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusUnauthorized, "invalid_challenge", "login challenge is invalid, expired or locked; sign in again")
 		return
 	}
+	secret, err := s.store.ResolveTOTPSecret(r.Context(), u)
+	if err != nil {
+		s.logger.Error("decrypt totp secret failed", "error", err)
+		_ = s.store.DeleteTwoFAChallenge(r.Context(), tokenHash)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
 	usedRecovery := false
 	valid := false
-	if step, ok := auth.VerifyTOTPStep(u.TOTPSecret, code, time.Now()); ok {
+	if step, ok := auth.VerifyTOTPStep(secret, code, time.Now()); ok {
 		claimed, cerr := s.store.ClaimTOTPStep(r.Context(), u.ID, step)
 		if cerr != nil {
 			s.logger.Error("claim totp step failed", "error", cerr)

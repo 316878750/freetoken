@@ -92,10 +92,37 @@ func (s *Store) ConsumeEmailToken(ctx context.Context, kind string, tokenHash []
 	return userID, nil
 }
 
-// SetTOTPSecret stores a pending (not yet enabled) TOTP secret.
+// SetTOTPSecret stores a pending (not yet enabled) TOTP secret. When a TOTP
+// vault is configured the secret is encrypted at rest with user-bound AAD.
 func (s *Store) SetTOTPSecret(ctx context.Context, userID int64, secret string) error {
+	if secret != "" && s.totpVault != nil {
+		enc, err := s.totpVault.EncryptTOTPSecret(userID, secret)
+		if err != nil {
+			return err
+		}
+		secret = enc
+	}
 	_, err := s.pool.Exec(ctx, `update users set totp_secret = $2, totp_enabled = false where id = $1`, userID, secret)
 	return err
+}
+
+// ResolveTOTPSecret decrypts a user's stored TOTP secret (u.TOTPSecret as loaded
+// from the database). Legacy plaintext secrets are transparently re-encrypted
+// in place via compare-and-swap so they never persist in cleartext.
+func (s *Store) ResolveTOTPSecret(ctx context.Context, u User) (string, error) {
+	if u.TOTPSecret == "" || s.totpVault == nil {
+		return u.TOTPSecret, nil
+	}
+	plain, legacy, err := s.totpVault.DecryptTOTPSecret(u.ID, u.TOTPSecret)
+	if err != nil {
+		return "", err
+	}
+	if legacy {
+		if enc, encErr := s.totpVault.EncryptTOTPSecret(u.ID, plain); encErr == nil {
+			_, _ = s.pool.Exec(ctx, `update users set totp_secret = $2 where id = $1 and totp_secret = $3`, u.ID, enc, u.TOTPSecret)
+		}
+	}
+	return plain, nil
 }
 
 // EnableTOTP activates 2FA for a user who has a pending secret and replaces

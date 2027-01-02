@@ -17,13 +17,16 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 const (
-	KeySize   = 32
-	nonceSize = 12
+	KeySize      = 32
+	nonceSize    = 12
+	totpEncPrefx = "enc:v1:"
 )
 
 var (
@@ -31,9 +34,10 @@ var (
 	ErrKeySize = errors.New("vault: master key must be 32 bytes")
 )
 
-// Vault encrypts platform-held upstream keys with a single master key.
+// Vault encrypts platform-held upstream keys and TOTP secrets with a master key.
 type Vault struct {
 	platformAEAD cipher.AEAD
+	totpAEAD     cipher.AEAD
 	fpKey        []byte
 }
 
@@ -54,7 +58,61 @@ func New(masterKey []byte) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Vault{platformAEAD: platformAEAD, fpKey: fpKey}, nil
+	totpBlock, err := aes.NewCipher(derive(masterKey, "freetoken/totp-secret/v1"))
+	if err != nil {
+		return nil, err
+	}
+	totpAEAD, err := cipher.NewGCM(totpBlock)
+	if err != nil {
+		return nil, err
+	}
+	return &Vault{platformAEAD: platformAEAD, totpAEAD: totpAEAD, fpKey: fpKey}, nil
+}
+
+// EncryptTOTPSecret encrypts a user's base32 TOTP secret for storage at rest.
+// The AAD binds the ciphertext to the user id so secrets cannot be swapped
+// between accounts in a compromised database.
+func (v *Vault) EncryptTOTPSecret(userID int64, secret string) (string, error) {
+	if secret == "" {
+		return "", nil
+	}
+	nonce := make([]byte, nonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("vault: nonce: %w", err)
+	}
+	ct := v.totpAEAD.Seal(nil, nonce, []byte(secret), totpAAD(userID))
+	blob := append(nonce, ct...)
+	return totpEncPrefx + base64.StdEncoding.EncodeToString(blob), nil
+}
+
+// IsEncryptedTOTPSecret reports whether a stored value is already encrypted.
+func IsEncryptedTOTPSecret(stored string) bool {
+	return strings.HasPrefix(stored, totpEncPrefx)
+}
+
+// DecryptTOTPSecret reverses EncryptTOTPSecret. Legacy plaintext values (from
+// before encryption-at-rest was enabled) are returned as-is so callers can
+// transparently re-encrypt them on next use.
+func (v *Vault) DecryptTOTPSecret(userID int64, stored string) (plain string, legacy bool, err error) {
+	if stored == "" {
+		return "", false, nil
+	}
+	if !strings.HasPrefix(stored, totpEncPrefx) {
+		return stored, true, nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, totpEncPrefx))
+	if err != nil || len(raw) <= nonceSize {
+		return "", false, ErrDecrypt
+	}
+	plainBytes, err := v.totpAEAD.Open(nil, raw[:nonceSize], raw[nonceSize:], totpAAD(userID))
+	if err != nil {
+		return "", false, ErrDecrypt
+	}
+	return string(plainBytes), false, nil
+}
+
+func totpAAD(userID int64) []byte {
+	return []byte(fmt.Sprintf("totp-user|%d", userID))
 }
 
 // EncryptUpstreamAPIKey encrypts a platform-held upstream API key. The AAD binds

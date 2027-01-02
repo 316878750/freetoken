@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -24,13 +25,6 @@ import (
 	"github.com/316878750/freetoken/internal/upstream"
 )
 
-// debugSSE reports whether temporary SSE diagnostics are enabled. Set
-// FREETOKEN_DEBUG_SSE=1 to log request params, upstream stream headers and
-// dump the relayed bytes to .workbuddy-ai/tmp/sse_dump_latest.txt.
-func debugSSE() bool {
-	return os.Getenv("FREETOKEN_DEBUG_SSE") == "1"
-}
-
 type ctxKey struct{}
 
 type callContext struct {
@@ -40,28 +34,58 @@ type callContext struct {
 
 // Server serves the public API.
 type Server struct {
-	store        *store.Store
-	gateway      *gateway.Gateway
-	logger       *slog.Logger
-	maxBody      int64
-	metricsToken string
+	store             *store.Store
+	gateway           *gateway.Gateway
+	logger            *slog.Logger
+	maxBody           int64
+	metricsToken      string
+	trustProxy        bool
+	env               string
+	streamIdleTimeout time.Duration
 }
 
 // New creates a public API server.
 func New(st *store.Store, gw *gateway.Gateway, logger *slog.Logger, maxBody int64) *Server {
-	return &Server{store: st, gateway: gw, logger: logger, maxBody: maxBody}
+	return &Server{store: st, gateway: gw, logger: logger, maxBody: maxBody, streamIdleTimeout: 90 * time.Second}
 }
 
 // SetMetricsToken protects /metrics with a bearer token (empty leaves it open).
 func (s *Server) SetMetricsToken(token string) { s.metricsToken = token }
+
+// SetTrustProxy controls whether X-Forwarded-For may be trusted for client IP
+// extraction in access logs. By default the socket peer address is used.
+func (s *Server) SetTrustProxy(trust bool) { s.trustProxy = trust }
+
+// SetEnv sets the deployment environment and stream idle timeout.
+func (s *Server) SetEnv(env string) {
+	s.env = env
+	if env == "production" && os.Getenv("FREETOKEN_DEBUG_SSE") != "" {
+		s.logger.Warn("FREETOKEN_DEBUG_SSE is ignored when FREETOKEN_ENV=production")
+	}
+}
+
+// SetStreamIdleTimeout bounds how long a stream may go without receiving any
+// bytes from upstream before it is terminated (<=0 disables the watchdog).
+func (s *Server) SetStreamIdleTimeout(d time.Duration) { s.streamIdleTimeout = d }
+
+// debugSSE reports whether temporary SSE diagnostics are enabled. Set
+// FREETOKEN_DEBUG_SSE=1 to log request params, upstream stream headers and
+// dump the relayed bytes to .workbuddy-ai/tmp/sse_dump_latest.txt.
+// It is force-disabled in production to avoid leaking user content to disk.
+func (s *Server) debugSSE() bool {
+	return s.env != "production" && os.Getenv("FREETOKEN_DEBUG_SSE") == "1"
+}
 
 // Router builds the public HTTP handler.
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
-	r.Use(metrics.AccessMiddleware("public", s.logger, false))
+	// Note: chi middleware.RealIP is intentionally not used. It rewrites
+	// RemoteAddr from X-Forwarded-For unconditionally, allowing log IP spoofing
+	// when not behind a trusted proxy. Client IP is resolved by ClientIP()
+	// strictly according to cfg.TrustProxy.
+	r.Use(metrics.AccessMiddlewareWithTrust("public", s.logger, func() bool { return s.trustProxy }))
 	r.Use(securityHeaders)
 
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -105,6 +129,7 @@ func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -241,7 +266,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_request", "request does not match the chat completions schema")
 		return
 	}
-	if debugSSE() {
+	if s.debugSSE() {
 		reqParams := map[string]any{}
 		for _, k := range []string{"stream", "temperature", "top_p", "stream_options", "tool_choice", "reasoning_effort", "max_tokens", "tools"} {
 			if v, ok := raw[k]; ok {
@@ -377,10 +402,39 @@ func noteGatewayError(r *http.Request, err error) {
 	}
 }
 
+var errStreamIdleTimeout = errors.New("upstream stream idle timeout")
+
+// idleTimeoutBody closes the underlying body if a single Read blocks longer
+// than d, unblocking slow-or-stalled upstream streams without imposing a hard
+// wall-clock cap on healthy long streams.
+type idleTimeoutBody struct {
+	rc io.ReadCloser
+	d  time.Duration
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	if b.d <= 0 {
+		return b.rc.Read(p)
+	}
+	timedOut := atomic.Bool{}
+	timer := time.AfterFunc(b.d, func() {
+		timedOut.Store(true)
+		_ = b.rc.Close()
+	})
+	n, err := b.rc.Read(p)
+	timer.Stop()
+	if timedOut.Load() && err != nil {
+		return n, errStreamIdleTimeout
+	}
+	return n, err
+}
+
+func (b *idleTimeoutBody) Close() error { return b.rc.Close() }
+
 func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cc *callContext, outcome *gateway.Outcome) {
 	defer outcome.Response.Body.Close()
 
-	debug := debugSSE()
+	debug := s.debugSSE()
 	var dump []byte
 	if debug {
 		s.logger.Warn("debug: upstream stream response",
@@ -395,11 +449,12 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cc *callCon
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 
+	body := &idleTimeoutBody{rc: outcome.Response.Body, d: s.streamIdleTimeout}
 	status, errCode := "ok", ""
 	buf := make([]byte, 32*1024)
 	total := 0
 	for {
-		n, rerr := outcome.Response.Body.Read(buf)
+		n, rerr := body.Read(buf)
 		if n > 0 {
 			total += n
 			if debug && len(dump) < 256*1024 {
@@ -420,7 +475,10 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cc *callCon
 			if errors.Is(rerr, io.EOF) {
 				break
 			}
-			if r.Context().Err() != nil {
+			if errors.Is(rerr, errStreamIdleTimeout) && r.Context().Err() == nil {
+				status, errCode = "stream_error", "upstream_stream_timeout"
+				s.logger.Warn("upstream stream idle timeout", "request_id", outcome.RequestID, "idle_timeout", s.streamIdleTimeout.String())
+			} else if r.Context().Err() != nil {
 				status, errCode = "aborted", "client_disconnected"
 			} else {
 				status, errCode = "stream_error", "upstream_stream_error"
@@ -429,8 +487,10 @@ func (s *Server) relayStream(w http.ResponseWriter, r *http.Request, cc *callCon
 		}
 	}
 	if debug {
-		dumpPath := ".workbuddy-ai/tmp/sse_dump_latest.txt"
-		_ = os.WriteFile(dumpPath, dump, 0o644)
+		dumpDir := ".workbuddy-ai/tmp"
+		_ = os.MkdirAll(dumpDir, 0o700)
+		dumpPath := dumpDir + "/sse_dump_latest.txt"
+		_ = os.WriteFile(dumpPath, dump, 0o600)
 		s.logger.Warn("debug: stream finished", "status", status, "err_code", errCode, "relayed_bytes", total)
 	}
 

@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -632,7 +633,7 @@ func (g *Gateway) execute(ctx context.Context, user store.User, token store.APIT
 			}
 			g.cooldown.Set(key, 15*time.Second)
 			g.recordFailure(user, token, cand, requestID, promptEst, latency, code, "")
-			attempts = append(attempts, upstreamAttempt(cand, code, latency, callErr.Error()))
+			attempts = append(attempts, upstreamAttempt(cand, code, latency, redactUpstreamSecrets(callErr.Error())))
 			continue
 		}
 
@@ -1580,11 +1581,32 @@ func sanitizeUpstreamMessage(body string) string {
 	if err := json.Unmarshal([]byte(body), &parsed); err == nil && parsed.Error.Message != "" {
 		body = parsed.Error.Message
 	}
-	body = strings.Join(strings.Fields(body), " ")
+	body = redactUpstreamSecrets(strings.Join(strings.Fields(body), " "))
 	if r := []rune(body); len(r) > 240 {
 		body = string(r[:240]) + "…"
 	}
 	return body
+}
+
+var upstreamSecretPatterns = []struct {
+	re   *regexp.Regexp
+	repl string
+}{
+	{regexp.MustCompile(`sk-[A-Za-z0-9_\-]{6,}`), `sk-•••redacted`},
+	{regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}`), `${1}•••redacted`},
+	{regexp.MustCompile(`(?i)([?&](?:key|api_key|apikey|token|access_token|client_secret)=)[^&\s"']+`), `${1}•••redacted`},
+	{regexp.MustCompile(`(?i)("?(?:api[_-]?key|apikey|access_token|refresh_token|token|secret|client_secret|password)"?\s*[:=]\s*"?)[A-Za-z0-9._~+/=\-]{8,}`), `${1}•••redacted`},
+	{regexp.MustCompile(`\b[A-Fa-f0-9]{40,}\b`), `•••redacted`},
+}
+
+// redactUpstreamSecrets masks API keys, bearer tokens, query-string keys and
+// credential-like fields that an upstream error body or transport error might
+// echo back, so end users never receive leaked credentials.
+func redactUpstreamSecrets(s string) string {
+	for _, p := range upstreamSecretPatterns {
+		s = p.re.ReplaceAllString(s, p.repl)
+	}
+	return s
 }
 
 func attemptOf(c Candidate, code string) Attempt {
